@@ -67,8 +67,9 @@ type SentinelVoters struct {
 	Namespace    string
 	standalone   bool
 	// IgnoreRetiredVotes (FORK) leaves votes for a Pod IP no current Redis pod owns out of the
-	// election. Set it only when several pods claim master: a sole master keeps upstream's
-	// retired-address recovery (#2016), which needs the dead address to win.
+	// election. Set it only when several pods claim master; even then the votes are dropped only
+	// when the full view is Pending or disputed, so an agreed dead address keeps upstream's
+	// retired-address recovery (#2016).
 	IgnoreRetiredVotes bool
 }
 
@@ -135,7 +136,13 @@ func (obs *SentinelObservation) ElectionDisputed() bool {
 // ObserveSentinels reads each probeable voter once. Only votes from the newest
 // observed configuration epoch can establish a majority.
 func ObserveSentinels(ctx context.Context, client redis.Client, voters *SentinelVoters, candidates []corev1.Pod, readReplicas bool) (SentinelObservation, error) {
-	obs, monitors, err := voters.observeElection(ctx, client, candidates)
+	obs, monitors, err := voters.observeElection(ctx, client, candidates, false)
+	// FORK (portal-dev 2026-12-20): only when several pods claim master and the full view cannot
+	// settle (Pending, not failing over, or disputed) do retired Pod IP votes get dropped. An agreed
+	// dead-address quorum stays with upstream's retired-address recovery (#2016).
+	if err == nil && voters.IgnoreRetiredVotes && obs.RetiredVotes > 0 && !obs.FailoverInProgress && (obs.Pending() || obs.ElectionDisputed()) {
+		obs, monitors, err = voters.observeElection(ctx, client, candidates, true)
+	}
 	if err != nil || !readReplicas || obs.ElectedHost == "" || obs.Pending() || obs.Incomplete {
 		return obs, err
 	}
@@ -146,7 +153,7 @@ func ObserveSentinels(ctx context.Context, client redis.Client, voters *Sentinel
 	return obs, err
 }
 
-func (voters *SentinelVoters) observeElection(ctx context.Context, client redis.Client, candidates []corev1.Pod) (SentinelObservation, []redis.Service, error) {
+func (voters *SentinelVoters) observeElection(ctx context.Context, client redis.Client, candidates []corev1.Pod, dropRetired bool) (SentinelObservation, []redis.Service, error) {
 	var obs SentinelObservation
 	obs.Incomplete = len(voters.Pods) < voters.ExpectedSize
 	var monitors []redis.Service
@@ -183,7 +190,7 @@ func (voters *SentinelVoters) observeElection(ctx context.Context, client redis.
 			// FORK (portal-dev 2026-12-20): a vote for an IP no current Redis pod owns can never
 			// be served; with several masters, counting it stalls the election or disputes it.
 			obs.RetiredVotes++
-			if voters.IgnoreRetiredVotes {
+			if dropRetired {
 				obs.droppedRetired++
 				obs.Reports = append(obs.Reports, fields)
 				continue
