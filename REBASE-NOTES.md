@@ -19,7 +19,7 @@ vote fix (see the last section). Every file:line below was checked at 4a1bb3b4.
 | b5dc0e81 | Previous rebase | fully contained in upstream, nothing to carry |
 | b326903b | workflow_dispatch trigger | .github/workflows/ci.yaml:9 |
 | 0bd17f6a | Promote a replica when no master | rewritten: promoteReplica at internal/controller/redisreplication/redisreplication_controller.go:766-797 (doc comment 766-776, func 777), called at :695; tests TestForkTotalMasterLoss* in fork_carries_test.go:84,104,123 |
-| 6c7d3c8a/0b836843 | SLAVEOF only on change (0b836843) | internal/k8sutils/redis.go:1492 (skip when already replicating from the elected master); TestCreateMasterSlaveReplication_skipsRedundantReplicaof at internal/k8sutils/redis_replicaof_guard_test.go:234 |
+| 0b836843 | SLAVEOF only on change | internal/k8sutils/redis.go:1492 (skip when already replicating from the elected master); TestCreateMasterSlaveReplication_skipsRedundantReplicaof at internal/k8sutils/redis_replicaof_guard_test.go:234 |
 | f4cc5fc8 | Atomic config rename | internal/agent/util/config.go:154 (os.Rename of the temp file); TestCommitReplacesByRenameNotTruncate at config_test.go:294 |
 | 76f0f0c9 | Config writable by runtime user | internal/agent/util/config.go:73 (configFileMode 0o666); TestCommitWritableByRuntimeUser at config_test.go:197 |
 | 7ab8a37f | Keep VolumeClaimTemplates the desired spec drops | rewritten: internal/k8sutils/statefulset.go:294-299 (reconcileVolumeClaimTemplates) calling preserveDroppedVolumeClaimTemplates at :345 |
