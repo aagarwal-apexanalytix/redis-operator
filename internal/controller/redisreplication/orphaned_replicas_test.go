@@ -134,11 +134,16 @@ func TestReconcilePartiallyDisconnectedReplicas(t *testing.T) {
 		orphanKeys int64
 		wantWrite  bool
 		retry      time.Duration
+		// fullLink: FORK. With a standalone RedisSentinel the operator re-points every pod at the
+		// master (CreateMasterSlaveReplication skips the SLAVEOF for replicas already attached),
+		// instead of probing for orphans, so no replica upstream probe runs.
+		fullLink bool
 	}{
-		{"embedded Sentinel with orphan", false, oldIP, 0, true, 30 * time.Second},
-		{"embedded Sentinel with reconnecting replica", false, masterIP, 0, false, 30 * time.Second},
-		{"standalone Sentinel with orphan", true, oldIP, 0, true, 30 * time.Second},
-		{"standalone Sentinel with empty master and orphan holding data", true, oldIP, 100, false, time.Minute},
+		{"embedded Sentinel with orphan", false, oldIP, 0, true, 30 * time.Second, false},
+		{"embedded Sentinel with reconnecting replica", false, masterIP, 0, false, 30 * time.Second, false},
+		{"standalone Sentinel with orphan", true, oldIP, 0, true, 30 * time.Second, true},
+		{"standalone Sentinel with replica attached elsewhere, link up", true, "10.9.9.9", 0, true, 30 * time.Second, true},
+		{"standalone Sentinel with empty master and orphan holding data", true, oldIP, 100, false, time.Minute, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRecoveryFixture(t)
@@ -149,12 +154,29 @@ func TestReconcilePartiallyDisconnectedReplicas(t *testing.T) {
 			f.info["10.0.0.10"]["master_host"] = masterIP
 			f.info["10.0.0.10"]["master_link_status"] = "up"
 			f.info["10.0.0.12"]["master_host"] = tc.upstream
+			if tc.upstream == "10.9.9.9" {
+				f.info["10.0.0.12"]["master_link_status"] = "up"
+			}
 			f.Checker = keyCountsOf(map[string]int64{pod1: 0, pod2: tc.orphanKeys})
+			if tc.fullLink {
+				// The full re-stitch checks every pod's key count before replicating from the master.
+				f.Checker = keyCountsOf(map[string]int64{f.inst.Name + "-0": 0, pod1: 0, pod2: tc.orphanKeys})
+			}
 
 			require.Equal(t, tc.retry, f.reconcile(t))
 			require.Len(t, f.sentinelClient.(*fakeSentinelInfoClient).connections, 6)
-			require.Equal(t, 3, f.probes)
 			require.Empty(t, f.configured)
+			if tc.fullLink {
+				require.Zero(t, f.probes)
+				if tc.wantWrite {
+					require.Len(t, f.writes, 1)
+					require.ElementsMatch(t, []string{f.inst.Name + "-0", pod1, pod2}, f.writes[0])
+				} else {
+					require.Empty(t, f.writes)
+				}
+				return
+			}
+			require.Equal(t, 3, f.probes)
 			if tc.wantWrite {
 				require.Equal(t, [][]string{{pod2, pod1}}, f.writes)
 			} else {

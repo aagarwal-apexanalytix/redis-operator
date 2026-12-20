@@ -39,14 +39,6 @@ func (r *Reconciler) recoverOrphanedReplicas(ctx context.Context, inst *rrvb2.Re
 	return bootstrap, nil
 }
 
-func (r *Reconciler) recoverPartialOrphanedReplicas(ctx context.Context, inst *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string) error {
-	targets, _, err := r.orphanRecoveryTargets(ctx, inst, topology, master, nil)
-	if err != nil {
-		return err
-	}
-	return r.reattachOrphanedReplicas(ctx, inst, master, targets)
-}
-
 func (r *Reconciler) reattachOrphanedReplicas(ctx context.Context, inst *rrvb2.RedisReplication, master string, targets []string) error {
 	if len(targets) == 0 {
 		return nil

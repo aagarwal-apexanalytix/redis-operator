@@ -45,6 +45,7 @@ type Reconciler struct {
 	RedisReplicationRealMaster     func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string
 	RedisReplicationAttachedSlaves func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, string) int
 	CreateRedisReplicationLink     func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string, string) error
+	AttachedReplicasKnown          func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) bool
 	ConfigureSentinel              func(context.Context, *rrvb2.RedisReplication, string) error
 	sentinelClient                 redis.Client
 }
@@ -272,6 +273,16 @@ func (r *Reconciler) createRedisReplicationLink(ctx context.Context, instance *r
 		return r.CreateRedisReplicationLink(ctx, r.K8sClient, instance, targets, realMaster)
 	}
 	return k8sutils.CreateMasterSlaveReplication(ctx, r.K8sClient, instance, targets, realMaster)
+}
+
+// attachedReplicasKnown reports whether every observed master's connected_slaves count was
+// actually readable (FORK). A failed INFO probe and a genuine zero both make
+// redisReplicationRealMaster return "", and only the latter is safe to elect a new master from.
+func (r *Reconciler) attachedReplicasKnown(ctx context.Context, instance *rrvb2.RedisReplication, masters []string) bool {
+	if r.AttachedReplicasKnown != nil {
+		return r.AttachedReplicasKnown(ctx, r.K8sClient, instance, masters)
+	}
+	return k8sutils.GetRedisReplicationAttachedReplicasKnown(ctx, r.K8sClient, instance, masters)
 }
 
 func (r *Reconciler) configureReplicationSentinel(ctx context.Context, instance *rrvb2.RedisReplication, masterPodName string, obs *redishealer.SentinelObservation) error {
@@ -656,6 +667,10 @@ func (r *Reconciler) needsLinkRepair(ctx context.Context, instance *rrvb2.RedisR
 	if len(topology.Masters) > 1 {
 		return true, false
 	}
+	// FORK: total master loss (every pod reports role:slave) is repaired too, see promoteReplica.
+	if len(topology.Masters) == 0 && len(topology.Slaves) > 0 {
+		return true, false
+	}
 	if len(topology.Masters) != 1 || len(topology.Slaves) == 0 {
 		return false, false
 	}
@@ -675,6 +690,10 @@ func (r *Reconciler) repairReplicationLinks(ctx context.Context, instance *rrvb2
 		master, err := r.reconcileMultipleMasters(ctx, instance, topology, master, round)
 		return master, instance.EnableSentinel(), err
 	}
+	if len(topology.Masters) == 0 {
+		master, err := r.promoteReplica(ctx, instance, topology, round.observation)
+		return master, instance.EnableSentinel(), err
+	}
 	configure, err := r.reconcileDisconnectedReplicas(ctx, instance, topology, master, round.observation, partial)
 	return master, configure, err
 }
@@ -687,7 +706,15 @@ func retryMasterObservation(ctx context.Context, err error) (ctrl.Result, error)
 }
 
 func (r *Reconciler) reconcileMultipleMasters(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string, round *replicationRound) (string, error) {
-	if master == "" && len(topology.Slaves) == 0 {
+	// FORK: not gated on len(topology.Slaves) == 0 alone. A pod that reports role:slave is not
+	// evidence of a live link: after a master reschedule a replica can sit on
+	// replicaof <recycled-IP> with master_link_status:down, a slave in name only. Upstream's gate
+	// then skips the bootstrap and, with no Sentinel election to follow, the split-brain is never
+	// repaired ("current master could not be identified" every 30s, observed live). The gate is
+	// widened only when every master's connected_slaves count was READ (attachedReplicasKnown): a
+	// failed probe also yields master == "", and electing on it could SLAVEOF the real master into a
+	// resync that discards its writes. needsLinkRepair already requires a complete topology here.
+	if master == "" && (len(topology.Slaves) == 0 || r.attachedReplicasKnown(ctx, instance, topology.Masters)) {
 		master = r.bootstrapReplicationMaster(ctx, instance, topology.Masters)
 	}
 	if master == "" {
@@ -735,7 +762,42 @@ func (r *Reconciler) bootstrapReplicationMaster(ctx context.Context, instance *r
 	return masters[0]
 }
 
-func (r *Reconciler) reconcileDisconnectedReplicas(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string, obs *redishealer.SentinelObservation, partial bool) (bool, error) {
+// promoteReplica handles TOTAL MASTER LOSS (FORK, not upstream as of 7dd3f3dc): every pod of a
+// complete topology reports role:slave. Typically the previous master pod was deleted and its Pod
+// IP recycled, leaving every replica pointed at an address that is no longer their master.
+// Upstream only clears status.masterNode for this state and waits for Sentinel, but a Sentinel
+// that still sees the stale address answering never fails over, so the set stays master-less.
+//
+// The elected pod is, in order: the replica Sentinel currently names as master (so the operator
+// never fights a failover Sentinel has already decided), else the last recorded master if it is
+// still one of the observed replicas and running, else the replica with the highest replication
+// offset, else the first replica. createRedisReplicationLink refuses an elected pod that holds no
+// keys while another does, and CreateMasterSlaveReplication issues SLAVEOF NO ONE on it.
+func (r *Reconciler) promoteReplica(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, obs *redishealer.SentinelObservation) (string, error) {
+	replicas := topology.Slaves
+	elected := ""
+	if obs != nil && obs.ElectedHost != "" {
+		if name, err := r.electedCandidate(ctx, instance, replicas, obs.ElectedHost); err == nil {
+			elected = name
+		} else if !errors.Is(err, redishealer.ErrElectedMasterUnverified) {
+			return "", err
+		}
+	}
+	if elected == "" {
+		if recorded := instance.Status.MasterNode; recorded != "" && slices.Contains(replicas, recorded) && k8sutils.IsPodRunning(ctx, r.K8sClient, instance.Namespace, recorded) {
+			elected = recorded
+		} else if best := k8sutils.GetRedisReplicationBestMaster(ctx, r.K8sClient, instance, replicas); best != "" {
+			elected = best
+		} else {
+			elected = replicas[0]
+		}
+	}
+	log.FromContext(ctx).Info("No master found among replication pods; promoting a replica to master",
+		"electedMaster", elected, "replicas", replicas)
+	return elected, r.createRedisReplicationLink(ctx, instance, replicas, replicas, elected)
+}
+
+func (r *Reconciler) reconcileDisconnectedReplicas(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string, obs *redishealer.SentinelObservation, _ bool) (bool, error) {
 	if obs != nil && obs.Incomplete {
 		return false, redishealer.ErrSentinelUnconverged
 	}
@@ -745,9 +807,13 @@ func (r *Reconciler) reconcileDisconnectedReplicas(ctx context.Context, instance
 	if err := r.verifyStandaloneSentinelMaster(ctx, instance, topology, obs); err != nil {
 		return false, err
 	}
-	if partial {
-		return false, r.recoverPartialOrphanedReplicas(ctx, instance, topology, master)
-	}
+	// FORK: re-point EVERY replica at the master, not only the ones upstream's partial recovery
+	// targets (link down AND an upstream address outside this set). A replica attached with its
+	// link UP to a foreign namespace's master (a recycled Pod IP on this flat no-auth CNI), or
+	// stuck on replicaof <self>, is invisible to that filter but is not counted in the master's
+	// connected_slaves, which is what brought us here. CreateMasterSlaveReplication skips the
+	// SLAVEOF for a replica already attached to the master's address, so the healthy ones are
+	// not touched.
 	pods := append(topology.Masters, topology.Slaves...)
 	return false, r.createRedisReplicationLink(ctx, instance, pods, pods, master)
 }
