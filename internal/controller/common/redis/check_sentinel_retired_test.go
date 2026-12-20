@@ -11,25 +11,10 @@ import (
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 )
 
-// FORK regression tests (KNOWN BUG, unfixed) for the portal-dev 2026-12-20 canary stall: after an operator roll the
+// FORK regression tests for the portal-dev 2026-12-20 canary stall: after an operator roll the
 // sentinels kept monitoring the Pod IP of a rescheduled master, every rolled pod came up as a
 // standalone master, and the observation stayed Pending forever, so the split-brain was never
 // repaired. Reports below are the live shapes, with addresses renamed.
-
-// skipStall keeps CI green until the election fix lands. Root cause: ObserveSentinels counts votes
-// for an address that belongs to no current Redis pod (a rescheduled master's old Pod IP). (1) If the
-// only vote at the newest config-epoch is such a dead address, no host reaches quorum and Pending()
-// holds reconcileRedisLinks in "waiting for sentinel failover or consensus" forever; Sentinel itself
-// cannot fail over because it knows no replica of the live pods. (2) If a quorum sits on the dead
-// address but one live sentinel disagrees, ElectionDisputed() blocks the #2016 retired-address
-// recovery, and that recovery also requires a single master, while every rolled pod came up as a
-// standalone master. Dropping dead-address votes outright (tried 2026-12-20) fixes both cases but
-// breaks upstream's retired-address recovery tests, so the fix must be narrower. Remove this skip
-// with the fix.
-func skipStall(t *testing.T) {
-	t.Helper()
-	t.Skip("known bug: sentinel votes for retired Pod IPs stall the election (portal-dev 2026-12-20); fix pending")
-}
 
 func redisCandidates(ips ...string) []corev1.Pod {
 	pods := make([]corev1.Pod, 0, len(ips))
@@ -47,7 +32,6 @@ func epochReport(ip, epoch, flags string) map[string]string {
 }
 
 func TestObserveSentinelsIgnoresVotesForRetiredAddresses(t *testing.T) {
-	skipStall(t)
 	rs, _, objects := newSentinelFixture("10.0.1.10", "10.0.1.11", "10.0.1.12")
 	ctx := context.Background()
 	voters, err := StandaloneSentinelVoters(ctx, k8sfake.NewSimpleClientset(objects...), rs)

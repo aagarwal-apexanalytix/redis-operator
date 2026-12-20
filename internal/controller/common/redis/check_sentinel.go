@@ -101,6 +101,9 @@ type SentinelObservation struct {
 	Reports            []map[string]string
 	ElectedHost        string
 	agreedHost         string
+	// RetiredVotes counts voters whose newest report names a Pod IP no current Redis pod owns
+	// (a rescheduled pod's old address). FORK: such votes are left out of the election.
+	RetiredVotes int
 	// TrackedReplicas records membership for each owned Redis pod in a completed replica lookup.
 	TrackedReplicas map[string]bool
 }
@@ -146,6 +149,7 @@ func (voters *SentinelVoters) observeElection(ctx context.Context, client redis.
 	var maxEpoch uint64
 	votes := make(map[string]int)
 	aliases := podAddressAliases(candidates)
+	retiredFilter := allCandidatesAddressed(candidates)
 	for _, pod := range voters.Pods {
 		if !voters.canQuery(&pod) {
 			obs.Incomplete = true
@@ -170,10 +174,22 @@ func (voters *SentinelVoters) observeElection(ctx context.Context, client redis.
 			obs.Uninitialized++
 			continue
 		}
+		if retiredFilter && isRetiredPodIP(fields["ip"], aliases) {
+			// FORK (portal-dev 2026-12-20): a vote for an IP no current Redis pod owns can never
+			// be served; counting it stalls the election (no live quorum) or disputes it.
+			obs.RetiredVotes++
+			obs.Reports = append(obs.Reports, fields)
+			continue
+		}
 		monitors = append(monitors, svc)
 		maxEpoch = obs.countVote(fields, maxEpoch, votes, aliases)
 	}
 	quorum := max(1, voters.ExpectedSize, probeable)/2 + 1
+	if obs.RetiredVotes > 0 {
+		// The retired voters still answer, they just name a dead address; the live votes
+		// decide among themselves (best live view), and the controller re-points Sentinel.
+		quorum = max(1, obs.Monitored)/2 + 1
+	}
 	obs.finishElection(votes, quorum)
 	return obs, monitors, ctx.Err()
 }
@@ -253,6 +269,30 @@ func (obs *SentinelObservation) countVote(fields map[string]string, maxEpoch uin
 		votes[host]++
 	}
 	return epoch
+}
+
+// allCandidatesAddressed reports whether every Redis candidate has a Pod IP, so a vote for an IP
+// outside the candidates cannot belong to a pod that has not been assigned an address yet.
+func allCandidatesAddressed(pods []corev1.Pod) bool {
+	if len(pods) == 0 {
+		return false
+	}
+	for _, pod := range pods {
+		if addressHost(pod.Status.PodIP) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// isRetiredPodIP reports whether raw is an IP literal owned by no current Redis candidate.
+func isRetiredPodIP(raw string, aliases map[string]string) bool {
+	host := addressHost(raw)
+	if _, err := netip.ParseAddr(host); err != nil {
+		return false
+	}
+	_, live := aliases[host]
+	return !live
 }
 
 func podAddressAliases(pods []corev1.Pod) map[string]string {
