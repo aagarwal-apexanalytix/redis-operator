@@ -36,6 +36,7 @@ func TestObserveSentinelsIgnoresVotesForRetiredAddresses(t *testing.T) {
 	ctx := context.Background()
 	voters, err := StandaloneSentinelVoters(ctx, k8sfake.NewSimpleClientset(objects...), rs)
 	require.NoError(t, err)
+	voters.IgnoreRetiredVotes = true // several rolled pods claim master
 	pods := redisCandidates("10.0.0.20", "10.0.0.21", "10.0.0.22")
 
 	for _, tc := range []struct {

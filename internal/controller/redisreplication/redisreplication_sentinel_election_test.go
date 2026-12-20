@@ -228,7 +228,7 @@ func TestQuerySentinelFailoverInProgressAsksTheLinkedStandaloneSentinel(t *testi
 	}
 
 	r.sentinelClient = redisClient
-	obs, err := r.observeSentinels(context.Background(), newReplicationInstanceForTest(), false)
+	obs, err := r.observeSentinels(context.Background(), newReplicationInstanceForTest(), false, false)
 
 	require.NoError(t, err)
 	assert.True(t, obs.FailoverInProgress)
@@ -239,7 +239,7 @@ func TestQuerySentinelFailoverInProgressIsFalseWithoutLinkedSentinel(t *testing.
 	r := &Reconciler{Client: emptyCtrlClient(), K8sClient: fake.NewSimpleClientset()}
 
 	r.sentinelClient = redisClient
-	obs, err := r.observeSentinels(context.Background(), newReplicationInstanceForTest(), false)
+	obs, err := r.observeSentinels(context.Background(), newReplicationInstanceForTest(), false, false)
 
 	require.NoError(t, err)
 	assert.Nil(t, obs)
@@ -253,7 +253,7 @@ func embeddedSentinelSTS(inst *rrvb2.RedisReplication) *appsv1.StatefulSet {
 
 func (r *Reconciler) querySentinelMonitoredMaster(ctx context.Context, client redis.Client, inst *rrvb2.RedisReplication, candidates []string) (string, error) {
 	r.sentinelClient = client
-	obs, err := r.observeSentinels(ctx, inst, false)
+	obs, err := r.observeSentinels(ctx, inst, false, false)
 	if err != nil || obs == nil || obs.ElectedHost == "" {
 		return "", err
 	}
@@ -492,7 +492,7 @@ func TestStandaloneSentinelBootstrapBeforeMonitoring(t *testing.T) {
 			r.RedisReplicationTopology = topologyOf([]string{pod0, pod2}, nil, nil)
 			r.RedisReplicationRealMaster = func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string { return "" }
 			inst.Status.MasterNode = ""
-			obs, err := r.observeSentinels(context.Background(), inst, false)
+			obs, err := r.observeSentinels(context.Background(), inst, false, false)
 			require.NoError(t, err)
 			result, err := r.reconcileRedis(context.Background(), inst, obs)
 			require.NoError(t, err)

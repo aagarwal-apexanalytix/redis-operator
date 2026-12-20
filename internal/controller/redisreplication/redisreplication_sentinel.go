@@ -332,11 +332,12 @@ func resolveHostnamesOrDefault(v string) string {
 	return v
 }
 
-func (r *Reconciler) observeSentinels(ctx context.Context, inst *rrvb2.RedisReplication, readReplicas bool) (*redishealer.SentinelObservation, error) {
+func (r *Reconciler) observeSentinels(ctx context.Context, inst *rrvb2.RedisReplication, readReplicas, multiMaster bool) (*redishealer.SentinelObservation, error) {
 	voters, err := r.linkedSentinelVoters(ctx, inst)
 	if err != nil || voters == nil {
 		return nil, err
 	}
+	voters.IgnoreRetiredVotes = multiMaster
 	pods, err := redishealer.PodsOfStatefulSet(ctx, r.K8sClient, inst.Namespace, inst.RedisStatefulSet())
 	if err != nil {
 		return nil, err

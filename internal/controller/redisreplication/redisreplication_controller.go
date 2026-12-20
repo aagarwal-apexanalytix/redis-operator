@@ -97,12 +97,13 @@ type replicationRound struct {
 }
 
 func (r *Reconciler) reconcileReplication(ctx context.Context, instance *rrvb2.RedisReplication) (ctrl.Result, error) {
-	obs, err := r.observeSentinels(ctx, instance, false)
+	obs, err := r.observeSentinels(ctx, instance, false, false)
 	if err != nil {
 		return intctrlutil.RequeueE(ctx, err, "could not observe linked Sentinel")
 	}
 	round := replicationRound{observation: obs, recheck: func(readReplicas bool) (*redishealer.SentinelObservation, error) {
-		return r.observeSentinels(ctx, instance, readReplicas)
+		// recheckElection passes readReplicas only when several pods claim master.
+		return r.observeSentinels(ctx, instance, readReplicas, readReplicas)
 	}}
 	result, err := r.reconcileRedisLinks(ctx, instance, &round)
 	if err != nil || result.Requeue {
@@ -582,7 +583,9 @@ func (r *Reconciler) sentinelResetIfNeed(ctx context.Context, inst *rrvb2.RedisR
 
 func (r *Reconciler) reconcileRedisLinks(ctx context.Context, instance *rrvb2.RedisReplication, round *replicationRound) (ctrl.Result, error) {
 	obs := round.observation
-	if obs.Pending() {
+	// FORK: votes for retired Pod IPs may be what holds the election; read the topology first so a
+	// multi-master set can re-observe without them (portal-dev 2026-12-20).
+	if obs.Pending() && (obs.RetiredVotes == 0 || obs.FailoverInProgress) {
 		return intctrlutil.RequeueAfter(ctx, 5*time.Second, "waiting for sentinel failover or consensus")
 	}
 	if sts := r.unreadyStatefulSet(ctx, instance, obs); sts != "" {

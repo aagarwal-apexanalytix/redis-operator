@@ -66,6 +66,10 @@ type SentinelVoters struct {
 	TLS          *tls.Config
 	Namespace    string
 	standalone   bool
+	// IgnoreRetiredVotes (FORK) leaves votes for a Pod IP no current Redis pod owns out of the
+	// election. Set it only when several pods claim master: a sole master keeps upstream's
+	// retired-address recovery (#2016), which needs the dead address to win.
+	IgnoreRetiredVotes bool
 }
 
 func StandaloneSentinelVoters(ctx context.Context, k8s kubernetes.Interface, rs *rsvb2.RedisSentinel) (*SentinelVoters, error) {
@@ -103,7 +107,8 @@ type SentinelObservation struct {
 	agreedHost         string
 	// RetiredVotes counts voters whose newest report names a Pod IP no current Redis pod owns
 	// (a rescheduled pod's old address). FORK: such votes are left out of the election.
-	RetiredVotes int
+	RetiredVotes   int
+	droppedRetired int
 	// TrackedReplicas records membership for each owned Redis pod in a completed replica lookup.
 	TrackedReplicas map[string]bool
 }
@@ -176,16 +181,19 @@ func (voters *SentinelVoters) observeElection(ctx context.Context, client redis.
 		}
 		if retiredFilter && isRetiredPodIP(fields["ip"], aliases) {
 			// FORK (portal-dev 2026-12-20): a vote for an IP no current Redis pod owns can never
-			// be served; counting it stalls the election (no live quorum) or disputes it.
+			// be served; with several masters, counting it stalls the election or disputes it.
 			obs.RetiredVotes++
-			obs.Reports = append(obs.Reports, fields)
-			continue
+			if voters.IgnoreRetiredVotes {
+				obs.droppedRetired++
+				obs.Reports = append(obs.Reports, fields)
+				continue
+			}
 		}
 		monitors = append(monitors, svc)
 		maxEpoch = obs.countVote(fields, maxEpoch, votes, aliases)
 	}
 	quorum := max(1, voters.ExpectedSize, probeable)/2 + 1
-	if obs.RetiredVotes > 0 {
+	if obs.droppedRetired > 0 {
 		// The retired voters still answer, they just name a dead address; the live votes
 		// decide among themselves (best live view), and the controller re-points Sentinel.
 		quorum = max(1, obs.Monitored)/2 + 1
