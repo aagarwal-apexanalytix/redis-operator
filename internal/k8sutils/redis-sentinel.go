@@ -202,6 +202,7 @@ func generateRedisSentinelContainerParams(ctx context.Context, client kubernetes
 	if cr.Spec.TLS != nil {
 		containerProp.TLSConfig = cr.Spec.TLS
 	}
+
 	return containerProp, nil
 }
 

@@ -252,47 +252,65 @@ func (voters *SentinelVoters) observeElection(ctx context.Context, client redis.
 // It changes nothing while a failover runs, while a Sentinel cannot be read, and when a quorum exists
 // and all Sentinels agree, also on a retired address: upstream recovers from that (#2016).
 func (obs *SentinelObservation) settleWithoutRetiredVotes(quorum int) {
-	var living []sentinelVote
-	var newest, newestLiving uint64
+	var living, retired []sentinelVote
 	for _, vote := range obs.votes {
-		newest = max(newest, vote.epoch)
 		if vote.retired {
-			obs.RetiredVotes++
+			retired = append(retired, vote)
+		} else {
+			living = append(living, vote)
+		}
+	}
+	obs.RetiredVotes = len(retired)
+	settled := obs.ElectedHost != "" && !obs.ElectionDisputed()
+	if len(retired) == 0 || obs.FailoverInProgress || obs.unobservedVoters || settled {
+		return
+	}
+	obs.votes, obs.Monitored = living, len(living)
+	obs.Uninitialized += len(retired)
+	obs.agreedHost = unanimousHost(living)
+	obs.ElectedHost = quorumHost(living, quorum)
+	if obs.agreedHost == "" || obs.ElectedHost != "" {
+		return
+	}
+	switch {
+	case newestEpoch(living) < newestEpoch(retired):
+		obs.votes, obs.agreedHost = nil, ""
+		obs.Uninitialized += len(living)
+		obs.Monitored = 0
+	case obs.Monitored+obs.Uninitialized >= quorum:
+		obs.ElectedHost = obs.agreedHost
+	}
+}
+
+func newestEpoch(votes []sentinelVote) uint64 {
+	var newest uint64
+	for _, vote := range votes {
+		newest = max(newest, vote.epoch)
+	}
+	return newest
+}
+
+// unanimousHost returns the host that every vote names, or "".
+func unanimousHost(votes []sentinelVote) string {
+	if len(votes) == 0 || slices.ContainsFunc(votes, func(vote sentinelVote) bool { return vote.host != votes[0].host }) {
+		return ""
+	}
+	return votes[0].host
+}
+
+// quorumHost returns the host that a quorum names in the newest epoch, or "".
+func quorumHost(votes []sentinelVote, quorum int) string {
+	newest, tally := newestEpoch(votes), map[string]int{}
+	for _, vote := range votes {
+		if vote.epoch != newest || vote.host == "" {
 			continue
 		}
-		newestLiving = max(newestLiving, vote.epoch)
-		living = append(living, vote)
-	}
-	settled := obs.ElectedHost != "" && !obs.ElectionDisputed()
-	if obs.RetiredVotes == 0 || obs.FailoverInProgress || obs.unobservedVoters || settled {
-		return
-	}
-	obs.votes = living
-	obs.Monitored, obs.ElectedHost, obs.agreedHost = len(living), "", ""
-	obs.Uninitialized += obs.RetiredVotes
-	if len(living) == 0 {
-		return
-	}
-	named, tally := map[string]bool{}, map[string]int{}
-	for _, vote := range living {
-		named[vote.host] = true
-		if vote.epoch == newestLiving {
-			tally[vote.host]++
+		tally[vote.host]++
+		if tally[vote.host] >= quorum {
+			return vote.host
 		}
 	}
-	unanimous := len(named) == 1
-	for host, count := range tally {
-		if count >= quorum || (unanimous && newestLiving >= newest && obs.Monitored+obs.Uninitialized >= quorum) {
-			obs.ElectedHost = host
-		}
-		if unanimous {
-			obs.agreedHost = host
-		}
-	}
-	if obs.ElectedHost == "" && unanimous && newestLiving < newest {
-		obs.votes, obs.agreedHost = nil, ""
-		obs.Monitored, obs.Uninitialized = 0, obs.Uninitialized+len(living)
-	}
+	return ""
 }
 
 func (obs *SentinelObservation) monitors() []redis.Service {
