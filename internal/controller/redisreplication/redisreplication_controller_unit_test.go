@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	commonapi "github.com/OT-CONTAINER-KIT/redis-operator/api/common/v1beta2"
+	rcvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/rediscluster/v1beta2"
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
 	rsvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redissentinel/v1beta2"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
-	redishealer "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/redis"
+	redischecker "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/redis"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 	"github.com/stretchr/testify/assert"
@@ -26,9 +28,19 @@ import (
 	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
+func (r *Reconciler) reconcileRedis(ctx context.Context, instance *rrvb2.RedisReplication, obs *redischecker.SentinelObservation) (ctrl.Result, error) {
+	round := replicationRound{observation: obs}
+	result, err := r.reconcileRedisLinks(ctx, instance, &round)
+	if err != nil || result.Requeue {
+		return result, err
+	}
+	return result, r.configureReplicationSentinel(ctx, instance, round.masterToMonitor, round.observation)
+}
+
 func TestReconcileRedisSkipsReplicationChangesWhenTopologyIsIncomplete(t *testing.T) {
 	createCalled := false
 	r := &Reconciler{
+		Client:                   emptyCtrlClient(),
 		K8sClient:                fake.NewSimpleClientset(),
 		RedisReplicationTopology: topologyOf([]string{"example-replication-0"}, []string{"example-replication-1"}, []string{"example-replication-2"}),
 		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
@@ -39,7 +51,7 @@ func TestReconcileRedisSkipsReplicationChangesWhenTopologyIsIncomplete(t *testin
 			return nil
 		},
 	}
-	result, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest())
+	result, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest(), nil)
 
 	require.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
@@ -49,6 +61,7 @@ func TestReconcileRedisSkipsReplicationChangesWhenTopologyIsIncomplete(t *testin
 func TestReconcileRedisSkipsReplicationChangesWhenMultipleMastersAreObservedButTopologyIsIncomplete(t *testing.T) {
 	createCalled := false
 	r := &Reconciler{
+		Client:                   emptyCtrlClient(),
 		K8sClient:                fake.NewSimpleClientset(),
 		RedisReplicationTopology: topologyOf([]string{"example-replication-0", "example-replication-1"}, nil, []string{"example-replication-2"}),
 		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
@@ -60,7 +73,7 @@ func TestReconcileRedisSkipsReplicationChangesWhenMultipleMastersAreObservedButT
 		},
 	}
 
-	result, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest())
+	result, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest(), nil)
 
 	require.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
@@ -72,11 +85,13 @@ func TestReconcileRedisKeepsHealthyBehaviorWhenTopologyIsComplete(t *testing.T) 
 	var gotPods []string
 	var gotMaster string
 	r := &Reconciler{
+		Client:                   emptyCtrlClient(),
 		K8sClient:                fake.NewSimpleClientset(),
 		RedisReplicationTopology: topologyOf([]string{"example-replication-0", "example-replication-1"}, []string{"example-replication-2"}, nil),
 		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
 			return "example-replication-1"
 		},
+		Checker: keyCountsOf(map[string]int64{"example-replication-0": 120, "example-replication-1": 120}),
 		CreateRedisReplicationLink: func(_ context.Context, _ kubernetes.Interface, _ *rrvb2.RedisReplication, pods []string, realMaster string) error {
 			createCalled = true
 			gotPods = append([]string{}, pods...)
@@ -84,7 +99,7 @@ func TestReconcileRedisKeepsHealthyBehaviorWhenTopologyIsComplete(t *testing.T) 
 			return nil
 		},
 	}
-	result, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest())
+	result, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest(), nil)
 
 	require.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
@@ -93,10 +108,168 @@ func TestReconcileRedisKeepsHealthyBehaviorWhenTopologyIsComplete(t *testing.T) 
 	assert.Equal(t, "example-replication-1", gotMaster)
 }
 
+func TestReconcileRedisRefusesToReplicateDataHoldingMastersFromAnEmptyMaster(t *testing.T) {
+	createCalled := false
+	r := &Reconciler{
+		Client:                   emptyCtrlClient(),
+		K8sClient:                fake.NewSimpleClientset(),
+		RedisReplicationTopology: topologyOf([]string{"example-replication-0", "example-replication-2"}, []string{"example-replication-1"}, nil),
+		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
+			return "example-replication-0"
+		},
+		Checker: keyCountsOf(map[string]int64{"example-replication-0": 0, "example-replication-2": 120}),
+		CreateRedisReplicationLink: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string, string) error {
+			createCalled = true
+			return nil
+		},
+	}
+
+	result, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest(), nil)
+
+	require.NoError(t, err)
+	assert.Equal(t, time.Second*60, result.RequeueAfter)
+	assert.False(t, createCalled)
+}
+
+func TestReconcileRedisRefusesToReplicateDataHoldingSlavesFromAnEmptyMaster(t *testing.T) {
+	createCalled := false
+	r := &Reconciler{
+		Client:                   emptyCtrlClient(),
+		K8sClient:                fake.NewSimpleClientset(),
+		RedisReplicationTopology: topologyOf([]string{"example-replication-2"}, []string{"example-replication-0", "example-replication-1"}, nil),
+		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
+			return ""
+		},
+		Checker: keyCountsOf(map[string]int64{"example-replication-0": 120, "example-replication-1": 120, "example-replication-2": 0}),
+		CreateRedisReplicationLink: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string, string) error {
+			createCalled = true
+			return nil
+		},
+	}
+
+	result, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest(), nil)
+
+	require.NoError(t, err)
+	assert.Equal(t, time.Second*60, result.RequeueAfter)
+	assert.False(t, createCalled)
+}
+
+func TestReconcileRedisBootstrapsReplicationWhenEveryPodIsEmpty(t *testing.T) {
+	var gotMaster string
+	r := &Reconciler{
+		Client:                   emptyCtrlClient(),
+		K8sClient:                fake.NewSimpleClientset(),
+		RedisReplicationTopology: topologyOf([]string{"example-replication-0", "example-replication-1", "example-replication-2"}, nil, nil),
+		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
+			return ""
+		},
+		Checker: keyCountsOf(map[string]int64{"example-replication-0": 0, "example-replication-1": 0, "example-replication-2": 0}),
+		CreateRedisReplicationLink: func(_ context.Context, _ kubernetes.Interface, _ *rrvb2.RedisReplication, _ []string, realMaster string) error {
+			gotMaster = realMaster
+			return nil
+		},
+	}
+
+	result, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest(), nil)
+
+	require.NoError(t, err)
+	assert.Equal(t, ctrl.Result{}, result)
+	assert.Equal(t, "example-replication-0", gotMaster)
+}
+
+func TestReconcileRedisRefusesEmptyMasterWhenAPeerKeyCountIsUnknown(t *testing.T) {
+	createCalled := false
+	r := &Reconciler{
+		Client:                   emptyCtrlClient(),
+		K8sClient:                fake.NewSimpleClientset(),
+		RedisReplicationTopology: topologyOf([]string{"example-replication-2"}, []string{"example-replication-0", "example-replication-1"}, nil),
+		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
+			return ""
+		},
+		Checker: keyCountsOf(map[string]int64{"example-replication-0": 0, "example-replication-2": 0}),
+		CreateRedisReplicationLink: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string, string) error {
+			createCalled = true
+			return nil
+		},
+	}
+
+	result, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest(), nil)
+
+	require.NoError(t, err)
+	assert.Equal(t, time.Second*60, result.RequeueAfter)
+	assert.False(t, createCalled)
+}
+
+func TestReconcileRedisSkipsReplicationChangesWhenTheMasterKeyCountIsUnknown(t *testing.T) {
+	createCalled := false
+	r := &Reconciler{
+		Client:                   emptyCtrlClient(),
+		K8sClient:                fake.NewSimpleClientset(),
+		RedisReplicationTopology: topologyOf([]string{"example-replication-0", "example-replication-1"}, []string{"example-replication-2"}, nil),
+		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
+			return "example-replication-1"
+		},
+		Checker: keyCountsOf(map[string]int64{"example-replication-0": 120}),
+		CreateRedisReplicationLink: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string, string) error {
+			createCalled = true
+			return nil
+		},
+	}
+
+	result, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest(), nil)
+
+	require.NoError(t, err)
+	assert.Equal(t, 10*time.Second, result.RequeueAfter)
+	assert.False(t, createCalled)
+}
+
+// A master that cannot be reached right now, such as the old address of a
+// pod being recreated, is retried soon: the replicas stay detached meanwhile.
+func TestReconcileRedisRetriesSoonWhenReattachingDisconnectedSlavesFails(t *testing.T) {
+	r := &Reconciler{
+		Client:                   emptyCtrlClient(),
+		K8sClient:                fake.NewSimpleClientset(),
+		RedisReplicationTopology: topologyOf([]string{"example-replication-0"}, []string{"example-replication-1", "example-replication-2"}, nil),
+		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
+			return ""
+		},
+		Checker: keyCountsOf(map[string]int64{"example-replication-0": 120, "example-replication-1": 120, "example-replication-2": 120}),
+		CreateRedisReplicationLink: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string, string) error {
+			return errors.New("dial tcp 10.0.0.10:6379: i/o timeout")
+		},
+	}
+
+	result, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest(), nil)
+
+	require.NoError(t, err)
+	assert.Equal(t, 10*time.Second, result.RequeueAfter)
+}
+
+func TestReconcileRedisRetriesSoonWhenLinkingSeveralMastersFails(t *testing.T) {
+	r := &Reconciler{
+		Client:                   emptyCtrlClient(),
+		K8sClient:                fake.NewSimpleClientset(),
+		RedisReplicationTopology: topologyOf([]string{"example-replication-0", "example-replication-1"}, []string{"example-replication-2"}, nil),
+		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
+			return "example-replication-1"
+		},
+		Checker: keyCountsOf(map[string]int64{"example-replication-0": 120, "example-replication-1": 120, "example-replication-2": 120}),
+		CreateRedisReplicationLink: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string, string) error {
+			return errors.New("dial tcp 10.0.0.10:6379: i/o timeout")
+		},
+	}
+
+	result, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest(), nil)
+
+	require.NoError(t, err)
+	assert.Equal(t, 10*time.Second, result.RequeueAfter)
+}
+
 func TestReconcileRedisSkipsSentinelReconfigurationWhenTopologyIsIncompleteAndMasterIsAmbiguous(t *testing.T) {
 	createCalled := false
 	sentinelCalled := false
 	r := &Reconciler{
+		Client:                   emptyCtrlClient(),
 		StatefulSet:              &fakeStatefulSetService{},
 		K8sClient:                fake.NewSimpleClientset(),
 		RedisReplicationTopology: topologyOf([]string{"example-replication-0", "example-replication-1"}, nil, []string{"example-replication-2"}),
@@ -113,7 +286,7 @@ func TestReconcileRedisSkipsSentinelReconfigurationWhenTopologyIsIncompleteAndMa
 		},
 	}
 
-	result, err := r.reconcileRedis(context.Background(), newSentinelReplicationInstanceForTest())
+	result, err := r.reconcileRedis(context.Background(), newSentinelReplicationInstanceForTest(), nil)
 
 	require.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
@@ -129,8 +302,9 @@ func TestReconcileRedisSkipsSentinelReconfigurationWhenTopologyIsIncompleteAndMa
 func TestReconcileRedisSkipsSentinelReconfigurationForLoneStandaloneMasterWhenTopologyIsIncomplete(t *testing.T) {
 	createCalled := false
 	sentinelCalled := false
-	var askedSentinelAbout []string
+
 	r := &Reconciler{
+		Client:                   emptyCtrlClient(),
 		StatefulSet:              &fakeStatefulSetService{},
 		K8sClient:                fake.NewSimpleClientset(),
 		RedisReplicationTopology: topologyOf([]string{"example-replication-1"}, []string{"example-replication-2"}, []string{"example-replication-0"}),
@@ -145,21 +319,16 @@ func TestReconcileRedisSkipsSentinelReconfigurationForLoneStandaloneMasterWhenTo
 			sentinelCalled = true
 			return nil
 		},
-		SentinelMonitoredMaster: func(_ context.Context, _ *rrvb2.RedisReplication, candidates []string) (string, error) {
-			askedSentinelAbout = candidates
-			return "", nil
-		},
 	}
 	instance := newSentinelReplicationInstanceForTest()
 	instance.Status.MasterNode = "example-replication-0"
 
-	result, err := r.reconcileRedis(context.Background(), instance)
+	result, err := r.reconcileRedis(context.Background(), instance, nil)
 
 	require.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
 	assert.False(t, createCalled)
 	assert.False(t, sentinelCalled)
-	assert.Equal(t, []string{"example-replication-1"}, askedSentinelAbout)
 }
 
 // Sentinel has failed over: the promoted pod has the surviving replica attached,
@@ -169,6 +338,7 @@ func TestReconcileRedisConfiguresSentinelForLoneMasterWithAttachedReplicasWhenTo
 	sentinelCalled := false
 	var gotMaster string
 	r := &Reconciler{
+		Client:                   emptyCtrlClient(),
 		StatefulSet:              &fakeStatefulSetService{},
 		K8sClient:                fake.NewSimpleClientset(),
 		RedisReplicationTopology: topologyOf([]string{"example-replication-2"}, []string{"example-replication-1"}, []string{"example-replication-0"}),
@@ -185,7 +355,7 @@ func TestReconcileRedisConfiguresSentinelForLoneMasterWithAttachedReplicasWhenTo
 	instance := newSentinelReplicationInstanceForTest()
 	instance.Status.MasterNode = "example-replication-0"
 
-	result, err := r.reconcileRedis(context.Background(), instance)
+	result, err := r.reconcileRedis(context.Background(), instance, nil)
 
 	require.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
@@ -202,8 +372,9 @@ func TestReconcileRedisConfiguresSentinelForLoneMasterThatSentinelReports(t *tes
 	sentinelCalled := false
 	var gotMaster string
 	r := &Reconciler{
+		Client:                   emptyCtrlClient(),
 		StatefulSet:              &fakeStatefulSetService{},
-		K8sClient:                fake.NewSimpleClientset(),
+		K8sClient:                fake.NewSimpleClientset(newRunningPodForTest("default", pod1, "10.0.0.11", nil, true)),
 		RedisReplicationTopology: topologyOf([]string{"example-replication-1"}, nil, []string{"example-replication-0"}),
 		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
 			return ""
@@ -213,13 +384,12 @@ func TestReconcileRedisConfiguresSentinelForLoneMasterThatSentinelReports(t *tes
 			gotMaster = master
 			return nil
 		},
-		SentinelMonitoredMaster: sentinelMonitoring("example-replication-1"),
 	}
 	instance := newSentinelReplicationInstanceForTest()
 	instance.Spec.Size = ptr.To(int32(2))
 	instance.Status.MasterNode = "example-replication-0"
 
-	result, err := r.reconcileRedis(context.Background(), instance)
+	result, err := r.reconcileRedis(context.Background(), instance, testObservation("example-replication-1"))
 
 	require.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
@@ -227,11 +397,11 @@ func TestReconcileRedisConfiguresSentinelForLoneMasterThatSentinelReports(t *tes
 	assert.Equal(t, "example-replication-1", gotMaster)
 }
 
-// If Sentinel cannot be asked, the candidate stays unconfirmed; the reconcile
-// itself still succeeds and retries on its normal cadence.
-func TestReconcileRedisSkipsSentinelReconfigurationWhenSentinelCannotBeAsked(t *testing.T) {
+// A candidate lookup failure must stop Sentinel reconfiguration.
+func TestReconcileRedisSkipsSentinelReconfigurationWhenCandidateCannotBeFetched(t *testing.T) {
 	sentinelCalled := false
 	r := &Reconciler{
+		Client:                   emptyCtrlClient(),
 		StatefulSet:              &fakeStatefulSetService{},
 		K8sClient:                fake.NewSimpleClientset(),
 		RedisReplicationTopology: topologyOf([]string{"example-replication-1"}, nil, []string{"example-replication-0", "example-replication-2"}),
@@ -242,29 +412,22 @@ func TestReconcileRedisSkipsSentinelReconfigurationWhenSentinelCannotBeAsked(t *
 			sentinelCalled = true
 			return nil
 		},
-		SentinelMonitoredMaster: func(context.Context, *rrvb2.RedisReplication, []string) (string, error) {
-			return "", errors.New("sentinel unreachable")
-		},
 	}
 
-	result, err := r.reconcileRedis(context.Background(), newSentinelReplicationInstanceForTest())
+	result, err := r.reconcileRedis(context.Background(), newSentinelReplicationInstanceForTest(), testObservation(pod1))
 
-	require.NoError(t, err)
+	require.ErrorContains(t, err, pod1)
 	assert.Equal(t, ctrl.Result{}, result)
 	assert.False(t, sentinelCalled)
 }
 
-// The recorded master was lost, Sentinel promoted the other pod, and the old
-// master is back as an empty standalone master before the promotion was ever
-// recorded. Two replica-less masters and a stale Status.MasterNode are exactly
-// what the bootstrap election would resolve the wrong way round; Sentinel's
-// pick takes precedence so the returning pod is attached under the promoted one.
-func TestReconcileRedisAttachesReturningMasterUnderTheMasterSentinelMonitors(t *testing.T) {
+func TestReconcileRedisAttachesUntrackedMasterUnderTheMasterSentinelMonitors(t *testing.T) {
 	var gotPods []string
 	var gotMaster, gotSentinelMaster string
 	r := &Reconciler{
+		Client:                   emptyCtrlClient(),
 		StatefulSet:              &fakeStatefulSetService{},
-		K8sClient:                fake.NewSimpleClientset(),
+		K8sClient:                fake.NewSimpleClientset(newRunningPodForTest("default", pod0, "10.0.0.10", nil, true), newRunningPodForTest("default", pod1, "10.0.0.11", nil, true)),
 		RedisReplicationTopology: topologyOf([]string{"example-replication-0", "example-replication-1"}, nil, nil),
 		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
 			return ""
@@ -278,13 +441,13 @@ func TestReconcileRedisAttachesReturningMasterUnderTheMasterSentinelMonitors(t *
 			gotSentinelMaster = master
 			return nil
 		},
-		SentinelMonitoredMaster: sentinelMonitoring("example-replication-1"),
+		Checker: keyCountsOf(map[string]int64{"example-replication-0": 0, "example-replication-1": 120}),
 	}
 	instance := newSentinelReplicationInstanceForTest()
 	instance.Spec.Size = ptr.To(int32(2))
 	instance.Status.MasterNode = "example-replication-0"
 
-	result, err := r.reconcileRedis(context.Background(), instance)
+	result, err := r.reconcileRedis(context.Background(), instance, testObservation("example-replication-1"))
 
 	require.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
@@ -293,52 +456,14 @@ func TestReconcileRedisAttachesReturningMasterUnderTheMasterSentinelMonitors(t *
 	assert.Equal(t, "example-replication-1", gotSentinelMaster)
 }
 
-// With every pod observed a lone master is conclusive on its own.
-//
-// FORK DIVERGENCE — do not "fix" this back on a future rebase. Upstream wraps the lone-master
-// enforcement in `currentRealMaster == "" && !instance.EnableSentinel()`, so with sentinel ENABLED
-// (as here, and as on the whole apexanalytix fleet) it never re-stitches and this test needed no
-// CreateRedisReplicationLink hook at all. Fork commit cf1d993e removes that gate deliberately:
-// Sentinel only reconfigures replicas during a FAILOVER, so a replica that drifted off a
-// still-live master is repaired by neither layer. Enforcement therefore now RUNS here, and the
-// hook has to be injected — without it the call falls through to the real
-// k8sutils.CreateMasterSlaveReplication against a fake clientset and the reconcile requeues.
-func TestReconcileRedisConfiguresSentinelForLoneMasterWhenTopologyIsComplete(t *testing.T) {
-	sentinelCalled := false
-	linkCalled := false
-	var gotMaster string
-	var gotLinkPods []string
-	r := &Reconciler{
-		StatefulSet:              &fakeStatefulSetService{},
-		K8sClient:                fake.NewSimpleClientset(),
-		RedisReplicationTopology: topologyOf([]string{"example-replication-1"}, []string{"example-replication-0", "example-replication-2"}, nil),
-		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
-			return ""
-		},
-		CreateRedisReplicationLink: func(_ context.Context, _ kubernetes.Interface, _ *rrvb2.RedisReplication, pods []string, _ string) error {
-			linkCalled = true
-			gotLinkPods = append([]string{}, pods...)
-			return nil
-		},
-		ConfigureSentinel: func(_ context.Context, _ *rrvb2.RedisReplication, master string) error {
-			sentinelCalled = true
-			gotMaster = master
-			return nil
-		},
+func TestReconcileConfiguresUninitializedSentinelsForLoneMaster(t *testing.T) {
+	f := newRecoveryFixture(t)
+	for host := range f.sentinel {
+		f.sentinel[host] = nil
 	}
-
-	result, err := r.reconcileRedis(context.Background(), newSentinelReplicationInstanceForTest())
-
-	require.NoError(t, err)
-	assert.Equal(t, ctrl.Result{}, result)
-	assert.True(t, sentinelCalled)
-	assert.Equal(t, "example-replication-1", gotMaster)
-	// The fork's continuous enforcement: it runs even with sentinel enabled, over every observed
-	// pod, which is precisely what upstream's gate suppresses.
-	assert.True(t, linkCalled, "fork enforces the master-slave stitch even when sentinel is enabled")
-	assert.ElementsMatch(t,
-		[]string{"example-replication-1", "example-replication-0", "example-replication-2"},
-		gotLinkPods)
+	require.Equal(t, 30*time.Second, f.reconcile(t))
+	require.Equal(t, []string{f.inst.Name + "-1"}, f.configured)
+	require.Empty(t, f.writes)
 }
 
 // Every pod answered and every one of them is a replica: there is no master,
@@ -369,7 +494,7 @@ func TestReconcileStatusClearsMasterWhenEveryPodReportsSlave(t *testing.T) {
 		},
 	}
 
-	result, err := r.reconcileStatus(context.Background(), instance)
+	result, err := r.reconcileStatus(context.Background(), instance, nil)
 
 	require.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
@@ -406,7 +531,7 @@ func TestReconcileStatusKeepsLastKnownMasterWhenMastersCannotBeToldApart(t *test
 		},
 	}
 
-	result, err := r.reconcileStatus(context.Background(), instance)
+	result, err := r.reconcileStatus(context.Background(), instance, nil)
 
 	require.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
@@ -443,7 +568,7 @@ func TestReconcileStatusKeepsLastKnownMasterWhenNoMasterIsObserved(t *testing.T)
 		},
 	}
 
-	result, err := r.reconcileStatus(context.Background(), instance)
+	result, err := r.reconcileStatus(context.Background(), instance, nil)
 
 	require.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
@@ -481,7 +606,7 @@ func TestReconcileStatusUpdatesMasterWhenANewMasterIsObserved(t *testing.T) {
 		},
 	}
 
-	result, err := r.reconcileStatus(context.Background(), instance)
+	result, err := r.reconcileStatus(context.Background(), instance, nil)
 
 	require.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
@@ -520,7 +645,7 @@ func TestReconcileStatusUpdatesMasterWhenANewMasterWithAttachedReplicasIsObserve
 		},
 	}
 
-	result, err := r.reconcileStatus(context.Background(), instance)
+	result, err := r.reconcileStatus(context.Background(), instance, nil)
 
 	require.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
@@ -569,16 +694,19 @@ func TestReconcileStatusKeepsLastKnownMasterWhenOnlyAStandaloneMasterIsObserved(
 			healer := &fakeHealer{}
 			r := &Reconciler{
 				Client:                   ctrlClient,
-				K8sClient:                fake.NewSimpleClientset(),
+				K8sClient:                fake.NewSimpleClientset(newRunningPodForTest("default", pod1, "10.0.0.11", nil, true)),
 				Healer:                   healer,
 				RedisReplicationTopology: topologyOf([]string{"example-replication-1"}, []string{"example-replication-2"}, []string{"example-replication-0"}),
 				RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
 					return ""
 				},
-				SentinelMonitoredMaster: sentinelMonitoring(""),
 			}
 
-			result, err := r.reconcileStatus(context.Background(), instance)
+			var obs *redischecker.SentinelObservation
+			if instance.EnableSentinel() {
+				obs = testObservation(pod0)
+			}
+			result, err := r.reconcileStatus(context.Background(), instance, obs)
 
 			require.NoError(t, err)
 			assert.Equal(t, ctrl.Result{}, result)
@@ -615,16 +743,15 @@ func TestReconcileStatusRecordsPromotedMasterReportedBySentinel(t *testing.T) {
 	healer := &fakeHealer{}
 	r := &Reconciler{
 		Client:                   ctrlClient,
-		K8sClient:                fake.NewSimpleClientset(),
+		K8sClient:                fake.NewSimpleClientset(newRunningPodForTest("default", pod1, "10.0.0.11", nil, true)),
 		Healer:                   healer,
 		RedisReplicationTopology: topologyOf([]string{"example-replication-1"}, nil, []string{"example-replication-0"}),
 		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
 			return ""
 		},
-		SentinelMonitoredMaster: sentinelMonitoring("example-replication-1"),
 	}
 
-	result, err := r.reconcileStatus(context.Background(), instance)
+	result, err := r.reconcileStatus(context.Background(), instance, testObservation("example-replication-1"))
 
 	require.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
@@ -663,7 +790,7 @@ func TestReconcileStatusLeavesMasterUnsetWhenOnlyAStandaloneMasterIsObservedDuri
 		},
 	}
 
-	result, err := r.reconcileStatus(context.Background(), instance)
+	result, err := r.reconcileStatus(context.Background(), instance, nil)
 
 	require.NoError(t, err)
 	assert.Equal(t, ctrl.Result{}, result)
@@ -673,26 +800,26 @@ func TestReconcileStatusLeavesMasterUnsetWhenOnlyAStandaloneMasterIsObservedDuri
 	assert.Empty(t, updated.Status.MasterNode)
 }
 
-// The rule itself, branch by branch, including which checks settle the answer
-// before Sentinel has to be asked.
-func TestObservedRedisReplicationMaster(t *testing.T) {
-	const (
-		pod0 = "example-replication-0"
-		pod1 = "example-replication-1"
-		pod2 = "example-replication-2"
-	)
-	tests := []struct {
-		name           string
-		sentinel       bool
-		recorded       string
-		topology       k8sutils.RedisReplicationTopology
-		realMaster     string
-		sentinelMaster string
-		sentinelErr    error
-		wantMaster     string
-		wantConfirmed  bool
-		wantAsked      bool
-	}{
+type observedMasterCase struct {
+	name           string
+	sentinel       bool
+	recorded       string
+	topology       k8sutils.RedisReplicationTopology
+	realMaster     string
+	sentinelMaster string
+	incomplete     bool
+	wantMaster     string
+	wantConfirmed  bool
+}
+
+const (
+	pod0 = "example-replication-0"
+	pod1 = "example-replication-1"
+	pod2 = "example-replication-2"
+)
+
+func loneMasterCases() []observedMasterCase {
+	return []observedMasterCase{
 		{
 			name:     "no master observed",
 			topology: k8sutils.RedisReplicationTopology{Slaves: []string{pod1, pod2}, Unobserved: []string{pod0}},
@@ -727,21 +854,27 @@ func TestObservedRedisReplicationMaster(t *testing.T) {
 			name:     "without sentinel a standalone pod during bootstrap is a candidate only",
 			topology: k8sutils.RedisReplicationTopology{Masters: []string{pod0}, Unobserved: []string{pod1, pod2}},
 		},
+	}
+}
+
+func sentinelMasterCases() []observedMasterCase {
+	return []observedMasterCase{
 		{
-			name:          "with sentinel a complete topology is conclusive without asking",
+			name:          "with sentinel a complete topology is conclusive without an election",
 			sentinel:      true,
 			topology:      k8sutils.RedisReplicationTopology{Masters: []string{pod1}, Slaves: []string{pod0, pod2}},
 			wantMaster:    pod1,
 			wantConfirmed: true,
 		},
 		{
-			name:          "with sentinel attached replicas settle it without asking",
-			sentinel:      true,
-			recorded:      pod0,
-			topology:      k8sutils.RedisReplicationTopology{Masters: []string{pod1}, Slaves: []string{pod2}, Unobserved: []string{pod0}},
-			realMaster:    pod1,
-			wantMaster:    pod1,
-			wantConfirmed: true,
+			name:           "attached replicas settle a single master despite a stale Sentinel election",
+			sentinelMaster: pod0,
+			sentinel:       true,
+			recorded:       pod0,
+			topology:       k8sutils.RedisReplicationTopology{Masters: []string{pod1}, Slaves: []string{pod2}, Unobserved: []string{pod0}},
+			realMaster:     pod1,
+			wantMaster:     pod1,
+			wantConfirmed:  true,
 		},
 		{
 			name:           "with sentinel the pod sentinel monitors is the master",
@@ -751,28 +884,32 @@ func TestObservedRedisReplicationMaster(t *testing.T) {
 			sentinelMaster: pod1,
 			wantMaster:     pod1,
 			wantConfirmed:  true,
-			wantAsked:      true,
 		},
 		{
 			// The recorded master was replaced by a failover this controller
 			// never saw and came back as an empty standalone master; being
 			// recorded proves nothing under Sentinel.
-			name:      "with sentinel the recorded master proves nothing on its own",
-			sentinel:  true,
-			recorded:  pod0,
-			topology:  k8sutils.RedisReplicationTopology{Masters: []string{pod0}, Slaves: []string{pod1}, Unobserved: []string{pod2}},
-			wantAsked: true,
+			name:     "with sentinel the recorded master proves nothing on its own",
+			sentinel: true,
+			recorded: pod0,
+			topology: k8sutils.RedisReplicationTopology{Masters: []string{pod0}, Slaves: []string{pod1}, Unobserved: []string{pod2}},
 		},
 		{
-			name:        "with sentinel an unanswered question leaves the candidate unconfirmed",
-			sentinel:    true,
-			recorded:    pod0,
-			topology:    k8sutils.RedisReplicationTopology{Masters: []string{pod0}, Unobserved: []string{pod1, pod2}},
-			sentinelErr: errors.New("sentinel unreachable"),
-			wantAsked:   true,
+			name:       "with sentinel an unanswered question leaves the candidate unconfirmed",
+			sentinel:   true,
+			recorded:   pod0,
+			topology:   k8sutils.RedisReplicationTopology{Masters: []string{pod0}, Unobserved: []string{pod1, pod2}},
+			incomplete: true,
 		},
+	}
+}
+
+func multipleMasterCases() []observedMasterCase {
+	return []observedMasterCase{
 		{
-			name:          "several masters resolve through attached replicas",
+			// Several masters are always checked against Sentinel first; without a
+			// linked Sentinel (or before monitoring begins) attached replicas decide.
+			name:          "several masters resolve through attached replicas when no sentinel quorum names one",
 			topology:      k8sutils.RedisReplicationTopology{Masters: []string{pod0, pod1}, Slaves: []string{pod2}},
 			realMaster:    pod1,
 			wantMaster:    pod1,
@@ -784,7 +921,31 @@ func TestObservedRedisReplicationMaster(t *testing.T) {
 			topology: k8sutils.RedisReplicationTopology{Masters: []string{pod0, pod1, pod2}},
 		},
 		{
-			name:          "with sentinel several masters with replicas settle without asking",
+			// Right after a failover the promoted pod has no replica yet while the
+			// old master still has some: Sentinel wins over attached replicas.
+			name:           "several masters follow a standalone sentinel quorum over attached replicas",
+			topology:       k8sutils.RedisReplicationTopology{Masters: []string{pod0, pod1}, Slaves: []string{pod2}},
+			realMaster:     pod1,
+			sentinelMaster: pod0,
+			wantMaster:     pod0,
+			wantConfirmed:  true,
+		},
+		{
+			name:           "with sentinel several masters follow the sentinel quorum over attached replicas",
+			sentinel:       true,
+			topology:       k8sutils.RedisReplicationTopology{Masters: []string{pod0, pod1}, Slaves: []string{pod2}},
+			realMaster:     pod1,
+			sentinelMaster: pod0,
+			wantMaster:     pod0,
+			wantConfirmed:  true,
+		},
+	}
+}
+
+func embeddedMultipleMasterCases() []observedMasterCase {
+	return []observedMasterCase{
+		{
+			name:          "with sentinel several masters fall back to attached replicas when sentinel names none",
 			sentinel:      true,
 			topology:      k8sutils.RedisReplicationTopology{Masters: []string{pod0, pod1}, Slaves: []string{pod2}},
 			realMaster:    pod1,
@@ -799,37 +960,34 @@ func TestObservedRedisReplicationMaster(t *testing.T) {
 			sentinelMaster: pod1,
 			wantMaster:     pod1,
 			wantConfirmed:  true,
-			wantAsked:      true,
 		},
 		{
-			name:      "with sentinel several replica-less masters stay unresolved when sentinel monitors none of them",
-			sentinel:  true,
-			recorded:  pod0,
-			topology:  k8sutils.RedisReplicationTopology{Masters: []string{pod0, pod1}, Unobserved: []string{pod2}},
-			wantAsked: true,
+			name:     "with sentinel several replica-less masters stay unresolved when sentinel monitors none of them",
+			sentinel: true,
+			recorded: pod0,
+			topology: k8sutils.RedisReplicationTopology{Masters: []string{pod0, pod1}, Unobserved: []string{pod2}},
 		},
 		{
-			name:        "with sentinel several replica-less masters stay unresolved when sentinel cannot be asked",
-			sentinel:    true,
-			recorded:    pod0,
-			topology:    k8sutils.RedisReplicationTopology{Masters: []string{pod0, pod1}},
-			sentinelErr: errors.New("sentinel unreachable"),
-			wantAsked:   true,
+			name:       "with sentinel several replica-less masters stay unresolved when sentinel cannot be asked",
+			sentinel:   true,
+			recorded:   pod0,
+			topology:   k8sutils.RedisReplicationTopology{Masters: []string{pod0, pod1}},
+			incomplete: true,
 		},
 	}
+}
+
+func TestObservedRedisReplicationMaster(t *testing.T) {
+	tests := append(loneMasterCases(), sentinelMasterCases()...)
+	tests = append(tests, multipleMasterCases()...)
+	tests = append(tests, embeddedMultipleMasterCases()...)
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			sentinelAsked := false
 			r := &Reconciler{
-				K8sClient: fake.NewSimpleClientset(),
+				K8sClient: fake.NewSimpleClientset(newRunningPodForTest("default", pod0, "10.0.0.10", nil, true), newRunningPodForTest("default", pod1, "10.0.0.11", nil, true)),
 				RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
 					return tt.realMaster
-				},
-				SentinelMonitoredMaster: func(_ context.Context, _ *rrvb2.RedisReplication, candidates []string) (string, error) {
-					sentinelAsked = true
-					assert.Equal(t, tt.topology.Masters, candidates)
-					return tt.sentinelMaster, tt.sentinelErr
 				},
 			}
 			instance := newReplicationInstanceForTest()
@@ -838,36 +996,43 @@ func TestObservedRedisReplicationMaster(t *testing.T) {
 			}
 			instance.Status.MasterNode = tt.recorded
 
-			master, confirmed := r.observedRedisReplicationMaster(context.Background(), instance, tt.topology, redishealer.SentinelVote{})
-
+			var obs *redischecker.SentinelObservation
+			if tt.sentinel || tt.sentinelMaster != "" {
+				obs = testObservation(tt.sentinelMaster)
+			}
+			if tt.incomplete {
+				obs.Incomplete = true
+				obs.Monitored = 1
+			}
+			master, err := r.observedRedisReplicationMaster(context.Background(), instance, tt.topology, obs)
+			if tt.incomplete {
+				require.ErrorIs(t, err, redischecker.ErrSentinelUnconverged)
+			} else {
+				require.NoError(t, err)
+			}
 			assert.Equal(t, tt.wantMaster, master)
-			assert.Equal(t, tt.wantConfirmed, confirmed)
-			assert.Equal(t, master != "", confirmed, "a master is returned exactly when it is confirmed")
-			assert.Equal(t, tt.wantAsked, sentinelAsked, "sentinel is asked only when completeness and attached replicas cannot settle it")
+			assert.Equal(t, tt.wantConfirmed, master != "")
 		})
 	}
 }
 
-func TestQuerySentinelMonitoredMaster(t *testing.T) {
-	const (
-		pod0 = "example-replication-0"
-		pod1 = "example-replication-1"
-	)
-	instance := newSentinelReplicationInstanceForTest()
-	pod1Hostname := replicationPodHostname(instance, pod1)
+type sentinelQueryCase struct {
+	wantErr      error
+	name         string
+	candidates   []string
+	pod1IP       string
+	sentinelInfo map[string]map[string]string
+	sentinelErr  map[string]error
+	want         string
+}
 
-	tests := []struct {
-		name         string
-		candidates   []string
-		pod1IP       string
-		sentinelInfo map[string]*redis.InfoSentinelResult
-		sentinelErr  map[string]error
-		want         string
-	}{
+func candidateAddressCases() []sentinelQueryCase {
+	pod1Hostname := replicationPodHostname(newSentinelReplicationInstanceForTest(), pod1)
+	return []sentinelQueryCase{
 		{
 			name:       "a quorum reports the candidate by IP",
 			candidates: []string{pod1},
-			sentinelInfo: map[string]*redis.InfoSentinelResult{
+			sentinelInfo: map[string]map[string]string{
 				"10.0.1.10": sentinelInfoMonitoring("10.0.0.11:6379"),
 				"10.0.1.11": sentinelInfoMonitoring("10.0.0.11:6379"),
 				"10.0.1.12": sentinelInfoMonitoring("10.0.0.10:6379"),
@@ -875,9 +1040,9 @@ func TestQuerySentinelMonitoredMaster(t *testing.T) {
 			want: pod1,
 		},
 		{
-			name:       "a single sentinel is not a quorum",
+			name: "a single sentinel is not a quorum", wantErr: redischecker.ErrElectedMasterUnverified,
 			candidates: []string{pod1},
-			sentinelInfo: map[string]*redis.InfoSentinelResult{
+			sentinelInfo: map[string]map[string]string{
 				"10.0.1.10": sentinelInfoMonitoring("10.0.0.11:6379"),
 				"10.0.1.11": sentinelInfoMonitoring("10.0.0.10:6379"),
 				"10.0.1.12": sentinelInfoMonitoring("10.0.0.10:6379"),
@@ -887,7 +1052,7 @@ func TestQuerySentinelMonitoredMaster(t *testing.T) {
 		{
 			name:       "a quorum reports the candidate by hostname",
 			candidates: []string{pod1},
-			sentinelInfo: map[string]*redis.InfoSentinelResult{
+			sentinelInfo: map[string]map[string]string{
 				"10.0.1.10": sentinelInfoMonitoring(pod1Hostname + ":6379"),
 				"10.0.1.11": sentinelInfoMonitoring(pod1Hostname + ":6379"),
 				"10.0.1.12": sentinelInfoMonitoring(pod1Hostname + ":6379"),
@@ -895,31 +1060,35 @@ func TestQuerySentinelMonitoredMaster(t *testing.T) {
 			want: pod1,
 		},
 		{
-			// INFO sentinel prints IPv6 addresses without brackets.
 			name:       "a quorum reports the candidate by unbracketed IPv6",
 			candidates: []string{pod1},
-			pod1IP:     "fd00::11",
-			sentinelInfo: map[string]*redis.InfoSentinelResult{
-				"10.0.1.10": sentinelInfoMonitoring("fd00::11:6379"),
-				"10.0.1.11": sentinelInfoMonitoring("fd00::11:6379"),
-				"10.0.1.12": sentinelInfoMonitoring("fd00::11:6379"),
+			pod1IP:     "fd00:0000:0000:0000:0000:0000:0000:0011",
+			sentinelInfo: map[string]map[string]string{
+				"10.0.1.10": sentinelInfoMonitoring("fd00::11"),
+				"10.0.1.11": sentinelInfoMonitoring("fd00::11"),
+				"10.0.1.12": sentinelInfoMonitoring("fd00::11"),
 			},
 			want: pod1,
 		},
+	}
+}
+
+func sentinelVoteCases() []sentinelQueryCase {
+	return []sentinelQueryCase{
 		{
 			name:       "another master group is ignored",
 			candidates: []string{pod1},
-			sentinelInfo: map[string]*redis.InfoSentinelResult{
-				"10.0.1.10": {Masters: []redis.SentinelMasterInfo{{Name: "othermaster", Address: "10.0.0.11:6379"}}},
-				"10.0.1.11": {Masters: []redis.SentinelMasterInfo{{Name: "othermaster", Address: "10.0.0.11:6379"}}},
-				"10.0.1.12": {Masters: []redis.SentinelMasterInfo{{Name: "othermaster", Address: "10.0.0.11:6379"}}},
+			sentinelInfo: map[string]map[string]string{
+				"10.0.1.10": standaloneSentinelInfo("othermaster", "10.0.0.11"),
+				"10.0.1.11": standaloneSentinelInfo("othermaster", "10.0.0.11"),
+				"10.0.1.12": standaloneSentinelInfo("othermaster", "10.0.0.11"),
 			},
 			want: "",
 		},
 		{
 			name:       "an unreachable sentinel is skipped and the rest can still form a quorum",
 			candidates: []string{pod1},
-			sentinelInfo: map[string]*redis.InfoSentinelResult{
+			sentinelInfo: map[string]map[string]string{
 				"10.0.1.10": sentinelInfoMonitoring("10.0.0.11:6379"),
 				"10.0.1.11": sentinelInfoMonitoring("10.0.0.11:6379"),
 			},
@@ -929,7 +1098,7 @@ func TestQuerySentinelMonitoredMaster(t *testing.T) {
 		{
 			name:       "among several candidates the one with a quorum is returned",
 			candidates: []string{pod0, pod1},
-			sentinelInfo: map[string]*redis.InfoSentinelResult{
+			sentinelInfo: map[string]map[string]string{
 				"10.0.1.10": sentinelInfoMonitoring("10.0.0.11:6379"),
 				"10.0.1.11": sentinelInfoMonitoring("10.0.0.11:6379"),
 				"10.0.1.12": sentinelInfoMonitoring("10.0.0.10:6379"),
@@ -937,9 +1106,9 @@ func TestQuerySentinelMonitoredMaster(t *testing.T) {
 			want: pod1,
 		},
 		{
-			name:       "a monitored pod that is not a candidate elects nobody",
+			name: "a monitored pod that is not a candidate elects nobody", wantErr: redischecker.ErrElectedMasterUnverified,
 			candidates: []string{pod0},
-			sentinelInfo: map[string]*redis.InfoSentinelResult{
+			sentinelInfo: map[string]map[string]string{
 				"10.0.1.10": sentinelInfoMonitoring("10.0.0.11:6379"),
 				"10.0.1.11": sentinelInfoMonitoring("10.0.0.11:6379"),
 				"10.0.1.12": sentinelInfoMonitoring("10.0.0.11:6379"),
@@ -947,6 +1116,11 @@ func TestQuerySentinelMonitoredMaster(t *testing.T) {
 			want: "",
 		},
 	}
+}
+
+func TestQuerySentinelMonitoredMaster(t *testing.T) {
+	instance := newSentinelReplicationInstanceForTest()
+	tests := append(candidateAddressCases(), sentinelVoteCases()...)
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -955,6 +1129,7 @@ func TestQuerySentinelMonitoredMaster(t *testing.T) {
 				pod1IP = "10.0.0.11"
 			}
 			objects := []runtime.Object{
+				replicationSTS(instance), embeddedSentinelSTS(instance),
 				newRunningPodForTest(instance.Namespace, pod0, "10.0.0.10", nil, true),
 				newRunningPodForTest(instance.Namespace, pod1, pod1IP, nil, true),
 			}
@@ -970,7 +1145,7 @@ func TestQuerySentinelMonitoredMaster(t *testing.T) {
 
 			got, err := r.querySentinelMonitoredMaster(context.Background(), redisClient, instance, tt.candidates)
 
-			require.NoError(t, err)
+			require.ErrorIs(t, err, tt.wantErr)
 			assert.Equal(t, tt.want, got)
 			assert.ElementsMatch(t, []string{"10.0.1.10", "10.0.1.11", "10.0.1.12"}, redisClient.connectedHosts)
 		})
@@ -980,42 +1155,24 @@ func TestQuerySentinelMonitoredMaster(t *testing.T) {
 func TestQuerySentinelMonitoredMasterFailsWhenACandidateCannotBeFetched(t *testing.T) {
 	r := &Reconciler{K8sClient: fake.NewSimpleClientset()}
 
-	_, err := r.querySentinelMonitoredMaster(context.Background(), &fakeSentinelInfoClient{}, newSentinelReplicationInstanceForTest(), []string{"example-replication-1"})
+	_, err := r.electedCandidate(context.Background(), newSentinelReplicationInstanceForTest(), []string{pod1}, "10.0.0.11")
 
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "example-replication-1")
 }
 
-func TestSentinelAddressHost(t *testing.T) {
-	tests := map[string]string{
-		"10.0.0.11:6379":  "10.0.0.11",
-		"fd00::11:6379":   "fd00::11",
-		"[fd00::11]:6379": "fd00::11",
-		"example-replication-1.example-replication-headless.default.svc.cluster.local:6379": "example-replication-1.example-replication-headless.default.svc.cluster.local",
-		"10.0.0.11": "10.0.0.11",
+func testObservation(master string) *redischecker.SentinelObservation {
+	obs := &redischecker.SentinelObservation{}
+	if master != "" {
+		obs.Monitored = 3
+		obs.TrackedReplicas = map[string]bool{pod0: false, pod1: false, pod2: false}
+		obs.ElectedHost = replicationPodHostname(newReplicationInstanceForTest(), master)
 	}
-	for address, want := range tests {
-		assert.Equal(t, want, sentinelAddressHost(address), address)
-	}
+	return obs
 }
 
-func sentinelInfoMonitoring(address string) *redis.InfoSentinelResult {
-	return &redis.InfoSentinelResult{
-		Masters: []redis.SentinelMasterInfo{{Name: masterGroupName, Status: "ok", Address: address, Slaves: 1, Sentinels: 3}},
-	}
-}
-
-// sentinelMonitoring stands in for a Sentinel quorum that monitors master, or
-// nobody when master is empty; it only ever answers with one of the candidates.
-func sentinelMonitoring(master string) func(context.Context, *rrvb2.RedisReplication, []string) (string, error) {
-	return func(_ context.Context, _ *rrvb2.RedisReplication, candidates []string) (string, error) {
-		for _, candidate := range candidates {
-			if candidate == master {
-				return master, nil
-			}
-		}
-		return "", nil
-	}
+func sentinelInfoMonitoring(address string) map[string]string {
+	return standaloneSentinelInfo(masterGroupName, address)
 }
 
 func newRunningPodForTest(namespace, name, podIP string, labels map[string]string, ready bool) *corev1.Pod {
@@ -1034,35 +1191,60 @@ func newRunningPodForTest(namespace, name, podIP string, labels map[string]strin
 }
 
 type fakeSentinelInfoClient struct {
-	connectedHosts []string
-	infoByHost     map[string]*redis.InfoSentinelResult
-	errByHost      map[string]error
+	replicasByHost   map[string][]string
+	replicaErrByHost map[string]error
+	connectedHosts   []string
+	connections      []*redis.ConnectionInfo
+	infoByHost       map[string]map[string]string
+	errByHost        map[string]error
 }
 
 func (f *fakeSentinelInfoClient) Connect(info *redis.ConnectionInfo) redis.Service {
 	f.connectedHosts = append(f.connectedHosts, info.Host)
-	return &fakeSentinelInfoService{info: f.infoByHost[info.Host], err: f.errByHost[info.Host]}
+	f.connections = append(f.connections, info)
+	return &fakeSentinelInfoService{replicas: f.replicasByHost[info.Host], replicaErr: f.replicaErrByHost[info.Host], info: f.infoByHost[info.Host], err: f.errByHost[info.Host]}
 }
 
 type fakeSentinelInfoService struct {
-	info *redis.InfoSentinelResult
-	err  error
+	replicas       []string
+	replicaErr     error
+	monitoredGroup string
+	info           map[string]string
+	err            error
+}
+
+func (f *fakeSentinelInfoService) SentinelMaster(_ context.Context, group string) (map[string]string, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	if f.info["name"] != group {
+		return nil, nil
+	}
+	return f.info, nil
+}
+
+func (f *fakeSentinelInfoService) SentinelReplicas(_ context.Context, group string) ([]string, error) {
+	if f.info["name"] != group {
+		return nil, errors.New("unexpected Sentinel master group")
+	}
+	return f.replicas, f.replicaErr
 }
 
 func (f *fakeSentinelInfoService) IsMaster(context.Context) (bool, error) { return false, nil }
-
-func (f *fakeSentinelInfoService) ReplicationInfo(context.Context) (string, error) { return "", nil }
-
-func (f *fakeSentinelInfoService) SentinelMaster(context.Context, string) (map[string]string, error) {
-	return nil, nil
-}
 
 func (f *fakeSentinelInfoService) GetAttachedReplicaCount(context.Context) (int, error) {
 	return 0, nil
 }
 
-func (f *fakeSentinelInfoService) SentinelMonitor(context.Context, *redis.ConnectionInfo, string, string) error {
-	return nil
+func (f *fakeSentinelInfoService) ReplicationInfo(context.Context) (string, error) { return "", nil }
+
+func (f *fakeSentinelInfoService) GetKeyCount(context.Context) (int64, error) {
+	return 0, nil
+}
+
+func (f *fakeSentinelInfoService) SentinelMonitor(_ context.Context, _ *redis.ConnectionInfo, group, _ string) error {
+	f.monitoredGroup = group
+	return f.err
 }
 
 func (f *fakeSentinelInfoService) SentinelSet(context.Context, string, string, string) error {
@@ -1072,7 +1254,10 @@ func (f *fakeSentinelInfoService) SentinelSet(context.Context, string, string, s
 func (f *fakeSentinelInfoService) SentinelReset(context.Context, string) error { return nil }
 
 func (f *fakeSentinelInfoService) GetInfoSentinel(context.Context) (*redis.InfoSentinelResult, error) {
-	return f.info, f.err
+	if f.monitoredGroup == "" {
+		panic("unexpected INFO sentinel during observation")
+	}
+	return &redis.InfoSentinelResult{Masters: []redis.SentinelMasterInfo{{Name: f.monitoredGroup}}}, nil
 }
 
 func (f *fakeSentinelInfoService) GetClusterInfo(context.Context) (*redis.ClusterStatus, error) {
@@ -1082,6 +1267,7 @@ func (f *fakeSentinelInfoService) GetClusterInfo(context.Context) (*redis.Cluste
 func TestReconcileStatusRequeuesWhenTopologyCannotBeObserved(t *testing.T) {
 	healer := &fakeHealer{}
 	r := &Reconciler{
+		Client:    emptyCtrlClient(),
 		K8sClient: fake.NewSimpleClientset(),
 		Healer:    healer,
 		RedisReplicationTopology: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication) (k8sutils.RedisReplicationTopology, error) {
@@ -1089,7 +1275,7 @@ func TestReconcileStatusRequeuesWhenTopologyCannotBeObserved(t *testing.T) {
 		},
 	}
 
-	_, err := r.reconcileStatus(context.Background(), newReplicationInstanceForTest())
+	_, err := r.reconcileStatus(context.Background(), newReplicationInstanceForTest(), nil)
 
 	require.ErrorIs(t, err, context.Canceled)
 	assert.False(t, healer.updateCalled)
@@ -1105,6 +1291,44 @@ func topologyOf(masters, slaves, unobserved []string) func(context.Context, kube
 			Unobserved: unobserved,
 		}, nil
 	}
+}
+
+func keyCountsOf(keyCounts map[string]int64) redischecker.Checker {
+	return &fakeChecker{keyCounts: keyCounts}
+}
+
+type fakeChecker struct {
+	keyCounts map[string]int64
+}
+
+func (f *fakeChecker) GetMasterFromReplication(context.Context, *rrvb2.RedisReplication) (corev1.Pod, error) {
+	return corev1.Pod{}, nil
+}
+
+func (f *fakeChecker) SentinelsMonitoring(context.Context, *rsvb2.RedisSentinel, corev1.Pod) (int, int, error) {
+	return 0, 0, nil
+}
+
+func (f *fakeChecker) GetSentinelElectedMaster(context.Context, *rsvb2.RedisSentinel, *rrvb2.RedisReplication) (corev1.Pod, error) {
+	return corev1.Pod{}, nil
+}
+
+func (f *fakeChecker) GetPassword(context.Context, string, *commonapi.ExistingPasswordSecret) (string, error) {
+	return "", nil
+}
+
+func (f *fakeChecker) GetClusterSlotsAssigned(context.Context, *rcvb2.RedisCluster) (int, error) {
+	return 16384, nil
+}
+
+func (f *fakeChecker) GetReplicationKeyCounts(_ context.Context, _ *rrvb2.RedisReplication, pods []string) (map[string]int64, error) {
+	probed := make(map[string]int64, len(pods))
+	for _, pod := range pods {
+		if keys, ok := f.keyCounts[pod]; ok {
+			probed[pod] = keys
+		}
+	}
+	return probed, nil
 }
 
 func newReplicationInstanceForTest() *rrvb2.RedisReplication {
@@ -1144,7 +1368,7 @@ type fakeHealer struct {
 	master       string
 }
 
-func (f *fakeHealer) SentinelMonitor(context.Context, *rsvb2.RedisSentinel, string) error {
+func (f *fakeHealer) SentinelMonitor(context.Context, *rsvb2.RedisSentinel, corev1.Pod) error {
 	return nil
 }
 
@@ -1152,7 +1376,7 @@ func (f *fakeHealer) SentinelSet(context.Context, *rsvb2.RedisSentinel, string) 
 	return nil
 }
 
-func (f *fakeHealer) SentinelReset(context.Context, *rsvb2.RedisSentinel) error {
+func (f *fakeHealer) SentinelReset(context.Context, *rsvb2.RedisSentinel, *rrvb2.RedisReplication) error {
 	return nil
 }
 
@@ -1160,266 +1384,4 @@ func (f *fakeHealer) UpdateRedisRoleLabel(_ context.Context, _ string, _ map[str
 	f.updateCalled = true
 	f.master = masterPod
 	return nil
-}
-
-// Regression: 2 masters + an ORPHANED replica (one that self-reports role:slave but is attached
-// to nothing live, e.g. left on `replicaof <recycled-IP>` after a master reschedule) must still
-// elect a master and re-stitch replication.
-//
-// Before the fix the fallback chain was additionally gated on len(slaveNodes)==0, so this exact
-// shape — observed live on a tenant with 2 masters + 1 ghost-chasing replica — skipped the whole
-// election and logged "current master could not be identified" every 30s indefinitely. The
-// topology here is COMPLETE (3 observed == Spec.Size 3), so the partial-view guard must not fire.
-func TestReconcileRedisElectsMasterWhenSplitBrainHasOnlyOrphanedReplicas(t *testing.T) {
-	createCalled := false
-	var gotPods []string
-	var gotMaster string
-	r := &Reconciler{
-		K8sClient: fake.NewSimpleClientset(),
-		RedisReplicationTopology: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication) (k8sutils.RedisReplicationTopology, error) {
-			// self-reports slave, but no master has it attached (RealMaster below returns "")
-			return k8sutils.RedisReplicationTopology{
-				Masters: []string{"example-replication-0", "example-replication-1"},
-				Slaves:  []string{"example-replication-2"},
-			}, nil
-		},
-		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
-			return "" // no master has connected_slaves > 0
-		},
-		AttachedReplicasKnown: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) bool {
-			return true // every master's replica count was readable => "" is a genuine zero
-		},
-		CreateRedisReplicationLink: func(_ context.Context, _ kubernetes.Interface, _ *rrvb2.RedisReplication, pods []string, realMaster string) error {
-			createCalled = true
-			gotPods = append([]string{}, pods...)
-			gotMaster = realMaster
-			return nil
-		},
-	}
-
-	result, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest())
-
-	require.NoError(t, err)
-	assert.Equal(t, ctrl.Result{}, result)
-	assert.True(t, createCalled, "expected replication re-stitch to run; an orphaned replica must not block master election")
-	assert.ElementsMatch(t, []string{"example-replication-0", "example-replication-1"}, gotPods)
-	// Status.MasterNode is empty and the fake client cannot reach redis for a best-offset probe,
-	// so the last-resort bootstrap applies: masterNodes[0].
-	assert.Equal(t, "example-replication-0", gotMaster)
-}
-
-// The partial-view guard must STILL hold: an incomplete topology (fewer observed pods than
-// Spec.Size) never elects a master, even with orphaned replicas present.
-func TestReconcileRedisStillSkipsWhenTopologyIncompleteWithOrphanedReplica(t *testing.T) {
-	createCalled := false
-	r := &Reconciler{
-		K8sClient: fake.NewSimpleClientset(),
-		RedisReplicationTopology: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication) (k8sutils.RedisReplicationTopology, error) {
-			// An orphaned replica IS present, but one pod could not be observed.
-			return k8sutils.RedisReplicationTopology{
-				Masters: []string{"example-replication-0", "example-replication-1"},
-				Slaves:  []string{"example-replication-2"},
-				// Unobserved is what makes Complete() false now; the old tests expressed
-				// incompleteness as observedPods < Spec.Size (upstream 04f98953 changed this).
-				Unobserved: []string{"example-replication-3"},
-			}, nil
-		},
-		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
-			return ""
-		},
-		AttachedReplicasKnown: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) bool {
-			return true
-		},
-		CreateRedisReplicationLink: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string, string) error {
-			createCalled = true
-			return nil
-		},
-	}
-
-	instance := newReplicationInstanceForTest()
-	instance.Spec.Size = ptr.To(int32(4)) // expect 4, observe 3 => incomplete view
-	result, err := r.reconcileRedis(context.Background(), instance)
-
-	require.NoError(t, err)
-	assert.Equal(t, ctrl.Result{}, result)
-	assert.False(t, createCalled, "incomplete topology must never elect a master")
-}
-
-// Regression (review finding 1): a STALE Status.MasterNode naming a pod that is now a SLAVE must
-// never be elected. IsPodRunning alone does not catch it — the pod is running fine, it is simply
-// not a master. Electing it would SLAVEOF every real master onto a slave, leaving ZERO masters;
-// the next reconcile sees len(masterNodes)==0, neither branch fires, and the set is permanently
-// wedged — strictly worse than the split-brain being repaired.
-func TestReconcileRedisNeverElectsAStaleStatusMasterThatIsNowASlave(t *testing.T) {
-	createCalled := false
-	var gotMaster string
-	r := &Reconciler{
-		K8sClient: fake.NewSimpleClientset(&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "example-replication-2", Namespace: "default"},
-			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
-		}),
-		RedisReplicationTopology: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication) (k8sutils.RedisReplicationTopology, error) {
-			return k8sutils.RedisReplicationTopology{
-				Masters: []string{"example-replication-0", "example-replication-1"},
-				Slaves:  []string{"example-replication-2"},
-			}, nil
-		},
-		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
-			return ""
-		},
-		AttachedReplicasKnown: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) bool {
-			return true
-		},
-		CreateRedisReplicationLink: func(_ context.Context, _ kubernetes.Interface, _ *rrvb2.RedisReplication, _ []string, realMaster string) error {
-			createCalled = true
-			gotMaster = realMaster
-			return nil
-		},
-	}
-
-	instance := newReplicationInstanceForTest()
-	// Status remembers a pod that has since come back as a replica (the live incident mechanism:
-	// it restarted holding `replicaof <recycled-IP>` in its emptyDir conf).
-	instance.Status.MasterNode = "example-replication-2"
-
-	result, err := r.reconcileRedis(context.Background(), instance)
-
-	require.NoError(t, err)
-	assert.Equal(t, ctrl.Result{}, result)
-	assert.True(t, createCalled)
-	assert.NotEqual(t, "example-replication-2", gotMaster, "must never elect a pod that is not an observed master")
-	assert.Contains(t, []string{"example-replication-0", "example-replication-1"}, gotMaster)
-}
-
-// Regression (review finding 2): realMaster=="" is AMBIGUOUS. checkAttachedSlave returns -1 on any
-// INFO failure and GetRedisReplicationRealMaster collapses that with a genuine connected_slaves==0.
-// When the replica counts could NOT be read we must abstain: a healthy master may exist, and
-// electing another would SLAVEOF it into a resync that discards its writes.
-func TestReconcileRedisAbstainsWhenAttachedReplicaCountsAreUnreadable(t *testing.T) {
-	createCalled := false
-	r := &Reconciler{
-		K8sClient: fake.NewSimpleClientset(),
-		RedisReplicationTopology: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication) (k8sutils.RedisReplicationTopology, error) {
-			return k8sutils.RedisReplicationTopology{
-				Masters: []string{"example-replication-0", "example-replication-1"},
-				Slaves:  []string{"example-replication-2"},
-			}, nil
-		},
-		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
-			return "" // could mean "no replicas" OR "probe failed"
-		},
-		AttachedReplicasKnown: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) bool {
-			return false // a probe failed => we cannot tell
-		},
-		CreateRedisReplicationLink: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string, string) error {
-			createCalled = true
-			return nil
-		},
-	}
-
-	result, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest())
-
-	require.NoError(t, err)
-	assert.Equal(t, ctrl.Result{}, result)
-	assert.False(t, createCalled, "must not elect a master from an unreadable view (possible data loss)")
-}
-
-// Regression: TOTAL MASTER LOSS — no pod reports role:master but replicas exist (the previous
-// master's Pod IP was recycled). Neither the >1 nor the ==1 branch fires, and Sentinel may still
-// consider the stale master "up", so without a ==0 branch the set stays master-less forever.
-func TestReconcileRedisPromotesAReplicaWhenNoMasterRemains(t *testing.T) {
-	createCalled := false
-	var gotPods []string
-	var gotMaster string
-	r := &Reconciler{
-		K8sClient: fake.NewSimpleClientset(),
-		RedisReplicationTopology: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication) (k8sutils.RedisReplicationTopology, error) {
-			// NOBODY is a master
-			return k8sutils.RedisReplicationTopology{
-				Masters: nil,
-				Slaves:  []string{"example-replication-0", "example-replication-1", "example-replication-2"},
-			}, nil
-		},
-		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
-			return ""
-		},
-		CreateRedisReplicationLink: func(_ context.Context, _ kubernetes.Interface, _ *rrvb2.RedisReplication, pods []string, realMaster string) error {
-			createCalled = true
-			gotPods = append([]string{}, pods...)
-			gotMaster = realMaster
-			return nil
-		},
-	}
-
-	result, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest())
-
-	require.NoError(t, err)
-	assert.Equal(t, ctrl.Result{}, result)
-	assert.True(t, createCalled, "a master-less set must promote a replica")
-	assert.Equal(t, "example-replication-0", gotMaster)
-	assert.ElementsMatch(t, []string{"example-replication-0", "example-replication-1", "example-replication-2"}, gotPods)
-}
-
-// A stale Status.MasterNode naming a pod that is NOT among the observed replicas must not be
-// promoted — same class of hole the split-brain branch was hardened against.
-func TestReconcileRedisIgnoresStaleStatusMasterNotAmongReplicas(t *testing.T) {
-	var gotMaster string
-	r := &Reconciler{
-		K8sClient: fake.NewSimpleClientset(&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: "example-replication-9", Namespace: "default"},
-			Status:     corev1.PodStatus{Phase: corev1.PodRunning},
-		}),
-		RedisReplicationTopology: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication) (k8sutils.RedisReplicationTopology, error) {
-			// NOBODY is a master
-			return k8sutils.RedisReplicationTopology{
-				Masters: nil,
-				Slaves:  []string{"example-replication-0", "example-replication-1", "example-replication-2"},
-			}, nil
-		},
-		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
-			return ""
-		},
-		CreateRedisReplicationLink: func(_ context.Context, _ kubernetes.Interface, _ *rrvb2.RedisReplication, _ []string, realMaster string) error {
-			gotMaster = realMaster
-			return nil
-		},
-	}
-
-	instance := newReplicationInstanceForTest()
-	instance.Status.MasterNode = "example-replication-9" // running, but NOT one of the replicas
-
-	_, err := r.reconcileRedis(context.Background(), instance)
-	require.NoError(t, err)
-	assert.Equal(t, "example-replication-0", gotMaster,
-		"must fall back to an observed replica, never elect a pod outside the set")
-}
-
-// Never promote from a partial view: an incomplete topology could promote while an unobserved
-// master is still serving, manufacturing a split-brain.
-func TestReconcileRedisDoesNotPromoteOnIncompleteTopology(t *testing.T) {
-	createCalled := false
-	r := &Reconciler{
-		K8sClient: fake.NewSimpleClientset(),
-		RedisReplicationTopology: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication) (k8sutils.RedisReplicationTopology, error) {
-			// only 1 of 3 observed
-			return k8sutils.RedisReplicationTopology{
-				Masters: nil,
-				Slaves:  []string{"example-replication-0"},
-				// Unobserved is what makes Complete() false now; the old tests expressed
-				// incompleteness as observedPods < Spec.Size (upstream 04f98953 changed this).
-				Unobserved: []string{"example-replication-1", "example-replication-2"},
-			}, nil
-		},
-		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string {
-			return ""
-		},
-		CreateRedisReplicationLink: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string, string) error {
-			createCalled = true
-			return nil
-		},
-	}
-
-	_, err := r.reconcileRedis(context.Background(), newReplicationInstanceForTest())
-	require.NoError(t, err)
-	assert.False(t, createCalled, "must not promote from a partial view of the pods")
 }

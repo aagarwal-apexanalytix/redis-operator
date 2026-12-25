@@ -27,11 +27,7 @@ func getRedisLabels(name string, st setupType, role string, labels map[string]st
 
 // getRedisStableLabels is a wrapper for internal use in this package
 func getRedisStableLabels(name, st, role string) map[string]string {
-	return map[string]string{
-		"app":              name,
-		"redis_setup_type": st,
-		"role":             role,
-	}
+	return common.GetRedisStableLabels(name, common.SetupType(st), role)
 }
 
 // generateMetaInformation generates the meta information
@@ -95,6 +91,13 @@ func redisSentinelAsOwner(cr *rsvb2.RedisSentinel) metav1.OwnerReference {
 		UID:        cr.UID,
 		Controller: &trueVar,
 	}
+}
+
+// GenerateStatefulSetAnnotations returns the annotations generateStatefulSetsAnots
+// puts on a StatefulSet and its pod template, for StatefulSets built outside
+// k8sutils such as the embedded Sentinel of a RedisReplication.
+func GenerateStatefulSetAnnotations(stsMeta metav1.ObjectMeta, ignoreAnnots []string) map[string]string {
+	return generateStatefulSetsAnots(stsMeta, ignoreAnnots)
 }
 
 // generateStatefulSetsAnots generates and returns statefulsets annotations

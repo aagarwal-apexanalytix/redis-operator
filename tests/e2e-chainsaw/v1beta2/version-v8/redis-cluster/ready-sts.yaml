@@ -1,0 +1,12 @@
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis-cluster-v8-leader
+  labels:
+    app: redis-cluster-v8-leader
+    redis_setup_type: cluster
+    role: leader
+status:
+  replicas: 3
+  readyReplicas: 3

@@ -17,6 +17,7 @@ spec:
     redisConfig:
       additionalRedisConfig: redis-external-config
   redisFollower:
+    replicas: 3
     redisConfig:
       additionalRedisConfig: redis-external-config
   redisConfig:
@@ -37,13 +38,12 @@ spec:
       additional:
         includeBusPort: true
     image: quay.io/opstree/redis:latest
-    imagePullPolicy: Always
+    imagePullPolicy: IfNotPresent
     resources:
       requests:
         cpu: 101m
         memory: 128Mi
       limits:
-        cpu: 101m
         memory: 128Mi
     redisSecret:
       name: redis-secret
@@ -51,13 +51,12 @@ spec:
   redisExporter:
     enabled: true
     image: quay.io/opstree/redis-exporter:v1.44.0
-    imagePullPolicy: Always
+    imagePullPolicy: IfNotPresent
     resources:
       requests:
         cpu: 100m
         memory: 128Mi
       limits:
-        cpu: 100m
         memory: 128Mi
   storage:
     volumeClaimTemplate:

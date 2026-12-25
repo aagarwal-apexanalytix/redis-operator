@@ -13,27 +13,15 @@ spec:
   redisLeader:
     replicas: 3
   redisFollower:
-    replicas: 0
+    replicas: 3
   kubernetesConfig:
     image: quay.io/opstree/redis:latest
-    imagePullPolicy: Always
+    imagePullPolicy: IfNotPresent
     resources:
       requests:
         cpu: 101m
         memory: 128Mi
       limits:
-        cpu: 101m
-        memory: 128Mi
-  redisExporter:
-    enabled: true
-    image: quay.io/opstree/redis-exporter:v1.44.0
-    imagePullPolicy: Always
-    resources:
-      requests:
-        cpu: 100m
-        memory: 128Mi
-      limits:
-        cpu: 100m
         memory: 128Mi
   storage:
     volumeClaimTemplate:

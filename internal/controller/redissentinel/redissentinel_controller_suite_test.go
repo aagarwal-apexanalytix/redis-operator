@@ -107,7 +107,6 @@ var _ = BeforeSuite(func() {
 		Healer:             healer,
 		K8sClient:          k8sClient,
 		ReplicationWatcher: intctrlutil.NewResourceWatcher(),
-		Sentinels:          redis.NewSentinelObserver(k8sManager.GetClient(), k8sClient),
 	}).SetupWithManager(k8sManager, controller.Options{})
 	Expect(err).ToNot(HaveOccurred())
 

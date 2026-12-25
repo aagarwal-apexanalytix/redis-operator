@@ -23,7 +23,6 @@ import (
 	"time"
 
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
-	rsvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redissentinel/v1beta2"
 	redis "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/redis"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	. "github.com/onsi/ginkgo/v2"
@@ -78,8 +77,6 @@ var _ = BeforeSuite(func() {
 
 	err = rrvb2.AddToScheme(scheme.Scheme)
 	Expect(err).ToNot(HaveOccurred())
-	err = rsvb2.AddToScheme(scheme.Scheme)
-	Expect(err).ToNot(HaveOccurred())
 
 	// +kubebuilder:scaffold:scheme
 
@@ -104,7 +101,7 @@ var _ = BeforeSuite(func() {
 		Client:      k8sManager.GetClient(),
 		K8sClient:   k8sClient,
 		Healer:      healer,
-		Sentinels:   redis.NewSentinelObserver(k8sManager.GetClient(), k8sClient),
+		Checker:     redis.NewChecker(k8sClient),
 		StatefulSet: k8sutils.NewStatefulSetService(k8sClient),
 	}).SetupWithManager(k8sManager, controller.Options{})
 	Expect(err).ToNot(HaveOccurred())

@@ -7,13 +7,26 @@ metadata:
 spec:
   execution:
     failFast: true
-    parallel: 2
+    # 3 matches the 3-worker kind cluster without overloading single-node
+    # scheduling or cluster-reshard CPU contention.
+    parallel: 3
     forceTerminationGracePeriod: 5s
+  # skipDelete: true was set alongside parallel: 10 to dodge cleanup timeouts.
+  # That parallelism is long gone, and leaving every namespace behind meant
+  # 75+ redis pods piled up on the runner by the end of a run, which is what
+  # made the late tests several times slower than the early ones. The right fix
+  # for the timeouts it was hiding is timeouts.cleanup below, not skipping the
+  # delete.
   cleanup:
-    skipDelete: true
     delayBeforeCleanup: 10s
   timeouts:
-    apply: 5m
-    delete: 5m
-    assert: 20m
-    error: 20m
+    # Namespace teardown has to wait out the CRD finalizers, and chainsaw's
+    # 30s default is not enough: sentinel-pod-placement hit "context deadline
+    # exceeded" on it. Chainsaw counts that as a failed test in its go-test
+    # output but not in its summary or exit code, so CI went green over it.
+    cleanup: 2m
+    apply: 2m
+    delete: 2m
+    assert: 5m
+    error: 3m
+    exec: 2m

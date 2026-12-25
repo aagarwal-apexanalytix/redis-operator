@@ -42,6 +42,16 @@ func GetRedisReplicationMembers(ctx context.Context, client kubernetes.Interface
 	return members, nil
 }
 
+// RedisReplicationMembersOf builds the members from pods that were read before.
+func RedisReplicationMembersOf(cr *rrvb2.RedisReplication, pods []corev1.Pod) RedisReplicationMembers {
+	members := RedisReplicationMembers{podByAddress: map[string]string{}, Complete: len(pods) >= int(cr.Spec.GetReplicationCounts("replication"))}
+	for i := range pods {
+		members.Complete = members.Complete && pods[i].Status.PodIP != ""
+		members.add(cr, &pods[i])
+	}
+	return members
+}
+
 func (m RedisReplicationMembers) add(cr *rrvb2.RedisReplication, pod *corev1.Pod) {
 	hostname := getRedisReplicationHostname(RedisDetails{PodName: pod.Name, Namespace: cr.Namespace}, cr)
 	addresses := []string{hostname, pod.Status.PodIP}

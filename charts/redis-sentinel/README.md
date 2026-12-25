@@ -2,6 +2,8 @@
 
 Redis is a key-value based distributed database, this helm chart is for redis cluster setup. This helm chart needs [Redis Operator](../redis-operator) inside Kubernetes cluster. The redis cluster definition can be modified or changed by [values.yaml](./values.yaml).
 
+> **Note:** For new deployments, prefer the [`redis-replication`](../redis-replication) chart with `sentinel.enabled=true` (`RedisReplication.spec.sentinel`), where a single controller coordinates both Redis and Sentinel. This chart remains supported for existing standalone `RedisSentinel` deployments.
+
 **Homepage:** <https://github.com/ot-container-kit/redis-operator>
 
 ## Maintainers
@@ -71,9 +73,7 @@ helm delete <my-release> --namespace <namespace>
 | livenessProbe.successThreshold | int | `1` |  |
 | livenessProbe.timeoutSeconds | int | `1` |  |
 | nodeSelector | object | `{}` |  |
-| pdb.enabled | bool | `false` |  |
-| pdb.maxUnavailable | string | `nil` |  |
-| pdb.minAvailable | int | `1` |  |
+| pdb.enabled | bool | `false` | Enable the PodDisruptionBudget. Set either minAvailable or maxUnavailable, including 0. If neither key is specified, minAvailable defaults to 1. |
 | podManagementPolicy | string | `"OrderedReady"` |  |
 | podSecurityContext.fsGroup | int | `1000` |  |
 | podSecurityContext.runAsUser | int | `1000` |  |

@@ -19,30 +19,10 @@ func Test_GenerateConfig_SentinelAnnounceIP(t *testing.T) {
 		announceHostnames string
 		hostnamesEnabled  bool
 	}{
-		{
-			name:              "both enabled - uses FQDN, never 0.0.0.0",
-			resolveHostnames:  "yes",
-			announceHostnames: "yes",
-			hostnamesEnabled:  true,
-		},
-		{
-			name:              "resolve only - does not set sentinel announce-ip",
-			resolveHostnames:  "yes",
-			announceHostnames: "no",
-			hostnamesEnabled:  false,
-		},
-		{
-			name:              "announce only - does not set sentinel announce-ip",
-			resolveHostnames:  "no",
-			announceHostnames: "yes",
-			hostnamesEnabled:  false,
-		},
-		{
-			name:              "both disabled - does not set sentinel announce-ip",
-			resolveHostnames:  "no",
-			announceHostnames: "no",
-			hostnamesEnabled:  false,
-		},
+		{name: "both enabled - uses FQDN, never 0.0.0.0", resolveHostnames: "yes", announceHostnames: "yes", hostnamesEnabled: true},
+		{name: "resolve only - does not set sentinel announce-ip", resolveHostnames: "yes", announceHostnames: "no"},
+		{name: "announce only - does not set sentinel announce-ip", resolveHostnames: "no", announceHostnames: "yes"},
+		{name: "both disabled - does not set sentinel announce-ip", resolveHostnames: "no", announceHostnames: "no"},
 	}
 
 	for _, tt := range tests {
@@ -216,10 +196,79 @@ func Test_GenerateConfig_ExternalConfig_MissingVarBecomesEmpty(t *testing.T) {
 	assert.Contains(t, string(includedRaw), "loglevel \n")
 }
 
+func Test_GenerateConfig_MasterMonitor(t *testing.T) {
+	tests := []struct {
+		name        string
+		ip          string
+		setIP       bool
+		wantMonitor bool
+	}{
+		{name: "unset IP omits monitor directives", setIP: false, wantMonitor: false},
+		{name: "empty IP omits monitor directives", ip: "", setIP: true, wantMonitor: false},
+		{name: "whitespace IP omits monitor directives", ip: "   ", setIP: true, wantMonitor: false},
+		{name: "0.0.0.0 omits monitor directives", ip: "0.0.0.0", setIP: true, wantMonitor: false},
+		{name: ":: omits monitor directives", ip: "::", setIP: true, wantMonitor: false},
+		{name: "valid IPv4 emits monitor directives", ip: "10.0.0.10", setIP: true, wantMonitor: true},
+		{name: "valid FQDN emits monitor directives", ip: "redis-0.redis-hl.default.svc.cluster.local", setIP: true, wantMonitor: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// FORK: no peer sentinel answers here, so an absent address stays absent.
+			orig := discoverPeerMaster
+			discoverPeerMaster = func(string, string, string, bool) (monitoredMaster, error) {
+				return monitoredMaster{}, errNoUsableAnswer
+			}
+			t.Cleanup(func() { discoverPeerMaster = orig })
+
+			confPath := filepath.Join(t.TempDir(), "sentinel.conf")
+			t.Setenv("SENTINEL_CONFIG_FILE", confPath)
+			t.Setenv("MASTER_GROUP_NAME", "mymaster")
+			t.Setenv("MASTER_PASSWORD", "secret")
+			t.Setenv("IP", "")
+			if tt.setIP {
+				t.Setenv("IP", tt.ip)
+			} else {
+				require.NoError(t, os.Unsetenv("IP"))
+			}
+
+			require.NoError(t, GenerateConfig())
+
+			raw, err := os.ReadFile(confPath)
+			require.NoError(t, err)
+			conf := string(raw)
+
+			assert.Contains(t, conf, "sentinel resolve-hostnames no")
+			assert.Contains(t, conf, "sentinel announce-hostnames no")
+			assert.Contains(t, conf, "port 26379")
+			assertMasterMonitorLines(t, conf, tt.ip, tt.wantMonitor)
+		})
+	}
+}
+
+func assertMasterMonitorLines(t *testing.T, conf, ip string, wantMonitor bool) {
+	t.Helper()
+	if !wantMonitor {
+		assert.NotContains(t, conf, "\nsentinel monitor ")
+		assert.NotContains(t, conf, "\nsentinel down-after-milliseconds ")
+		assert.NotContains(t, conf, "\nsentinel parallel-syncs ")
+		assert.NotContains(t, conf, "\nsentinel failover-timeout ")
+		assert.NotContains(t, conf, "\nsentinel auth-pass ")
+		assert.NotContains(t, conf, "0.0.0.0")
+		return
+	}
+	assert.Contains(t, conf, "sentinel monitor mymaster "+ip+" 6379 2")
+	assert.Contains(t, conf, "sentinel down-after-milliseconds mymaster 30000")
+	assert.Contains(t, conf, "sentinel parallel-syncs mymaster 1")
+	assert.Contains(t, conf, "sentinel failover-timeout mymaster 180000")
+	assert.Contains(t, conf, "sentinel auth-pass mymaster secret")
+}
+
 // Test_GenerateConfig_MonitorLineFromPeers covers how the `sentinel monitor` line is chosen:
 // an explicit IP env wins and skips the lookup; otherwise the peer sentinels' master is used;
-// and when the lookup cannot answer (or TLS rules it out) the placeholder is written, which is
-// the only line Sentinel accepts before its per-master directives when no master is known.
+// and when the lookup cannot answer (or TLS rules it out) the monitor line and every per-master
+// directive are omitted, as upstream does (a3b4f75c): Sentinel rejects a per-master directive
+// whose monitor line is missing, so they go together.
 func Test_GenerateConfig_MonitorLineFromPeers(t *testing.T) {
 	peerMaster := monitoredMaster{host: "10.0.1.10", port: "6380", configEpoch: 2}
 
@@ -250,16 +299,16 @@ func Test_GenerateConfig_MonitorLineFromPeers(t *testing.T) {
 			wantMonitor: "sentinel monitor master 10.1.1.1 6379 2",
 		},
 		{
-			name:        "lookup fails: placeholder, as before the lookup existed",
+			name:        "lookup fails: no monitor line, the operator sets the master",
 			lookupErr:   errNoUsableAnswer,
 			wantLookup:  true,
-			wantMonitor: "sentinel monitor master 0.0.0.0 6379 2",
+			wantMonitor: "",
 		},
 		{
 			name:        "TLS: peers are not asked (no TLS material in the init container)",
 			tls:         true,
 			wantLookup:  false,
-			wantMonitor: "sentinel monitor master 0.0.0.0 6379 2",
+			wantMonitor: "",
 		},
 		{
 			name:             "resolve-hostnames yes lets the lookup accept a hostname master",
@@ -314,10 +363,16 @@ func Test_GenerateConfig_MonitorLineFromPeers(t *testing.T) {
 			require.NoError(t, err)
 			conf := string(raw)
 
-			assert.Contains(t, conf, "\n"+tt.wantMonitor+"\n")
-			assert.Equal(t, 1, strings.Count(conf, "\nsentinel monitor "), "exactly one monitor line")
-			// The per-master directives Sentinel rejects without a monitor line are still there.
-			assert.Contains(t, conf, "\nsentinel down-after-milliseconds master ")
+			if tt.wantMonitor == "" {
+				assert.NotContains(t, conf, "\nsentinel monitor ")
+				assert.NotContains(t, conf, "\nsentinel down-after-milliseconds ")
+				assert.NotContains(t, conf, placeholderMasterHost)
+			} else {
+				assert.Contains(t, conf, "\n"+tt.wantMonitor+"\n")
+				assert.Equal(t, 1, strings.Count(conf, "\nsentinel monitor "), "exactly one monitor line")
+				// The per-master directives Sentinel rejects without a monitor line are there too.
+				assert.Contains(t, conf, "\nsentinel down-after-milliseconds master ")
+			}
 
 			if !tt.wantLookup {
 				assert.Empty(t, calls, "peers must not be asked")
@@ -330,3 +385,23 @@ func Test_GenerateConfig_MonitorLineFromPeers(t *testing.T) {
 }
 
 func ptr(s string) *string { return &s }
+
+// Sentinel refuses to start when it cannot write to sentinel.conf, and it may
+// run as another user than the init container that renders the file.
+func Test_GenerateConfig_WritableByTheSentinelUser(t *testing.T) {
+	confPath := filepath.Join(t.TempDir(), "sentinel.conf")
+	t.Setenv("SENTINEL_CONFIG_FILE", confPath)
+	// What Sentinel leaves behind after its first rewrite: a file only its
+	// own user can write to, with the master it was told to monitor.
+	require.NoError(t, os.WriteFile(confPath, []byte("sentinel monitor mymaster 10.0.0.1 6379 2\n"), 0o400))
+
+	require.NoError(t, GenerateConfig())
+
+	info, err := os.Stat(confPath)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o666), info.Mode().Perm())
+	raw, err := os.ReadFile(confPath)
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), "10.0.0.1",
+		"a second run must start from a fresh config, not keep or append to the old one")
+}

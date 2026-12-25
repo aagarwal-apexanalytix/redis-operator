@@ -26,7 +26,7 @@ Redis replication configuration can be customized by [values.yaml](https://githu
 | redisReplication.ignoreAnnotations | list | `[]` | List of annotations ignored by the operator |
 | redisReplication.minReadySeconds | int | `0` | Minimum number of seconds for a pod to be ready before it is considered available |
 | redisReplication.recreateStatefulSetOnUpdateInvalid | bool | `false` | Recreates the StatefulSet when immutable fields need to be updated |
-| redisReplication.maxMemoryPercentOfLimit | int | `0` | Sets Redis maxmemory as a percentage of container memory limit |
+| redisReplication.maxMemoryPercentOfLimit | int | `0` | Sets Redis maxmemory as a percentage of container memory limit. Requires the `GenerateConfigInInitContainer` feature gate on the operator; otherwise maxmemory stays 0 |
 | externalConfig.enabled | bool | `false` | Enables custom Redis configuration from ConfigMap data |
 | externalConfig.data | string | multiline config | Additional Redis configuration parameters |
 | externalService.enabled | bool | `false` | Enables external access to Redis |
@@ -71,13 +71,18 @@ Redis replication configuration can be customized by [values.yaml](https://githu
 | sentinel.imagePullPolicy | string | `"IfNotPresent"` | Image pull policy for Sentinel |
 | sentinel.size | int | `3` | Number of Sentinel instances |
 | sentinel.resources | object | `{}` | Resource requests and limits for Sentinel |
-| sentinel.ignoreAnnotations | list | `[]` | List of annotations ignored by Sentinel |
+| sentinel.ignoreAnnotations | list | `[]` | Annotations of the RedisReplication not copied to the Sentinel StatefulSet and pods |
 | sentinel.minReadySeconds | int | `0` | Minimum number of seconds for a Sentinel pod to be ready |
 | sentinel.parallelSyncs | string | `"1"` | Number of replicas reconfigured in parallel during failover |
 | sentinel.failoverTimeout | string | `"10000"` | Sentinel failover timeout in milliseconds |
 | sentinel.downAfterMilliseconds | string | `"5000"` | Time before Sentinel considers the master down |
 | sentinel.resolveHostnames | string | `"no"` | Whether Sentinel resolves hostnames instead of IPs |
 | sentinel.announceHostnames | string | `"no"` | Whether Sentinel announces hostnames to clients |
+| sentinel.redisSecret.secretName | string | `""` | Secret containing the Sentinel password (`requirepass` on port 26379) |
+| sentinel.redisSecret.secretKey | string | `""` | Key in the secret containing the Sentinel password |
+| sentinel.pdb.enabled | bool | `false` | Creates a PodDisruptionBudget for the Sentinel pods, named after the Sentinel StatefulSet. The top-level `pdb` covers only the Redis pods |
+| sentinel.pdb.minAvailable | int | `null` | Minimum number of Sentinel pods that must stay available. With neither this nor `maxUnavailable` set, a majority of the Sentinels |
+| sentinel.pdb.maxUnavailable | int | `null` | Maximum number of Sentinel pods that can be unavailable. Takes precedence over `minAvailable` |
 
 ## RedisReplication Instance Configuration
 
@@ -129,3 +134,141 @@ spec:
 4. **Limitations**
    - Only supports parameters that can be modified at runtime
    - `CONFIG SET` is not persisted to disk, so values supplied through `dynamicConfig` are **not retained across pod restarts** unless they are also provided through `externalConfig` (`additionalRedisConfig`). `dynamicConfig` is applied at runtime only and intentionally does not rewrite the ConfigMap, so that runtime-tunable parameters do not trigger a StatefulSet rolling restart.
+
+## Embedded Sentinel Authentication
+
+When `spec.sentinel` is set, two secrets control authentication:
+
+- `spec.kubernetesConfig.redisSecret` is the Redis password. The embedded Sentinel uses it as `auth-pass` towards the monitored master; it is passed to the Sentinel pod as `MASTER_PASSWORD`, and the operator sets it again with `SENTINEL SET mymaster auth-pass` whenever it points Sentinel at a new master address.
+- `spec.sentinel.redisSecret` is the Sentinel's own password (`requirepass` on port 26379), the same role `kubernetesConfig.redisSecret` plays on a standalone `RedisSentinel`. It is passed to the Sentinel pod as `REDIS_PASSWORD`; the operator authenticates to Sentinel with it, and Sentinel-aware clients must send it as well. When it is omitted, the Sentinel port accepts unauthenticated connections.
+- The preStop hook of the Redis pods runs `SENTINEL FAILOVER` when the master is terminated. It authenticates to Sentinel with `spec.sentinel.redisSecret`, which is passed to the Redis pods as `SENTINEL_REDISCLI_AUTH`, and sends no password when it is omitted. The two secrets may hold different passwords.
+
+Previously `spec.sentinel.redisSecret` only changed the boot-time `MASTER_PASSWORD` and the Sentinel port was always unauthenticated. If you already set it, upgrading enables `requirepass` on the Sentinel pods, so clients that discover the master through Sentinel must start sending that password.
+
+```yaml
+apiVersion: redis.redis.opstreelabs.in/v1beta2
+kind: RedisReplication
+metadata:
+  name: redis-replication
+spec:
+  clusterSize: 3
+  kubernetesConfig:
+    image: quay.io/opstree/redis:latest
+    redisSecret:
+      name: redis-secret
+      key: password
+  sentinel:
+    size: 3
+    image: quay.io/opstree/redis-sentinel:latest
+    redisSecret:
+      name: redis-sentinel-secret
+      key: password
+```
+
+## Embedded Sentinel Probes
+
+The Sentinel container has readiness and liveness probes that run `redis-cli PING` against port 26379 and expect `PONG`, authenticating with `spec.sentinel.redisSecret` when it is set and using TLS when `spec.TLS` is set. A Sentinel pod is ready only once it answers. The operator waits for all Sentinel pods to be ready before configuring replication and asks only ready Sentinels which master they monitor.
+
+## Embedded Sentinel with a Read-Only Root Filesystem
+
+Sentinel rewrites `sentinel.conf` while it runs and exits at startup when it cannot write to that file. By default the sentinel image's entrypoint renders the file in the image's `/etc/redis`, so with `spec.sentinel.securityContext.readOnlyRootFilesystem: true` the Sentinel container exits with `Sentinel config file /etc/redis/sentinel.conf is not writable: Read-only file system`.
+
+To run the embedded Sentinel with a read-only root filesystem, enable the [`GenerateConfigInInitContainer`](../../advance-configuration/feature-gates/#generateconfigininitcontainer) feature gate on the operator. The gate applies to the whole operator, not to one resource: turning it on changes the pod templates of every kind the operator manages and replaces their pods once. The Sentinel pods are then built like the pods of a `RedisSentinel`:
+
+- An `init-config` init container, running the operator image, renders `sentinel.conf` into an `emptyDir` volume mounted at `/etc/redis`. It uses `spec.sentinel.securityContext` and `spec.sentinel.resources`.
+- The Sentinel container starts `redis-sentinel /etc/redis/sentinel.conf` instead of the image entrypoint and rewrites the file in that volume, so nothing is written to the root filesystem. The image must have `redis-sentinel` on its `PATH`.
+- The rendered file has no `sentinel monitor` line. As before, the operator registers the master with `SENTINEL MONITOR` once the Sentinel answers.
+- The file survives a restart of the Sentinel container, which therefore comes back with the same Sentinel ID and the master, replicas and Sentinels it knew. The file is rendered when the pod starts, not at a container restart, so settings that come from the environment are not rendered again then. A replaced pod starts from a newly rendered file.
+- With `spec.TLS`, the `<name>-s-tls` ConfigMap is still included after the rendered TLS settings, so the TLS behaviour described below does not change.
+
+```yaml
+spec:
+  sentinel:
+    size: 3
+    image: quay.io/opstree/redis-sentinel:latest
+    securityContext:
+      readOnlyRootFilesystem: true
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: ["ALL"]
+```
+
+Sentinel can rewrite the file whichever users the two containers run as, so no `runAsUser` is required. At startup Sentinel logs `Failed to write PID file: Read-only file system`; nothing uses that file and the message can be ignored.
+
+Two things to know when the gate is on, with or without a read-only root:
+
+- **Pods that are already crash looping.** The StatefulSet creates and updates the Sentinel pods in order and waits for each to be ready, so it does not replace a pod that is crash looping when its template changes. Delete such a pod once after correcting the cause. This includes a Sentinel pod that was crash looping on a read-only root before the gate was enabled.
+- **Hostnames.** With `resolveHostnames: "yes"` the file holds the hostnames Sentinel was given. A Sentinel container that restarts while the hostname of its master does not resolve exits with `Can't resolve instance hostname` on Redis 6.2.5; Redis 6.2.14 and newer start and keep retrying.
+
+The feature gate changes the Sentinel pod template whether or not the root filesystem is read-only. If the operator already runs with the gate enabled, upgrading to a version with this behaviour replaces the Sentinel pods of every `RedisReplication` once, following the StatefulSet's update strategy. Without the gate the Sentinel pods are unchanged and need a writable root filesystem.
+
+## Embedded Sentinel TLS
+
+When `spec.TLS` is set, the embedded Sentinel uses the same TLS secret as the Redis pods:
+
+- The secret is mounted at `/tls` in the Sentinel pods, which listen only on TLS (port 26379) and require a client certificate.
+- Sentinel connects to Redis and to the other Sentinels over TLS, presenting the same certificate.
+- The operator connects to Sentinel over TLS with that certificate as well. It verifies the certificate chain against the CA in the secret but not the hostname, as it does for the Redis pods.
+
+Because one certificate is used as both server and client certificate, it must be valid for both: either it has no extended key usage, or it lists both `server auth` and `client auth`. The secret must contain the CA certificate (`ca.crt`, or the key named in `spec.TLS.ca`). Sentinel needs it to verify Redis and its peers, and the operator verifies Sentinel against it, so unlike the Redis connections neither falls back to the system trust store. While the CA is missing from the secret, for example during a rotation, the operator does not connect to Sentinel and retries on the next reconcile.
+
+The sentinel image only configures the TLS listener, so the operator adds `tls-replication yes` and `tls-auth-clients yes` through an owned ConfigMap named `<name>-s-tls`. The image includes that file as the last line of `sentinel.conf`. If a ConfigMap with that name already exists and is not controlled by the RedisReplication, the operator leaves it untouched and reports an error instead of taking it over. `spec.sentinel.additionalSentinelConfig` is not applied to the embedded Sentinel.
+
+Sentinel-aware clients must connect to the Sentinel service over TLS and present a client certificate signed by the same CA.
+
+On certificate renewal, the operator records the TLS Secret's new resource version in both the Redis and embedded Sentinel pod templates. With rolling updates, Kubernetes replaces the pods so the processes load the new certificate. Keep the old and new certificates valid under the same CA during the rollout so pods can still communicate.
+
+Changes to the Redis password or the embedded Sentinel password also update both templates. Sentinel uses the Redis password to monitor the master, and Redis uses the Sentinel password in its preStop hook. An external Secret reloader is unnecessary for these rotations. The operator still copies annotations from the RedisReplication to both StatefulSets and their pod templates, subject to `spec.kubernetesConfig.ignoreAnnotations` for Redis and `spec.sentinel.ignoreAnnotations` for Sentinel.
+
+```yaml
+apiVersion: redis.redis.opstreelabs.in/v1beta2
+kind: RedisReplication
+metadata:
+  name: redis-replication
+spec:
+  clusterSize: 3
+  TLS:
+    ca: ca.crt
+    cert: tls.crt
+    key: tls.key
+    secret:
+      secretName: redis-tls-cert
+  kubernetesConfig:
+    image: quay.io/opstree/redis:latest
+  sentinel:
+    size: 3
+    image: quay.io/opstree/redis-sentinel:latest
+```
+
+## ACL Configuration
+
+Enabling `spec.acl` (either `acl.secret` or `acl.persistentVolumeClaim`) makes Redis load users from the ACL file via the `aclfile` directive. Once `aclfile` is set, the ACL file is the sole authority on users: `requirepass` is ignored, and when the file does not define `default`, Redis creates a `default` user without a password.
+
+The operator, the health probes, replicas (`masterauth`) and Sentinel (`auth-pass`) all authenticate as the `default` user with the password from `spec.kubernetesConfig.redisSecret`. When both `redisSecret` and `acl` are configured, the ACL file must therefore define the `default` user with the same password, either in plain text (`>password`) or as a SHA-256 hash (`#<sha256>`):
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: redis-secret
+stringData:
+  password: Opstree1234
+  user.acl: |
+    user default on >Opstree1234 ~* &* +@all
+    user app on >app-password ~app:* &* +@all
+---
+apiVersion: redis.redis.opstreelabs.in/v1beta2
+kind: RedisReplication
+metadata:
+  name: redisreplication
+spec:
+  kubernetesConfig:
+    redisSecret:
+      name: redis-secret
+      key: password
+  acl:
+    secret:
+      secretName: redis-secret
+```
+
+With the `GenerateConfigInInitContainer` feature gate enabled, the `init-config` container validates this before writing the configuration. It fails with a descriptive error when the ACL file is missing, does not define `default`, leaves it disabled (no `on`), sets it to `nopass`, or defines it with a different password, instead of letting the pod crash-loop on `NOAUTH`.

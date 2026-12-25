@@ -12,13 +12,12 @@ import (
 	rediscli "github.com/redis/go-redis/v9"
 )
 
-// placeholderMasterHost is the address the bootstrap writes into `sentinel monitor` when it
-// has no real master to give. The line cannot simply be left out: Sentinel loads every
-// per-master directive (down-after-milliseconds, parallel-syncs, failover-timeout, auth-pass)
-// AFTER the monitor lines, and each of them is a FATAL config error ("No such master with
-// specified name.") when its master was never declared. A sentinel booted on the placeholder
-// stays unready (see the sentinel readiness probe in k8sutils) until the operator issues
-// SENTINEL MONITOR with the real master.
+// placeholderMasterHost is the address bootstrapMonitorAddress returns when no peer can name a
+// real master. GenerateConfig treats it as no address at all (hasValidMasterAddress rejects it) and
+// omits the monitor line together with every per-master directive, as upstream does (a3b4f75c):
+// Sentinel rejects a per-master directive whose master was never declared ("No such master with
+// specified name."). A sentinel booted without a master stays unready (see the sentinel readiness
+// probe in k8sutils) until the operator issues SENTINEL MONITOR with the real master.
 const placeholderMasterHost = "0.0.0.0"
 
 const (
