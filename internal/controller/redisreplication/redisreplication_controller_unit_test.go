@@ -10,6 +10,7 @@ import (
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
 	rsvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redissentinel/v1beta2"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
+	redishealer "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/redis"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 	"github.com/stretchr/testify/assert"
@@ -837,7 +838,7 @@ func TestObservedRedisReplicationMaster(t *testing.T) {
 			}
 			instance.Status.MasterNode = tt.recorded
 
-			master, confirmed := r.observedRedisReplicationMaster(context.Background(), instance, tt.topology)
+			master, confirmed := r.observedRedisReplicationMaster(context.Background(), instance, tt.topology, redishealer.SentinelVote{})
 
 			assert.Equal(t, tt.wantMaster, master)
 			assert.Equal(t, tt.wantConfirmed, confirmed)
@@ -1049,6 +1050,12 @@ type fakeSentinelInfoService struct {
 }
 
 func (f *fakeSentinelInfoService) IsMaster(context.Context) (bool, error) { return false, nil }
+
+func (f *fakeSentinelInfoService) ReplicationInfo(context.Context) (string, error) { return "", nil }
+
+func (f *fakeSentinelInfoService) SentinelMaster(context.Context, string) (map[string]string, error) {
+	return nil, nil
+}
 
 func (f *fakeSentinelInfoService) GetAttachedReplicaCount(context.Context) (int, error) {
 	return 0, nil

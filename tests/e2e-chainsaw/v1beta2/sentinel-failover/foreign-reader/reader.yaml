@@ -1,0 +1,24 @@
+---
+# Follows the master like a replica without being a pod of the set, and announces no port.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: reader
+spec:
+  terminationGracePeriodSeconds: 0
+  containers:
+    - name: reader
+      image: quay.io/opstree/redis:v8.6.6
+      command:
+        - /bin/sh
+        - -c
+        - |
+          while true; do
+            master=$(redis-cli -h redis-failover-sentinel -p 26379 --raw sentinel get-master-addr-by-name failover | head -1)
+            [ -n "$master" ] && redis-cli -h "$master" --replica >/dev/null 2>&1
+            sleep 0.2
+          done
+      resources:
+        limits:
+          cpu: 200m
+          memory: 128Mi

@@ -9,6 +9,7 @@ import (
 	commonapi "github.com/OT-CONTAINER-KIT/redis-operator/api/common/v1beta2"
 	rcvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/rediscluster/v1beta2"
 	rr "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -16,7 +17,9 @@ import (
 )
 
 type Checker interface {
-	GetMasterFromReplication(ctx context.Context, rr *rr.RedisReplication) (corev1.Pod, error)
+	// GetMasterFromReplication returns the master pod, or an empty pod when it cannot be identified.
+	// A named elected pod, the choice of the sentinels, is returned if it is a master; no other is then.
+	GetMasterFromReplication(ctx context.Context, rr *rr.RedisReplication, elected string) (corev1.Pod, error)
 	GetPassword(ctx context.Context, ns string, secret *commonapi.ExistingPasswordSecret) (string, error)
 	CheckClusterSlotsAssigned(ctx context.Context, cr *rcvb2.RedisCluster) (bool, error)
 }
@@ -49,7 +52,7 @@ func (c *checker) GetPassword(ctx context.Context, ns string, secret *commonapi.
 	return "", errors.New("secret key not found")
 }
 
-func (c *checker) GetMasterFromReplication(ctx context.Context, rr *rr.RedisReplication) (corev1.Pod, error) {
+func (c *checker) GetMasterFromReplication(ctx context.Context, rr *rr.RedisReplication, elected string) (corev1.Pod, error) {
 	sts, err := c.k8s.AppsV1().StatefulSets(rr.Namespace).Get(ctx, rr.GetStatefulSetName(), metav1.GetOptions{})
 	if err != nil {
 		return corev1.Pod{}, err
@@ -83,14 +86,27 @@ func (c *checker) GetMasterFromReplication(ctx context.Context, rr *rr.RedisRepl
 		}
 	}
 
+	if elected != "" {
+		for _, pod := range masterPods {
+			if pod.Name == elected {
+				return pod, nil
+			}
+		}
+		return corev1.Pod{}, nil
+	}
+
+	members, err := k8sutils.GetRedisReplicationMembers(ctx, c.k8s, rr)
+	if err != nil {
+		return corev1.Pod{}, err
+	}
 	var realMasterPod corev1.Pod
 	for _, pod := range masterPods {
 		connInfo := createConnectionInfo(ctx, pod, password, rr.Spec.TLS, c.k8s, rr.Namespace, "6379")
-		count, err := c.redis.Connect(connInfo).GetAttachedReplicaCount(ctx)
+		info, err := c.redis.Connect(connInfo).ReplicationInfo(ctx)
 		if err != nil {
 			continue
 		}
-		if count != 0 {
+		if members.CountReplicas(info) != 0 {
 			realMasterPod = pod
 			break
 		} else {

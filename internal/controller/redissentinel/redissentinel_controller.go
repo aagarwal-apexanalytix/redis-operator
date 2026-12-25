@@ -33,6 +33,7 @@ type RedisSentinelReconciler struct {
 	Healer             redis.Healer
 	K8sClient          kubernetes.Interface
 	ReplicationWatcher *intctrlutil.ResourceWatcher
+	Sentinels          *redis.SentinelObserver
 }
 
 func (r *RedisSentinelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -160,8 +161,19 @@ func (r *RedisSentinelReconciler) reconcileSentinel(ctx context.Context, instanc
 		return intctrlutil.RequeueE(ctx, err, "")
 	}
 
+	vote, err := r.Sentinels.Observe(ctx, rr)
+	if err != nil {
+		return intctrlutil.RequeueE(ctx, err, "")
+	}
+	if vote.Contested {
+		// SENTINEL MONITOR now could put the old master back in the middle of a failover.
+		log.FromContext(ctx).Info("Skipping sentinel monitor: the sentinels do not agree on a master yet",
+			"redisReplication", rr.Name)
+		return intctrlutil.RequeueAfter(ctx, time.Second*10, "")
+	}
+
 	var monitorAddr string
-	if master, err := r.Checker.GetMasterFromReplication(ctx, rr); err != nil {
+	if master, err := r.Checker.GetMasterFromReplication(ctx, rr, vote.Master); err != nil {
 		return intctrlutil.RequeueE(ctx, err, "")
 	} else {
 		var ok bool

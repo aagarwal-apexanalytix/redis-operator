@@ -306,6 +306,12 @@ type fakeSentinelRedisService struct {
 
 func (f *fakeSentinelRedisService) IsMaster(context.Context) (bool, error) { return false, nil }
 
+func (f *fakeSentinelRedisService) ReplicationInfo(context.Context) (string, error) { return "", nil }
+
+func (f *fakeSentinelRedisService) SentinelMaster(context.Context, string) (map[string]string, error) {
+	return nil, nil
+}
+
 func (f *fakeSentinelRedisService) GetAttachedReplicaCount(context.Context) (int, error) {
 	return 0, nil
 }
