@@ -1,0 +1,29 @@
+---
+apiVersion: redis.redis.opstreelabs.in/v1beta2
+kind: RedisSentinel
+metadata:
+  name: redis-failover
+spec:
+  clusterSize: 3
+  podSecurityContext:
+    runAsUser: 1000
+    fsGroup: 1000
+  redisSentinelConfig:
+    redisReplicationName: redis-failover
+    masterGroupName: failover
+    quorum: "2"
+    downAfterMilliseconds: "3000"
+    failoverTimeout: "30000"
+    parallelSyncs: "1"
+    resolveHostnames: "yes"
+    announceHostnames: "no"
+  kubernetesConfig:
+    image: quay.io/opstree/redis-sentinel:v8.6.6
+    imagePullPolicy: IfNotPresent
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        cpu: 200m
+        memory: 128Mi

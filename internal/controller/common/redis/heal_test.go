@@ -605,6 +605,8 @@ type fakeRedisClient struct {
 	replicasByHost   map[string]int
 	errByHost        map[string]error
 	replicaErrByHost map[string]error
+	infoByHost       map[string]string
+	sentinelByHost   map[string]map[string]string
 }
 
 func (f *fakeRedisClient) Connect(info *redisservice.ConnectionInfo) redisservice.Service {
@@ -615,6 +617,8 @@ func (f *fakeRedisClient) Connect(info *redisservice.ConnectionInfo) redisservic
 		replicasByHost:   f.replicasByHost,
 		errByHost:        f.errByHost,
 		replicaErrByHost: f.replicaErrByHost,
+		infoByHost:       f.infoByHost,
+		sentinelByHost:   f.sentinelByHost,
 	}
 }
 
@@ -624,6 +628,16 @@ type fakeRedisService struct {
 	replicasByHost   map[string]int
 	errByHost        map[string]error
 	replicaErrByHost map[string]error
+	infoByHost       map[string]string
+	sentinelByHost   map[string]map[string]string
+}
+
+func (f *fakeRedisService) ReplicationInfo(context.Context) (string, error) {
+	return f.infoByHost[f.host], f.replicaErrByHost[f.host]
+}
+
+func (f *fakeRedisService) SentinelMaster(context.Context, string) (map[string]string, error) {
+	return f.sentinelByHost[f.host], f.errByHost[f.host]
 }
 
 func (f *fakeRedisService) IsMaster(context.Context) (bool, error) {

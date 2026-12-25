@@ -37,6 +37,7 @@ type Reconciler struct {
 	k8sutils.StatefulSet
 	Healer                     redishealer.Healer
 	K8sClient                  kubernetes.Interface
+	Sentinels                  *redishealer.SentinelObserver
 	RedisReplicationTopology   func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication) (k8sutils.RedisReplicationTopology, error)
 	RedisReplicationRealMaster func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string
 	CreateRedisReplicationLink func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string, string) error
@@ -181,7 +182,7 @@ func (r *Reconciler) configureReplicationSentinel(ctx context.Context, instance 
 }
 
 // Read PR description for context: https://github.com/OT-CONTAINER-KIT/redis-operator/pull/1843
-func (r *Reconciler) observedRedisReplicationMaster(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology) (string, bool) {
+func (r *Reconciler) observedRedisReplicationMaster(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, vote redishealer.SentinelVote) (string, bool) {
 	switch len(topology.Masters) {
 	case 0:
 		return "", false
@@ -219,6 +220,15 @@ func (r *Reconciler) observedRedisReplicationMaster(ctx context.Context, instanc
 			"unobservedPods", topology.Unobserved)
 		return "", false
 	default:
+		if vote.Undecided {
+			return "", false
+		}
+		if vote.Master != "" {
+			if slices.Contains(topology.Masters, vote.Master) {
+				return vote.Master, true
+			}
+			return "", false
+		}
 		realMaster := r.redisReplicationRealMaster(ctx, instance, topology.Masters)
 		if realMaster == "" && instance.EnableSentinel() {
 			monitored, err := r.sentinelMonitoredMaster(ctx, instance, topology.Masters)
@@ -476,8 +486,26 @@ func (r *Reconciler) reconcileRedis(ctx context.Context, instance *rrvb2.RedisRe
 	masterNodes, slaveNodes := topology.Masters, topology.Slaves
 	observedPods := topology.Observed()
 	incompleteTopology := !topology.Complete()
-	realMaster, masterPositivelyIdentified := r.observedRedisReplicationMaster(ctx, instance, topology)
-	if len(masterNodes) > 1 {
+	// Asked after the roles were read, so that a failover in between shows up as a disagreement.
+	vote, err := r.Sentinels.Observe(ctx, instance)
+	if err != nil {
+		return intctrlutil.RequeueE(ctx, err, "")
+	}
+	realMaster, masterPositivelyIdentified := r.observedRedisReplicationMaster(ctx, instance, topology, vote)
+	if len(masterNodes) > 1 && realMaster == "" && (vote.Undecided || vote.Master != "") {
+		log.FromContext(ctx).Info("Skipping replication reconfiguration because the sentinels do not agree on one of the observed masters",
+			"masters", masterNodes,
+			"sentinelMaster", vote.Master)
+	} else if len(masterNodes) == 1 && len(slaveNodes) > 0 && !vote.AllowsOnly(masterNodes[0]) {
+		// The roles were read before or during a failover: attaching the replicas to this master now
+		// would demote the one the sentinels have just promoted.
+		realMaster = masterNodes[0]
+		log.FromContext(ctx).Info("Skipping master-slave enforcement because the sentinels do not name the observed master",
+			"master", realMaster,
+			"sentinelMaster", vote.Master)
+	} else if len(masterNodes) == 0 && vote.Contested {
+		log.FromContext(ctx).Info("Skipping replica promotion because the sentinels do not agree on a master yet")
+	} else if len(masterNodes) > 1 {
 		log.FromContext(ctx).Info("Creating redis replication by executing replication creation commands")
 
 		// Cascading fallback when no pod currently has connected_slaves > 0.
@@ -610,7 +638,9 @@ func (r *Reconciler) reconcileRedis(ctx context.Context, instance *rrvb2.RedisRe
 				"unobservedPods", topology.Unobserved)
 		} else {
 			realMaster = slaveNodes[0]
-			if instance.Status.MasterNode != "" &&
+			if vote.Master != "" {
+				realMaster = vote.Master
+			} else if instance.Status.MasterNode != "" &&
 				slices.Contains(slaveNodes, instance.Status.MasterNode) &&
 				k8sutils.IsPodRunning(ctx, r.K8sClient, instance.Namespace, instance.Status.MasterNode) {
 				log.FromContext(ctx).Info("No master found; preferring last-known master from status for promotion",
@@ -654,7 +684,13 @@ func (r *Reconciler) reconcileStatus(ctx context.Context, instance *rrvb2.RedisR
 	if err != nil {
 		return intctrlutil.RequeueE(ctx, err, "")
 	}
-	realMaster, _ := r.observedRedisReplicationMaster(ctx, instance, topology)
+	var vote redishealer.SentinelVote
+	if len(topology.Masters) > 1 {
+		if vote, err = r.Sentinels.Observe(ctx, instance); err != nil {
+			return intctrlutil.RequeueE(ctx, err, "")
+		}
+	}
+	realMaster, _ := r.observedRedisReplicationMaster(ctx, instance, topology, vote)
 	// Every pod answered and none is a master: there is no master to record, as
 	// opposed to a master that could not be identified.
 	masterAbsent := topology.Complete() && len(topology.Masters) == 0

@@ -1259,12 +1259,28 @@ func createMasterSlaveReplication(ctx context.Context, client kubernetes.Interfa
 	return nil
 }
 
+// GetRedisReplicationRealMaster returns the first master that has another pod of the set attached.
 func GetRedisReplicationRealMaster(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string) string {
-	for _, podName := range masterPods {
-		redisClient := configureRedisReplicationClient(ctx, client, cr, podName)
-		defer redisClient.Close()
+	return getRedisReplicationRealMaster(ctx, client, cr, masterPods, func(podName string) *redis.Client {
+		return configureRedisReplicationClient(ctx, client, cr, podName)
+	})
+}
 
-		if checkAttachedSlave(ctx, redisClient, podName) > 0 {
+func getRedisReplicationRealMaster(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string, makeClient func(podName string) *redis.Client) string {
+	members, err := GetRedisReplicationMembers(ctx, client, cr)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "Failed to read the pods of the replication, cannot tell which master has replicas")
+		return ""
+	}
+	for _, podName := range masterPods {
+		redisClient := makeClient(podName)
+		info, err := redisClient.Info(ctx, "Replication").Result()
+		redisClient.Close()
+		if err != nil {
+			log.FromContext(ctx).Error(err, "Failed to get the attached replicas of the", "redis pod", podName)
+			continue
+		}
+		if members.CountReplicas(info) > 0 {
 			return podName
 		}
 	}
@@ -1284,6 +1300,10 @@ func GetRedisReplicationRealMaster(ctx context.Context, client kubernetes.Interf
 // Callers that are about to elect a master from a degraded view should abstain unless this returns
 // true.
 func GetRedisReplicationAttachedReplicasKnown(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string) bool {
+	if _, err := GetRedisReplicationMembers(ctx, client, cr); err != nil {
+		log.FromContext(ctx).Error(err, "Failed to read the pods of the replication; abstaining from master election")
+		return false
+	}
 	for _, podName := range masterPods {
 		redisClient := configureRedisReplicationClient(ctx, client, cr, podName)
 		defer redisClient.Close()

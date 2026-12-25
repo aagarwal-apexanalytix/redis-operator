@@ -53,10 +53,15 @@ func NewClient() Client {
 type Service interface {
 	IsMaster(ctx context.Context) (bool, error)
 	GetAttachedReplicaCount(ctx context.Context) (int, error)
+	// ReplicationInfo returns the raw INFO replication payload.
+	ReplicationInfo(ctx context.Context) (string, error)
 	SentinelMonitor(ctx context.Context, master *ConnectionInfo, masterGroupName, quorum string) error
 	SentinelSet(ctx context.Context, masterGroupName, key, value string) error
 	SentinelReset(ctx context.Context, masterGroupName string) error
 	GetInfoSentinel(ctx context.Context) (*InfoSentinelResult, error)
+	// SentinelMaster returns the fields of SENTINEL MASTER masterGroupName
+	// (ip, flags, config-epoch...), or nil when the sentinel does not monitor it.
+	SentinelMaster(ctx context.Context, masterGroupName string) (map[string]string, error)
 	GetClusterInfo(ctx context.Context) (*ClusterStatus, error)
 }
 
@@ -150,6 +155,23 @@ func (c *service) GetInfoSentinel(ctx context.Context) (*InfoSentinelResult, err
 	}
 
 	return info, nil
+}
+
+func (c *service) SentinelMaster(ctx context.Context, masterGroupName string) (map[string]string, error) {
+	client := c.createClient()
+	if client == nil {
+		return nil, nil
+	}
+	defer client.Close()
+
+	cmd := rediscli.NewMapStringStringCmd(ctx, "SENTINEL", "MASTER", masterGroupName)
+	if err := client.Process(ctx, cmd); err != nil {
+		if rediscli.HasErrorPrefix(err, "No such master") {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return cmd.Result()
 }
 
 func (c *service) SentinelSet(ctx context.Context, masterGroupName, key, value string) error {
@@ -283,6 +305,38 @@ func (c *service) IsMaster(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	return strings.Contains(result, redisRoleMaster), nil
+}
+
+func (c *service) ReplicationInfo(ctx context.Context) (string, error) {
+	client := c.createClient()
+	if client == nil {
+		return "", nil
+	}
+	defer client.Close()
+
+	return client.Info(ctx, "replication").Result()
+}
+
+// AttachedReplicaHosts returns the host of every slaveN line of an INFO replication payload, e.g.
+// slave0:ip=10.0.0.7,port=6379,state=online,offset=42,lag=0
+func AttachedReplicaHosts(info string) []string {
+	var hosts []string
+	for _, line := range strings.Split(info, "\r\n") {
+		name, fields, found := strings.Cut(line, ":")
+		index, isReplica := strings.CutPrefix(name, "slave")
+		if !found || !isReplica {
+			continue
+		}
+		if _, err := strconv.Atoi(index); err != nil {
+			continue // slave_repl_offset, slave_read_only...
+		}
+		for _, field := range strings.Split(fields, ",") {
+			if host, ok := strings.CutPrefix(field, "ip="); ok && host != "" {
+				hosts = append(hosts, host)
+			}
+		}
+	}
+	return hosts
 }
 
 func (c *service) GetAttachedReplicaCount(ctx context.Context) (int, error) {
