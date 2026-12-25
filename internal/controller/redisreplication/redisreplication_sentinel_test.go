@@ -846,6 +846,8 @@ type fakeSentinelRedisService struct {
 
 func (f *fakeSentinelRedisService) IsMaster(context.Context) (bool, error) { return false, nil }
 
+func (f *fakeSentinelRedisService) ReplicationInfo(context.Context) (string, error) { return "", nil }
+
 func (f *fakeSentinelRedisService) GetKeyCount(context.Context) (int64, error) {
 	return 0, nil
 }

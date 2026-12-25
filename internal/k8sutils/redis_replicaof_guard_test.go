@@ -18,7 +18,7 @@ import (
 // under test plus enough surrounding lines that a prefix-matching bug would show up.
 const replicaInfoAttached = "# Replication\r\n" +
 	"role:slave\r\n" +
-	"master_host:valkey-0.valkey-headless.apexportal-is.svc.cluster.local\r\n" +
+	"master_host:valkey-0.valkey-headless.cache.svc.cluster.local\r\n" +
 	"master_port:6379\r\n" +
 	"master_link_status:up\r\n" +
 	"master_last_io_seconds_ago:1\r\n" +
@@ -42,7 +42,7 @@ func Test_parseReplicationTarget(t *testing.T) {
 		{
 			name:      "replica reports its master",
 			info:      replicaInfoAttached,
-			wantHost:  "valkey-0.valkey-headless.apexportal-is.svc.cluster.local",
+			wantHost:  "valkey-0.valkey-headless.cache.svc.cluster.local",
 			wantPort:  "6379",
 			wantKnown: true,
 		},
@@ -92,7 +92,7 @@ func Test_parseReplicationTarget(t *testing.T) {
 }
 
 func Test_replicationTargetMatches(t *testing.T) {
-	const wantAddr = "valkey-0.valkey-headless.apexportal-is.svc.cluster.local"
+	const wantAddr = "valkey-0.valkey-headless.cache.svc.cluster.local"
 
 	tests := []struct {
 		name  string
@@ -113,14 +113,14 @@ func Test_replicationTargetMatches(t *testing.T) {
 			// stitched by another actor need not have been given that exact spelling.
 			name:  "case-insensitive hostname match",
 			info:  replicaInfoAttached,
-			addr:  "VALKEY-0.Valkey-Headless.apexportal-is.SVC.cluster.local",
+			addr:  "VALKEY-0.Valkey-Headless.cache.SVC.cluster.local",
 			port:  "6379",
 			match: true,
 		},
 		{
 			name:  "attached to a different master",
 			info:  replicaInfoAttached,
-			addr:  "valkey-1.valkey-headless.apexportal-is.svc.cluster.local",
+			addr:  "valkey-1.valkey-headless.cache.svc.cluster.local",
 			port:  "6379",
 			match: false,
 		},
@@ -158,7 +158,7 @@ func Test_replicationTargetMatches(t *testing.T) {
 }
 
 func Test_isAlreadyReplicaOf(t *testing.T) {
-	const wantAddr = "valkey-0.valkey-headless.apexportal-is.svc.cluster.local"
+	const wantAddr = "valkey-0.valkey-headless.cache.svc.cluster.local"
 
 	t.Run("already attached", func(t *testing.T) {
 		client, mock := redismock.NewClientMock()
@@ -240,7 +240,7 @@ func TestCreateMasterSlaveReplication_skipsRedundantReplicaof(t *testing.T) {
 	// valkey-1 is ALREADY following valkey-0 -> INFO only, and deliberately NO ExpectSlaveOf.
 	mocks["valkey-1"].ExpectInfo("Replication").SetVal(replicaAttachedTo(masterFQDN))
 
-	err := createMasterSlaveReplication(context.TODO(), k8s, cr, []string{"valkey-0", "valkey-1"}, "valkey-0", makeClient)
+	err := createMasterSlaveReplication(context.TODO(), k8s, cr, []string{"valkey-0", "valkey-1"}, "valkey-0", true, makeClient)
 
 	assert.NoError(t, err)
 	for name, m := range mocks {
@@ -256,7 +256,7 @@ func TestCreateMasterSlaveReplication_restitchesDriftedReplica(t *testing.T) {
 	mocks["valkey-1"].ExpectInfo("Replication").SetVal(replicaAttachedTo("10.244.3.17"))
 	mocks["valkey-1"].ExpectSlaveOf(masterFQDN, "6379").SetVal("OK")
 
-	err := createMasterSlaveReplication(context.TODO(), k8s, cr, []string{"valkey-0", "valkey-1"}, "valkey-0", makeClient)
+	err := createMasterSlaveReplication(context.TODO(), k8s, cr, []string{"valkey-0", "valkey-1"}, "valkey-0", true, makeClient)
 
 	assert.NoError(t, err)
 	for name, m := range mocks {
@@ -272,10 +272,46 @@ func TestCreateMasterSlaveReplication_failsOpenOnUnreadableInfo(t *testing.T) {
 	mocks["valkey-1"].ExpectInfo("Replication").SetErr(redis.ErrClosed)
 	mocks["valkey-1"].ExpectSlaveOf(masterFQDN, "6379").SetVal("OK")
 
-	err := createMasterSlaveReplication(context.TODO(), k8s, cr, []string{"valkey-0", "valkey-1"}, "valkey-0", makeClient)
+	err := createMasterSlaveReplication(context.TODO(), k8s, cr, []string{"valkey-0", "valkey-1"}, "valkey-0", true, makeClient)
 
 	assert.NoError(t, err)
 	for name, m := range mocks {
 		assert.NoError(t, m.ExpectationsWereMet(), "unmet expectations on %s", name)
 	}
+}
+
+func TestGetRedisReplicationDriftedReplicas(t *testing.T) {
+	const masterIP = "10.0.0.10"
+	for _, tt := range []struct {
+		name       string
+		byHostname bool
+		info       string
+		want       []string
+	}{
+		{"attached by hostname", true, replicaAttachedTo(masterFQDN), nil},
+		{"left on the Pod IP by a failover", true, replicaAttachedTo(masterIP), []string{"valkey-1"}},
+		{"attached by IP while Sentinel does not resolve hostnames", false, replicaAttachedTo(masterIP), nil},
+		{"attached to a recycled Pod IP of another set", false, replicaAttachedTo("10.244.3.17"), []string{"valkey-1"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cr, k8s, mocks, makeClient := newReplicationFixture(t, "valkey-0", "valkey-1")
+			mocks["valkey-1"].ExpectInfo("Replication").SetVal(tt.info)
+			pod, err := k8s.CoreV1().Pods("default").Get(t.Context(), "valkey-0", metav1.GetOptions{})
+			assert.NoError(t, err)
+			pod.Status.PodIP = masterIP
+			_, err = k8s.CoreV1().Pods("default").UpdateStatus(t.Context(), pod, metav1.UpdateOptions{})
+			assert.NoError(t, err)
+			got, err := getRedisReplicationDriftedReplicas(t.Context(), k8s, cr, "valkey-0", []string{"valkey-1"}, tt.byHostname, makeClient)
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+
+	t.Run("a replica that does not answer counts as drifted", func(t *testing.T) {
+		cr, k8s, mocks, makeClient := newReplicationFixture(t, "valkey-0", "valkey-1")
+		mocks["valkey-1"].ExpectInfo("Replication").SetErr(redis.ErrClosed)
+		got, err := getRedisReplicationDriftedReplicas(t.Context(), k8s, cr, "valkey-0", []string{"valkey-1"}, true, makeClient)
+		assert.NoError(t, err)
+		assert.Equal(t, []string{"valkey-1"}, got)
+	})
 }

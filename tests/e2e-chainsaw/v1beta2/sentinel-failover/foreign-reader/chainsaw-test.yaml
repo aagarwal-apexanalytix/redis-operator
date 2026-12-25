@@ -1,0 +1,29 @@
+---
+# yaml-language-server: $schema=https://raw.githubusercontent.com/kyverno/chainsaw/main/.schemas/json/test-chainsaw-v1alpha1.json
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: sentinel-failover-foreign-reader
+spec:
+  steps:
+    - try:
+        - apply:
+            file: replication.yaml
+        - assert:
+            file: ready-replication.yaml
+        - apply:
+            file: sentinel.yaml
+        - assert:
+            file: ready-sentinel.yaml
+        - apply:
+            file: reader.yaml
+        - assert:
+            file: ready-reader.yaml
+    - name: The operator never undoes a failover
+      try:
+        - script:
+            timeout: 15m
+            content: bash ./failover.sh
+            check:
+              ($error): null
+              (contains($stdout, 'ALL FAILOVERS KEPT')): true

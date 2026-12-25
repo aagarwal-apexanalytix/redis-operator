@@ -256,6 +256,11 @@ func (s *electionService) GetAttachedReplicaCount(context.Context) (int, error) 
 	return 0, nil
 }
 
+func (s *electionService) ReplicationInfo(context.Context) (string, error) {
+	s.client.fallbackProbes++
+	return "", nil
+}
+
 func TestReconcileSentinelRepairsMonitoring(t *testing.T) {
 	const redisIP = "10.0.0.11"
 	for _, tc := range []struct {
@@ -266,7 +271,8 @@ func TestReconcileSentinelRepairsMonitoring(t *testing.T) {
 	}{
 		{"one initialized voter", map[string]string{"10.0.1.10": redisIP}, 0, 30 * time.Second},
 		{"retired master IP", map[string]string{"10.0.1.10": "10.0.0.9", "10.0.1.11": "10.0.0.9", "10.0.1.12": "10.0.0.9"}, 1, 30 * time.Second},
-		{"unverified minority", map[string]string{"10.0.1.10": "10.0.0.9"}, 0, 5 * time.Second},
+		// FORK: no sentinel can ever learn the master by itself here, so the operator gives it to them.
+		{"retired minority", map[string]string{"10.0.1.10": "10.0.0.9"}, 1, 30 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			healer := &fakeHealer{}

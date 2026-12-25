@@ -17,6 +17,7 @@ import (
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/utils/ptr"
@@ -66,11 +67,12 @@ type SentinelVoters struct {
 	TLS          *tls.Config
 	Namespace    string
 	standalone   bool
-	// IgnoreRetiredVotes (FORK) leaves votes for a Pod IP no current Redis pod owns out of the
-	// election. Set it only when several pods claim master; even then the votes are dropped only
-	// when the full view is Pending or disputed, so an agreed dead address keeps upstream's
-	// retired-address recovery (#2016).
+	// IgnoreRetiredVotes (FORK) lets the election go on without the Sentinels that name a Pod IP no
+	// Redis pod owns any more. See settleWithoutRetiredVotes.
 	IgnoreRetiredVotes bool
+	// ExpectedCandidates is the size of the Redis set, 0 when unknown. While a pod is missing, an
+	// address nobody owns may still turn out to be one of the set, so no vote is retired.
+	ExpectedCandidates int
 }
 
 func StandaloneSentinelVoters(ctx context.Context, k8s kubernetes.Interface, rs *rsvb2.RedisSentinel) (*SentinelVoters, error) {
@@ -82,8 +84,9 @@ func StandaloneSentinelVoters(ctx context.Context, k8s kubernetes.Interface, rs 
 	if err != nil {
 		return nil, err
 	}
+	// FORK: on the first start the replication is linked before the Sentinel StatefulSet exists.
 	pods, err := PodsOfStatefulSet(ctx, k8s, rs.Namespace, rs.GetStatefulSetName())
-	if err != nil {
+	if err != nil && !apierrors.IsNotFound(err) {
 		return nil, err
 	}
 	return &SentinelVoters{
@@ -94,6 +97,8 @@ func StandaloneSentinelVoters(ctx context.Context, k8s kubernetes.Interface, rs 
 		TLS:          cfg,
 		Namespace:    rs.Namespace,
 		standalone:   true,
+
+		IgnoreRetiredVotes: true,
 	}, nil
 }
 
@@ -106,10 +111,14 @@ type SentinelObservation struct {
 	Reports            []map[string]string
 	ElectedHost        string
 	agreedHost         string
-	// RetiredVotes counts voters whose newest report names a Pod IP no current Redis pod owns
-	// (a rescheduled pod's old address). FORK: such votes are left out of the election.
-	RetiredVotes   int
-	droppedRetired int
+	// missingVoters records that fewer Sentinel pods exist than the spec asks for.
+	missingVoters bool
+	// unobservedVoters records that an existing Sentinel pod could not be read.
+	unobservedVoters bool
+	// RetiredVotes (FORK) counts voters that name a Pod IP no current Redis pod owns, the old address
+	// of a pod that was replaced.
+	RetiredVotes int
+	votes        []sentinelVote
 	// TrackedReplicas records membership for each owned Redis pod in a completed replica lookup.
 	TrackedReplicas map[string]bool
 }
@@ -118,6 +127,21 @@ type SentinelObservation struct {
 // can join the group but the existing voters cannot yet elect a master.
 func (obs *SentinelObservation) InitializingHost() string {
 	if obs == nil || obs.ElectedHost != "" || obs.Incomplete || obs.FailoverInProgress || obs.Uninitialized == 0 {
+		return ""
+	}
+	return obs.agreedHost
+}
+
+// joiningHost returns the address every configured Sentinel monitors when the
+// only reason the observation is incomplete is Sentinel pods that do not exist
+// yet. An OrderedReady StatefulSet creates the next Sentinel only once the
+// previous one is Ready, and a Sentinel that still monitors the bootstrap
+// address may not be Ready, so these Sentinels must be configured before the
+// missing ones exist. Every existing pod must have been read, at least one must
+// monitor a master, all of them must agree and none may be failing over.
+func (obs *SentinelObservation) joiningHost() string {
+	if obs == nil || !obs.missingVoters || obs.unobservedVoters || obs.FailoverInProgress ||
+		obs.Monitored == 0 || obs.Uninitialized == 0 {
 		return ""
 	}
 	return obs.agreedHost
@@ -133,16 +157,26 @@ func (obs *SentinelObservation) ElectionDisputed() bool {
 	return obs.ElectedHost != "" && obs.agreedHost == ""
 }
 
+// NoVoterKnowsAMaster (FORK) reports whether every running Sentinel was read and none of them names a
+// pod of the set. Sentinels without a running pod are not waited for: after an outage of all pods the
+// StatefulSet starts the second Sentinel only once the first is Ready, and that one is Ready only once
+// it monitors a master.
+func (obs *SentinelObservation) NoVoterKnowsAMaster() bool {
+	return obs != nil && obs.Monitored == 0 && !obs.unobservedVoters && !obs.FailoverInProgress
+}
+
+// sentinelVote is the report of one Sentinel that monitors a master.
+type sentinelVote struct {
+	host    string
+	epoch   uint64
+	retired bool
+	monitor redis.Service
+}
+
 // ObserveSentinels reads each probeable voter once. Only votes from the newest
 // observed configuration epoch can establish a majority.
 func ObserveSentinels(ctx context.Context, client redis.Client, voters *SentinelVoters, candidates []corev1.Pod, readReplicas bool) (SentinelObservation, error) {
-	obs, monitors, err := voters.observeElection(ctx, client, candidates, false)
-	// FORK (portal-dev 2026-12-20): only when several pods claim master and the full view cannot
-	// settle (Pending, not failing over, or disputed) do retired Pod IP votes get dropped. An agreed
-	// dead-address quorum stays with upstream's retired-address recovery (#2016).
-	if err == nil && voters.IgnoreRetiredVotes && obs.RetiredVotes > 0 && !obs.FailoverInProgress && (obs.Pending() || obs.ElectionDisputed()) {
-		obs, monitors, err = voters.observeElection(ctx, client, candidates, true)
-	}
+	obs, monitors, err := voters.observeElection(ctx, client, candidates)
 	if err != nil || !readReplicas || obs.ElectedHost == "" || obs.Pending() || obs.Incomplete {
 		return obs, err
 	}
@@ -153,18 +187,21 @@ func ObserveSentinels(ctx context.Context, client redis.Client, voters *Sentinel
 	return obs, err
 }
 
-func (voters *SentinelVoters) observeElection(ctx context.Context, client redis.Client, candidates []corev1.Pod, dropRetired bool) (SentinelObservation, []redis.Service, error) {
+func (voters *SentinelVoters) observeElection(ctx context.Context, client redis.Client, candidates []corev1.Pod) (SentinelObservation, []redis.Service, error) {
 	var obs SentinelObservation
-	obs.Incomplete = len(voters.Pods) < voters.ExpectedSize
-	var monitors []redis.Service
+	obs.missingVoters = len(voters.Pods) < voters.ExpectedSize
 	probeable := 0
 	var maxEpoch uint64
 	votes := make(map[string]int)
 	aliases := podAddressAliases(candidates)
-	retiredFilter := allCandidatesAddressed(candidates)
 	for _, pod := range voters.Pods {
+		if voters.notStarted(&pod) {
+			obs.missingVoters = true
+			continue
+		}
 		if !voters.canQuery(&pod) {
 			obs.Incomplete = true
+			obs.unobservedVoters = true
 			continue
 		}
 		probeable++
@@ -176,6 +213,7 @@ func (voters *SentinelVoters) observeElection(ctx context.Context, client redis.
 			}
 			log.FromContext(ctx).V(1).Info("could not read sentinel master", "pod", pod.Name, "error", err)
 			obs.Incomplete = true
+			obs.unobservedVoters = true
 			obs.UnreachablePods = append(obs.UnreachablePods, pod.Name)
 			continue
 		}
@@ -186,27 +224,77 @@ func (voters *SentinelVoters) observeElection(ctx context.Context, client redis.
 			obs.Uninitialized++
 			continue
 		}
-		if retiredFilter && isRetiredPodIP(fields["ip"], aliases) {
-			// FORK (portal-dev 2026-12-20): a vote for an IP no current Redis pod owns can never
-			// be served; with several masters, counting it stalls the election or disputes it.
-			obs.RetiredVotes++
-			if dropRetired {
-				obs.droppedRetired++
-				obs.Reports = append(obs.Reports, fields)
-				continue
-			}
-		}
-		monitors = append(monitors, svc)
-		maxEpoch = obs.countVote(fields, maxEpoch, votes, aliases)
+		maxEpoch = obs.countVote(fields, maxEpoch, votes, aliases, svc)
 	}
+	obs.Incomplete = obs.Incomplete || obs.missingVoters
 	quorum := max(1, voters.ExpectedSize, probeable)/2 + 1
-	if obs.droppedRetired > 0 {
-		// The retired voters still answer, they just name a dead address; the live votes
-		// decide among themselves (best live view), and the controller re-points Sentinel.
-		quorum = max(1, obs.Monitored)/2 + 1
-	}
 	obs.finishElection(votes, quorum)
-	return obs, monitors, ctx.Err()
+	if voters.IgnoreRetiredVotes && allCandidatesAddressed(candidates, voters.ExpectedCandidates) {
+		obs.settleWithoutRetiredVotes(quorum)
+	}
+	return obs, obs.monitors(), ctx.Err()
+}
+
+// settleWithoutRetiredVotes (FORK) decides an election that cannot settle because Sentinels hold the
+// address of a pod that is gone. Such an address can never be served, and those Sentinels learn no
+// other one by themselves, so waiting for them never ends. They abstain:
+//   - A pod that a quorum names is elected, also when the retired address has the newest epoch.
+//   - A pod that all others name is elected when no retired address is newer.
+//   - When the only votes for a pod are older than a retired one, a failover away from that pod has
+//     happened. It is not trusted; nobody has a say and the operator elects.
+//
+// It changes nothing while a failover runs, while a Sentinel cannot be read, and when a quorum exists
+// and all Sentinels agree, also on a retired address: upstream recovers from that (#2016).
+func (obs *SentinelObservation) settleWithoutRetiredVotes(quorum int) {
+	var living []sentinelVote
+	var newest, newestLiving uint64
+	for _, vote := range obs.votes {
+		newest = max(newest, vote.epoch)
+		if vote.retired {
+			obs.RetiredVotes++
+			continue
+		}
+		newestLiving = max(newestLiving, vote.epoch)
+		living = append(living, vote)
+	}
+	settled := obs.ElectedHost != "" && !obs.ElectionDisputed()
+	if obs.RetiredVotes == 0 || obs.FailoverInProgress || obs.unobservedVoters || settled {
+		return
+	}
+	obs.votes = living
+	obs.Monitored, obs.ElectedHost, obs.agreedHost = len(living), "", ""
+	obs.Uninitialized += obs.RetiredVotes
+	if len(living) == 0 {
+		return
+	}
+	named, tally := map[string]bool{}, map[string]int{}
+	for _, vote := range living {
+		named[vote.host] = true
+		if vote.epoch == newestLiving {
+			tally[vote.host]++
+		}
+	}
+	unanimous := len(named) == 1
+	for host, count := range tally {
+		if count >= quorum || (unanimous && newestLiving >= newest && obs.Monitored+obs.Uninitialized >= quorum) {
+			obs.ElectedHost = host
+		}
+		if unanimous {
+			obs.agreedHost = host
+		}
+	}
+	if obs.ElectedHost == "" && unanimous && newestLiving < newest {
+		obs.votes, obs.agreedHost = nil, ""
+		obs.Monitored, obs.Uninitialized = 0, obs.Uninitialized+len(living)
+	}
+}
+
+func (obs *SentinelObservation) monitors() []redis.Service {
+	monitors := make([]redis.Service, 0, len(obs.votes))
+	for _, vote := range obs.votes {
+		monitors = append(monitors, vote.monitor)
+	}
+	return monitors
 }
 
 func trackedReplicaPods(ctx context.Context, monitors []redis.Service, group string, candidates []corev1.Pod) (map[string]bool, error) {
@@ -244,6 +332,12 @@ func isSentinelReachable(pod *corev1.Pod) bool {
 	return pod != nil && pod.Status.Phase == corev1.PodRunning && pod.Status.PodIP != "" && pod.DeletionTimestamp == nil
 }
 
+// notStarted (FORK) reports whether no Sentinel runs in the pod, so that it cannot know a master or
+// lead a failover. It counts like a pod that does not exist yet.
+func (v *SentinelVoters) notStarted(pod *corev1.Pod) bool {
+	return v.standalone && (pod.Status.Phase == corev1.PodPending || pod.Status.PodIP == "")
+}
+
 func (v *SentinelVoters) canQuery(pod *corev1.Pod) bool {
 	if v.standalone {
 		return isSentinelReachable(pod)
@@ -263,51 +357,44 @@ func (v *SentinelVoters) connect(client redis.Client, pod corev1.Pod) redis.Serv
 	return client.Connect(conn)
 }
 
-func (obs *SentinelObservation) countVote(fields map[string]string, maxEpoch uint64, votes map[string]int, aliases map[string]string) uint64 {
+func (obs *SentinelObservation) countVote(fields map[string]string, maxEpoch uint64, votes map[string]int, aliases map[string]string, monitor redis.Service) uint64 {
 	obs.Monitored++
 	obs.Reports = append(obs.Reports, fields)
 	epoch, err := strconv.ParseUint(fields["config-epoch"], 10, 64)
 	if err != nil {
 		obs.Incomplete = true
+		obs.unobservedVoters = true
 		return maxEpoch
 	}
+	host := addressHost(fields["ip"])
+	canonical, living := aliases[host]
+	if living {
+		host = canonical
+	}
+	obs.votes = append(obs.votes, sentinelVote{host: host, epoch: epoch, retired: !living && isIPAddress(host), monitor: monitor})
 	if epoch < maxEpoch {
 		return maxEpoch
 	}
 	if epoch > maxEpoch {
 		clear(votes)
 	}
-	if host := addressHost(fields["ip"]); host != "" {
-		if canonical, ok := aliases[host]; ok {
-			host = canonical
-		}
+	if host != "" {
 		votes[host]++
 	}
 	return epoch
 }
 
-// allCandidatesAddressed reports whether every Redis candidate has a Pod IP, so a vote for an IP
-// outside the candidates cannot belong to a pod that has not been assigned an address yet.
-func allCandidatesAddressed(pods []corev1.Pod) bool {
-	if len(pods) == 0 {
-		return false
-	}
-	for _, pod := range pods {
-		if addressHost(pod.Status.PodIP) == "" {
-			return false
-		}
-	}
-	return true
+// allCandidatesAddressed reports whether every pod of the set exists and has a Pod IP, so an address
+// outside the candidates cannot belong to a pod that is about to get it.
+func allCandidatesAddressed(pods []corev1.Pod, expected int) bool {
+	return len(pods) > 0 && len(pods) >= expected && !slices.ContainsFunc(pods, func(pod corev1.Pod) bool {
+		return addressHost(pod.Status.PodIP) == ""
+	})
 }
 
-// isRetiredPodIP reports whether raw is an IP literal owned by no current Redis candidate.
-func isRetiredPodIP(raw string, aliases map[string]string) bool {
-	host := addressHost(raw)
-	if _, err := netip.ParseAddr(host); err != nil {
-		return false
-	}
-	_, live := aliases[host]
-	return !live
+func isIPAddress(host string) bool {
+	_, err := netip.ParseAddr(host)
+	return err == nil
 }
 
 func podAddressAliases(pods []corev1.Pod) map[string]string {
@@ -405,9 +492,13 @@ func (c *checker) GetSentinelElectedMaster(ctx context.Context, rs *rsvb2.RedisS
 	if err != nil {
 		return corev1.Pod{}, fmt.Errorf("%w: %w", ErrElectedMasterUnverified, err)
 	}
+	voters.ExpectedCandidates = int(ptr.Deref(rr.Spec.Size, 1))
 	obs, err := ObserveSentinels(ctx, c.redis, voters, pods, false)
 	if err != nil {
 		return corev1.Pod{}, fmt.Errorf("%w: %w", ErrSentinelLookup, err)
+	}
+	if host := obs.joiningHost(); host != "" {
+		return c.verifyJoiningMaster(ctx, rr, pods, host)
 	}
 	return c.masterFromObservation(ctx, rr, pods, &obs)
 }
@@ -431,6 +522,37 @@ func (c *checker) masterFromObservation(ctx context.Context, rr *rrvb2.RedisRepl
 		return corev1.Pod{}, ErrElectedMasterUnverified
 	}
 	return pod, nil
+}
+
+// verifyJoiningMaster checks the address that the configured Sentinels agree
+// on before uninitialized Sentinels are pointed at it: fewer Sentinels than a
+// quorum vouch for it, so the pod must report role:master and every other
+// Redis pod must report that it is not a master.
+func (c *checker) verifyJoiningMaster(ctx context.Context, rr *rrvb2.RedisReplication, pods []corev1.Pod, host string) (corev1.Pod, error) {
+	master, err := c.verifyElectedMaster(ctx, rr, pods, host)
+	if err != nil {
+		return corev1.Pod{}, fmt.Errorf("%w (%s): %w", ErrElectedMasterUnverified, host, err)
+	}
+	if master.Name == "" {
+		return corev1.Pod{}, fmt.Errorf("%w (%s): not a Redis master", ErrElectedMasterUnverified, host)
+	}
+	password, err := c.GetPassword(ctx, rr.Namespace, rr.Spec.KubernetesConfig.ExistingPasswordSecret)
+	if err != nil {
+		return corev1.Pod{}, err
+	}
+	for _, pod := range pods {
+		if pod.Name == master.Name {
+			continue
+		}
+		other, err := c.probeMasterRole(ctx, rr, pod, password)
+		if err != nil {
+			return corev1.Pod{}, fmt.Errorf("%w (%s): %w", ErrElectedMasterUnverified, host, err)
+		}
+		if other {
+			return corev1.Pod{}, fmt.Errorf("%w (%s): %s also reports role:master", ErrElectedMasterUnverified, host, pod.Name)
+		}
+	}
+	return master, nil
 }
 
 func (c *checker) verifyElectedMaster(ctx context.Context, rr *rrvb2.RedisReplication, pods []corev1.Pod, host string) (corev1.Pod, error) {

@@ -157,6 +157,12 @@ func writeConfigFileAtomic(path, content string) error {
 	return nil
 }
 
+// CommitRewritable is upstream's name for a commit that Sentinel, which may run as another user, can
+// rewrite. Commit does that for every config file.
+func (c *Config) CommitRewritable() error {
+	return c.Commit()
+}
+
 func (c *Config) AppendExternalConfig(externalConfigFile string, expand bool) *Config {
 	if _, err := os.Stat(externalConfigFile); err != nil {
 		return c

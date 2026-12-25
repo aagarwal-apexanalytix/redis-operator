@@ -78,6 +78,7 @@ func newRecoveryFixture(t *testing.T) *recoveryFixture {
 		RedisReplicationTopology:   topologyOf([]string{master}, replicas, nil),
 		RedisReplicationRealMaster: func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) string { return "" },
 		sentinelClient:             &fakeSentinelInfoClient{infoByHost: f.sentinel},
+		DriftedReplicas:            noDrift,
 		CreateRedisReplicationLink: func(_ context.Context, _ kubernetes.Interface, _ *rrvb2.RedisReplication, pods []string, target string) error {
 			require.Equal(t, master, target)
 			f.writes = append(f.writes, pods)

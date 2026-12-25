@@ -1236,6 +1236,8 @@ func (f *fakeSentinelInfoService) GetAttachedReplicaCount(context.Context) (int,
 	return 0, nil
 }
 
+func (f *fakeSentinelInfoService) ReplicationInfo(context.Context) (string, error) { return "", nil }
+
 func (f *fakeSentinelInfoService) GetKeyCount(context.Context) (int64, error) {
 	return 0, nil
 }

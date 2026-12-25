@@ -181,11 +181,6 @@ type containerParameters struct {
 	// "replication" role and for every RedisCluster leader and follower, and
 	// bounds the demotion wait in whichever preStop hook is installed.
 	PreStopWaitSeconds int
-	// SentinelReadinessRequiresMaster makes the generated sentinel readiness probe
-	// also require a real monitored master (see getSentinelReadinessProbe). Set only
-	// for a RedisSentinel whose master the operator manages, i.e. one that has
-	// RedisSentinelConfig: nothing else would ever replace a bootstrap placeholder.
-	SentinelReadinessRequiresMaster bool
 }
 
 type initContainerParameters struct {
@@ -583,19 +578,14 @@ func generateContainerDef(name string, containerParams containerParameters, clus
 		ImagePullPolicy: containerParams.ImagePullPolicy,
 		SecurityContext: containerParams.SecurityContext,
 		Env:             getEnvironmentVariables(containerParams, clusterVersion, ptr.Deref(containerParams.EnvVars, nil)),
-		ReadinessProbe:  getReadinessProbe(containerParams, sentinelCntr, enableTLS),
+		ReadinessProbe:  GetProbeInfo(containerParams.ReadinessProbe, sentinelCntr, enableTLS),
 		LivenessProbe:   GetProbeInfo(containerParams.LivenessProbe, sentinelCntr, enableTLS),
 		VolumeMounts:    getVolumeMount(name, containerParams.PersistenceEnabled, clusterMode, nodeConfVolume, externalConfig, mountpath, containerParams.TLSConfig, containerParams.ACLConfig),
 	}
 
 	if features.Enabled(features.GenerateConfigInInitContainer) {
-		if sentinelCntr {
-			redis.Command = []string{"redis-sentinel"}
-			redis.Args = []string{"/etc/redis/sentinel.conf"}
-		} else {
-			redis.Command = []string{"redis-server"}
-			redis.Args = []string{"/etc/redis/redis.conf"}
-		}
+		cfg := initConfigFor(containerParams.Role)
+		redis.Command, redis.Args = cfg.Command, cfg.Args
 	}
 
 	setPreStopHook(&redis, containerParams)
@@ -1052,9 +1042,8 @@ func configInitContainer(role, name string, securityContext *corev1.SecurityCont
 		ptr.Deref(containerParams.AdditionalEnvVariable, []corev1.EnvVar{})...,
 	)
 
-	mounts := []corev1.VolumeMount{
-		generateConfigVolumeMount(common.VolumeNameConfig),
-	}
+	container := initConfigFor(role).InitContainer
+	mounts := container.VolumeMounts
 	if externalConfig != nil {
 		mounts = append(mounts, externalConfigMount)
 	}
@@ -1071,20 +1060,61 @@ func configInitContainer(role, name string, securityContext *corev1.SecurityCont
 		envVars = append(envVars, corev1.EnvVar{Name: consts.ENV_KEY_AOF_DATA_ROOT, Value: aofDataRoot})
 	}
 
-	args := []string{"bootstrap"}
+	container.Resources = ptr.Deref(containerParams.Resources, corev1.ResourceRequirements{})
+	container.SecurityContext = securityContext
+	container.Env = getEnvironmentVariables(containerParams, clusterVersion, envVars)
+	container.VolumeMounts = mounts
+	return container
+}
+
+// InitConfig is what a pod needs to start its server from a configuration
+// file that an init container renders, instead of through the image
+// entrypoint.
+type InitConfig struct {
+	// InitContainer renders the file into Volume. The caller adds what its
+	// pod needs beyond that: the environment the file is rendered from,
+	// further mounts, resources and the security context.
+	InitContainer corev1.Container
+	// Volume is the emptyDir that holds the file, and VolumeMount mounts it
+	// in the server container.
+	Volume      corev1.Volume
+	VolumeMount corev1.VolumeMount
+	// Command and Args start the server from the file.
+	Command []string
+	Args    []string
+}
+
+// SentinelInitConfig returns the InitConfig of a Sentinel pod.
+func SentinelInitConfig() InitConfig {
+	return newInitConfig("redis-sentinel", "sentinel.conf", "--sentinel")
+}
+
+func redisInitConfig() InitConfig {
+	return newInitConfig("redis-server", "redis.conf")
+}
+
+func initConfigFor(role string) InitConfig {
 	if role == "sentinel" {
-		args = append(args, "--sentinel")
+		return SentinelInitConfig()
 	}
-	return corev1.Container{
-		Args:            args,
-		Resources:       ptr.Deref(containerParams.Resources, corev1.ResourceRequirements{}),
-		Name:            "init-config",
-		Image:           envs.GetInitContainerImage(),
-		ImagePullPolicy: corev1.PullIfNotPresent,
-		Command:         []string{"/operator", "agent"},
-		SecurityContext: securityContext,
-		Env:             getEnvironmentVariables(containerParams, clusterVersion, envVars),
-		VolumeMounts:    mounts,
+	return redisInitConfig()
+}
+
+func newInitConfig(server, file string, bootstrapFlags ...string) InitConfig {
+	mount := generateConfigVolumeMount(common.VolumeNameConfig)
+	return InitConfig{
+		InitContainer: corev1.Container{
+			Name:            "init-config",
+			Image:           envs.GetInitContainerImage(),
+			ImagePullPolicy: corev1.PullIfNotPresent,
+			Command:         []string{"/operator", "agent"},
+			Args:            append([]string{"bootstrap"}, bootstrapFlags...),
+			VolumeMounts:    []corev1.VolumeMount{mount},
+		},
+		Volume:      generateConfigVolume(common.VolumeNameConfig),
+		VolumeMount: mount,
+		Command:     []string{server},
+		Args:        []string{path.Join(mount.MountPath, file)},
 	}
 }
 
@@ -1287,32 +1317,16 @@ func GetProbeInfo(probe *corev1.Probe, sentinel, enableTLS bool) *corev1.Probe {
 	return withDefaultProbeHandler(probe, pingCheckScript(sentinel, enableTLS))
 }
 
-// getReadinessProbe returns the readiness probe for a generated container. It is the PING
-// probe of GetProbeInfo, except for a sentinel whose master the operator manages, which gets
-// getSentinelReadinessProbe. The liveness probe stays PING-only for every role.
-func getReadinessProbe(containerParams containerParameters, sentinel, enableTLS bool) *corev1.Probe {
-	if sentinel && containerParams.SentinelReadinessRequiresMaster {
-		return getSentinelReadinessProbe(containerParams.ReadinessProbe, enableTLS)
-	}
-	return GetProbeInfo(containerParams.ReadinessProbe, sentinel, enableTLS)
-}
-
-// getSentinelReadinessProbe generates a sentinel readiness probe that fails until the
-// sentinel reports a real monitored master.
+// sentinelMasterReadinessScript is the default PING probe plus a check that the sentinel reports a
+// real monitored master.
 //
 // A sentinel that cannot learn its master from a peer at bootstrap starts out monitoring the
-// placeholder (see the sentinel bootstrap in internal/agent): it monitors no master, or 0.0.0.0
-// on an image that predates upstream a3b4f75c, until the operator issues SENTINEL MONITOR. A
-// PING-only probe reports that sentinel Ready, so an OrderedReady rolling update moves on to
-// the next sentinel. Once every sentinel has been replaced that way, none of them knows the
+// placeholder (see the sentinel bootstrap in internal/agent) until the operator issues SENTINEL
+// MONITOR. A PING-only probe reports that sentinel Ready, so an OrderedReady rolling update moves on
+// to the next sentinel. Once every sentinel has been replaced that way, none of them knows the
 // master, clients are handed 0.0.0.0, and nothing is left to gossip the real master from.
-// Holding readiness back until the master is real makes the roll wait for each sentinel, and
-// keeps a placeholder sentinel out of the sentinel Service while it waits.
-//
-// Only readiness carries the check. Liveness stays PING-only so a sentinel waiting for the
-// operator is not restarted, which would only start the wait over.
-func getSentinelReadinessProbe(probe *corev1.Probe, enableTLS bool) *corev1.Probe {
-	return withDefaultProbeHandler(probe, pingCheckScript(true, enableTLS)+"\n"+sentinelKnowsMasterCheck(enableTLS))
+func sentinelMasterReadinessScript(enableTLS bool) string {
+	return pingCheckScript(true, enableTLS) + "\n" + sentinelKnowsMasterCheck(enableTLS)
 }
 
 // sentinelKnowsMasterCheck is a shell fragment that fails unless the local sentinel answers
@@ -1327,7 +1341,7 @@ func sentinelKnowsMasterCheck(enableTLS bool) string {
 		"set -- $MASTER",
 		"[ \"$#\" -eq 2 ]",
 		"case \"$2\" in ''|*[!0-9]*) exit 1 ;; esac",
-		"[ \"$1\" != \"0.0.0.0\" ]",
+		"case \"$1\" in 0.0.0.0|::) exit 1 ;; esac",
 	}, "\n")
 }
 
@@ -1362,7 +1376,7 @@ func withDefaultProbeHandler(probe *corev1.Probe, script string) *corev1.Probe {
 	if probe == nil {
 		probe = &corev1.Probe{}
 	}
-	if probe.Exec == nil && probe.HTTPGet == nil && probe.TCPSocket == nil && probe.GRPC == nil {
+	if !probeHasHandler(probe) {
 		// `-e` causes the shell to exit immediately if a (nontested) command fails
 		probe.ProbeHandler = corev1.ProbeHandler{
 			Exec: &corev1.ExecAction{
@@ -1371,6 +1385,10 @@ func withDefaultProbeHandler(probe *corev1.Probe, script string) *corev1.Probe {
 		}
 	}
 	return probe
+}
+
+func probeHasHandler(probe *corev1.Probe) bool {
+	return probe.Exec != nil || probe.HTTPGet != nil || probe.TCPSocket != nil || probe.GRPC != nil
 }
 
 // getEnvironmentVariables returns all the required Environment Variables

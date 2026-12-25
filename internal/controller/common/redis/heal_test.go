@@ -914,6 +914,7 @@ type fakeRedisClient struct {
 	roleProbes         []string
 	isMasterByHost     map[string]bool
 	replicasByHost     map[string]int
+	infoByHost         map[string]string
 	errByHost          map[string]error
 	replicaErrByHost   map[string]error
 	keyCountByHost     map[string]int64
@@ -955,6 +956,25 @@ func (f *fakeRedisService) GetAttachedReplicaCount(context.Context) (int, error)
 		return 0, err
 	}
 	return f.client.replicasByHost[f.host], nil
+}
+
+// ReplicationInfo reports the attached replicas of replicasByHost as other hosts of isMasterByHost.
+func (f *fakeRedisService) ReplicationInfo(context.Context) (string, error) {
+	if err := f.client.replicaErrByHost[f.host]; err != nil {
+		return "", err
+	}
+	if info, ok := f.client.infoByHost[f.host]; ok {
+		return info, nil
+	}
+	info := fmt.Sprintf("connected_slaves:%d\r\n", f.client.replicasByHost[f.host])
+	attached := 0
+	for host := range f.client.isMasterByHost {
+		if host != f.host && attached < f.client.replicasByHost[f.host] {
+			info += fmt.Sprintf("slave%d:ip=%s,port=6379,state=online\r\n", attached, host)
+			attached++
+		}
+	}
+	return info, nil
 }
 
 func (f *fakeRedisService) GetKeyCount(context.Context) (int64, error) {

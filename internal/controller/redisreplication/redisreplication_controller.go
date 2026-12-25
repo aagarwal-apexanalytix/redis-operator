@@ -46,6 +46,7 @@ type Reconciler struct {
 	RedisReplicationAttachedSlaves func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, string) int
 	CreateRedisReplicationLink     func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string, string) error
 	AttachedReplicasKnown          func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, []string) bool
+	DriftedReplicas                func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, string, []string, bool) ([]string, error)
 	ConfigureSentinel              func(context.Context, *rrvb2.RedisReplication, string) error
 	sentinelClient                 redis.Client
 }
@@ -97,13 +98,12 @@ type replicationRound struct {
 }
 
 func (r *Reconciler) reconcileReplication(ctx context.Context, instance *rrvb2.RedisReplication) (ctrl.Result, error) {
-	obs, err := r.observeSentinels(ctx, instance, false, false)
+	obs, err := r.observeSentinels(ctx, instance, false)
 	if err != nil {
 		return intctrlutil.RequeueE(ctx, err, "could not observe linked Sentinel")
 	}
 	round := replicationRound{observation: obs, recheck: func(readReplicas bool) (*redishealer.SentinelObservation, error) {
-		// recheckElection passes readReplicas only when several pods claim master.
-		return r.observeSentinels(ctx, instance, readReplicas, readReplicas)
+		return r.observeSentinels(ctx, instance, readReplicas)
 	}}
 	result, err := r.reconcileRedisLinks(ctx, instance, &round)
 	if err != nil || result.Requeue {
@@ -273,7 +273,29 @@ func (r *Reconciler) createRedisReplicationLink(ctx context.Context, instance *r
 	if r.CreateRedisReplicationLink != nil {
 		return r.CreateRedisReplicationLink(ctx, r.K8sClient, instance, targets, realMaster)
 	}
-	return k8sutils.CreateMasterSlaveReplication(ctx, r.K8sClient, instance, targets, realMaster)
+	linkByHostname, err := r.linkReplicationByHostname(ctx, instance)
+	if err != nil {
+		return err
+	}
+	return k8sutils.CreateMasterSlaveReplication(ctx, r.K8sClient, instance, targets, realMaster, linkByHostname)
+}
+
+// linkReplicationByHostname reports whether replicas are linked by the stable DNS name of the master
+// pod. A Sentinel that does not resolve hostnames would point the replicas back at an IP.
+func (r *Reconciler) linkReplicationByHostname(ctx context.Context, inst *rrvb2.RedisReplication) (bool, error) {
+	if inst.EnableSentinel() {
+		return inst.Spec.Sentinel.ResolveHostnames == "yes", nil
+	}
+	rs, err := r.linkedStandaloneSentinel(ctx, inst)
+	if err != nil {
+		return false, err
+	}
+	// FORK: without a Sentinel nothing sets the address back to an IP, and a hostname still names the
+	// master after its pod got a new IP.
+	if rs == nil {
+		return true, nil
+	}
+	return rs.Spec.RedisSentinelConfig.ResolveHostnames == "yes", nil
 }
 
 // attachedReplicasKnown reports whether every observed master's connected_slaves count was
@@ -309,7 +331,7 @@ func (r *Reconciler) resolveObservedMaster(ctx context.Context, instance *rrvb2.
 	if obs.Pending() {
 		return "", false, redishealer.ErrSentinelUnconverged
 	}
-	if host := obs.InitializingHost(); host != "" {
+	if host := obs.InitializingHost(); host != "" && !standaloneRepairFollows(instance, topology) {
 		master, err := r.verifyInitializingMaster(ctx, instance, topology, host)
 		return master, false, err
 	}
@@ -323,14 +345,34 @@ func (r *Reconciler) resolveObservedMaster(ctx context.Context, instance *rrvb2.
 	return r.resolveMultiMaster(ctx, instance, topology, obs)
 }
 
+// standaloneRepairFollows (FORK) reports whether the links have to be repaired although some Sentinels
+// were restarted and know no master yet. The others all name one address then. Waiting for the restarted
+// ones would not end: the operator gives them a master only once the replication has one.
+func standaloneRepairFollows(instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology) bool {
+	return !instance.EnableSentinel() && topology.Complete() && len(topology.Masters) != 1
+}
+
+// namedHost returns the master address the Sentinels name: the elected one, or the one all of them name
+// that know a master.
+func namedHost(obs *redishealer.SentinelObservation) string {
+	if obs == nil {
+		return ""
+	}
+	if obs.ElectedHost != "" {
+		return obs.ElectedHost
+	}
+	return obs.InitializingHost()
+}
+
 func (r *Reconciler) resolveMultiMaster(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, obs *redishealer.SentinelObservation) (string, bool, error) {
 	if obs != nil && obs.Incomplete && !initialStandaloneBootstrap(instance, topology, obs) {
 		return "", false, redishealer.ErrSentinelUnconverged
 	}
-	if obs == nil || obs.ElectedHost == "" {
+	host := namedHost(obs)
+	if host == "" {
 		return r.redisReplicationRealMaster(ctx, instance, topology.Masters), false, nil
 	}
-	master, err := r.electedCandidate(ctx, instance, topology.Masters, obs.ElectedHost)
+	master, err := r.electedCandidate(ctx, instance, topology.Masters, host)
 	if err == nil || !errors.Is(err, redishealer.ErrElectedMasterUnverified) {
 		return master, false, err
 	}
@@ -365,7 +407,11 @@ func (r *Reconciler) sentinelMonitorsRetiredAddress(ctx context.Context, instanc
 }
 
 func initialStandaloneBootstrap(instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, obs *redishealer.SentinelObservation) bool {
-	return !instance.EnableSentinel() && instance.Status.MasterNode == "" && len(topology.Slaves) == 0 && obs.Monitored == 0 && len(obs.UnreachablePods) == 0
+	if instance.EnableSentinel() || obs.Monitored != 0 || len(obs.UnreachablePods) != 0 {
+		return false
+	}
+	// FORK: the same holds after an outage of all pods, when a master was recorded before.
+	return obs.NoVoterKnowsAMaster() || (instance.Status.MasterNode == "" && len(topology.Slaves) == 0)
 }
 
 func (r *Reconciler) verifyInitializingMaster(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, host string) (string, error) {
@@ -630,7 +676,7 @@ func (r *Reconciler) reconcileReplicationTopology(ctx context.Context, instance 
 	}
 	round.retiredSentinelMaster = retired
 	configure := instance.EnableSentinel()
-	if repair && obs.InitializingHost() == "" {
+	if repair && (obs.InitializingHost() == "" || !instance.EnableSentinel()) {
 		master, configure, err = r.repairReplicationLinks(ctx, instance, topology, master, round, partial)
 		if err != nil {
 			log.FromContext(ctx).Error(err, "Failed to configure Redis replication", "master", master)
@@ -638,6 +684,9 @@ func (r *Reconciler) reconcileReplicationTopology(ctx context.Context, instance 
 				return intctrlutil.RequeueAfter(ctx, replicationLinkRetry(err), "")
 			}
 		}
+	}
+	if !repair {
+		r.enforceReplicaAddresses(ctx, instance, topology, master, round)
 	}
 	if configure {
 		round.masterToMonitor = master
@@ -777,8 +826,8 @@ func (r *Reconciler) bootstrapReplicationMaster(ctx context.Context, instance *r
 func (r *Reconciler) promoteReplica(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, obs *redishealer.SentinelObservation) (string, error) {
 	replicas := topology.Slaves
 	elected := ""
-	if obs != nil && obs.ElectedHost != "" {
-		if name, err := r.electedCandidate(ctx, instance, replicas, obs.ElectedHost); err == nil {
+	if host := namedHost(obs); host != "" {
+		if name, err := r.electedCandidate(ctx, instance, replicas, host); err == nil {
 			elected = name
 		} else if !errors.Is(err, redishealer.ErrElectedMasterUnverified) {
 			return "", err
@@ -799,7 +848,7 @@ func (r *Reconciler) promoteReplica(ctx context.Context, instance *rrvb2.RedisRe
 }
 
 func (r *Reconciler) reconcileDisconnectedReplicas(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string, obs *redishealer.SentinelObservation, _ bool) (bool, error) {
-	if obs != nil && obs.Incomplete {
+	if obs != nil && obs.Incomplete && !partialViewAllows(instance, obs) {
 		return false, redishealer.ErrSentinelUnconverged
 	}
 	if instance.EnableSentinel() {
@@ -819,14 +868,82 @@ func (r *Reconciler) reconcileDisconnectedReplicas(ctx context.Context, instance
 	return false, r.createRedisReplicationLink(ctx, instance, pods, pods, master)
 }
 
+// partialViewAllows (FORK) reports whether replicas may be linked to the only master although not every
+// standalone Sentinel answered: a quorum elected a master, which is compared with that one afterwards,
+// or none of those that answered names a pod.
+func partialViewAllows(instance *rrvb2.RedisReplication, obs *redishealer.SentinelObservation) bool {
+	return !instance.EnableSentinel() && !obs.FailoverInProgress && (obs.ElectedHost != "" || obs.Monitored == 0)
+}
+
+// enforceReplicaAddresses (FORK) keeps every replica on the address of the only master, also when all of
+// them are attached to it. After a failover Sentinel leaves them on a Pod IP, which is lost when the
+// master pod is replaced. Sentinel must agree with the master. A failure is logged and tried again with
+// the next reconcile: the replicas work, so status and labels must not wait for it.
+func (r *Reconciler) enforceReplicaAddresses(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string, round *replicationRound) {
+	if !topology.Complete() || len(topology.Masters) != 1 || master != topology.Masters[0] || len(topology.Slaves) == 0 {
+		return
+	}
+	logger := log.FromContext(ctx).WithValues("master", master)
+	drifted, err := r.driftedReplicas(ctx, instance, master, topology.Slaves)
+	if err != nil {
+		logger.Error(err, "Could not compare the master address of the replicas")
+		return
+	}
+	if len(drifted) == 0 {
+		return
+	}
+	if err := round.recheckElection(false); err != nil {
+		logger.Info("Replicas have another master address, waiting for Sentinel to settle", "replicas", drifted, "reason", err.Error())
+		return
+	}
+	if err := r.verifyEnforcedMaster(ctx, instance, topology, master, round.observation); err != nil {
+		logger.Info("Replicas have another master address, but Sentinel does not confirm the master", "replicas", drifted, "reason", err.Error())
+		return
+	}
+	logger.Info("Linking replicas that have another master address", "replicas", drifted)
+	targets := append([]string{master}, drifted...)
+	if err := r.createRedisReplicationLink(ctx, instance, append([]string{master}, topology.Slaves...), targets, master); err != nil {
+		logger.Error(err, "Failed to enforce the master address of the replicas", "replicas", drifted)
+	}
+}
+
+func (r *Reconciler) driftedReplicas(ctx context.Context, instance *rrvb2.RedisReplication, master string, replicas []string) ([]string, error) {
+	linkByHostname, err := r.linkReplicationByHostname(ctx, instance)
+	if err != nil {
+		return nil, err
+	}
+	if r.DriftedReplicas != nil {
+		return r.DriftedReplicas(ctx, r.K8sClient, instance, master, replicas, linkByHostname)
+	}
+	return k8sutils.GetRedisReplicationDriftedReplicas(ctx, r.K8sClient, instance, master, replicas, linkByHostname)
+}
+
+func (r *Reconciler) verifyEnforcedMaster(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string, obs *redishealer.SentinelObservation) error {
+	if obs.Pending() || (obs != nil && obs.Incomplete && !partialViewAllows(instance, obs)) {
+		return redishealer.ErrSentinelUnconverged
+	}
+	if !instance.EnableSentinel() {
+		return r.verifyStandaloneSentinelMaster(ctx, instance, topology, obs)
+	}
+	pod, err := r.K8sClient.CoreV1().Pods(instance.Namespace).Get(ctx, master, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if sentinelRecoveryStateFor(instance, pod, obs) != sentinelConfirmed || !redishealer.SentinelHostMatchesPod(obs.ElectedHost, instance.Namespace, pod) {
+		return redishealer.ErrSentinelUnconverged
+	}
+	return nil
+}
+
 func (r *Reconciler) verifyStandaloneSentinelMaster(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, obs *redishealer.SentinelObservation) error {
-	if obs == nil || obs.ElectedHost == "" {
+	host := namedHost(obs)
+	if host == "" {
 		return nil
 	}
 	if obs.ElectionDisputed() {
 		return redishealer.ErrSentinelUnconverged
 	}
-	_, err := r.electedCandidate(ctx, instance, topology.Masters, obs.ElectedHost)
+	_, err := r.electedCandidate(ctx, instance, topology.Masters, host)
 	if err == nil || !errors.Is(err, redishealer.ErrElectedMasterUnverified) {
 		return err
 	}

@@ -327,7 +327,7 @@ func verifyClusterNodeID(ctx context.Context, client *redis.Client, expectedID s
 }
 
 // RepairStaleReplication checks connected followers for broken replication
-// (master_link_status != up) and re-issues CLUSTER REPLICATE to force
+// (master_link_status != up) to a stale master address and re-issues CLUSTER REPLICATE to force
 // the follower to re-resolve its master's current IP from gossip.
 // This handles the scenario where a master pod restarts with a new IP:
 // gossip propagates the update, but follower replication remains
@@ -337,8 +337,9 @@ func verifyClusterNodeID(ctx context.Context, client *redis.Client, expectedID s
 // (the follower still reports as "connected" in CLUSTER NODES), so this
 // cannot be gated behind UnhealthyNodesInCluster. Detection requires
 // asking each follower directly: one CLUSTER NODES call on leader-0 plus
-// one INFO replication call per connected follower. Address-based matches also
-// require a matching CLUSTER MYID before reading replication state.
+// one INFO replication call per connected follower, and a CLUSTER NODES call
+// on followers whose link is down. Address-based matches also require a
+// matching CLUSTER MYID before reading replication state.
 // Returns the number of followers that were repaired and any error.
 func RepairStaleReplication(ctx context.Context, client kubernetes.Interface, cr *rcvb2.RedisCluster) (int, error) {
 	redisClient := configureRedisClient(ctx, client, cr, cr.Name+"-leader-0")
@@ -397,6 +398,14 @@ func repairStaleFollower(ctx context.Context, follower *redis.Client, node clust
 		logger.V(1).Info("Follower is performing a full resync, not re-issuing CLUSTER REPLICATE")
 		return false, nil
 	}
+	stale, err := followerTargetsStaleMaster(ctx, follower, info, node[3])
+	if err != nil {
+		return false, err
+	}
+	if !stale {
+		logger.V(1).Info("Follower does not target a stale master address, not re-issuing CLUSTER REPLICATE")
+		return false, nil
+	}
 	if byAddress {
 		if err := verifyClusterNodeID(ctx, follower, node[0]); err != nil {
 			return false, err
@@ -426,6 +435,32 @@ func replicationSyncInProgress(info string) bool {
 		}
 	}
 	return false
+}
+
+func followerTargetsStaleMaster(ctx context.Context, follower *redis.Client, info, masterID string) (bool, error) {
+	nodes, err := redisservice.ReadClusterNodes(ctx, follower)
+	if err != nil {
+		return false, err
+	}
+	self, err := redisservice.SelfClusterNode(nodes)
+	if err != nil {
+		return false, err
+	}
+	if !self.IsReplica() || self.MasterID != masterID {
+		return false, nil
+	}
+	master, found := lo.Find(nodes, func(node redisservice.ClusterNode) bool {
+		return node.ID == masterID
+	})
+	if !found || !master.IsMaster() {
+		return false, nil
+	}
+	address, err := parseClusterNodeAddress(clusterNodesResponse{master.ID, master.Address})
+	if err != nil || address.ip == "" {
+		return false, nil
+	}
+	replication := redisservice.ParseClusterInfo(info)
+	return replication["master_host"] != address.ip || replication["master_port"] != address.port, nil
 }
 
 type clusterNodeAddress struct {
@@ -1255,6 +1290,18 @@ func getRedisReplicationHostname(redisInfo RedisDetails, cr *rrvb2.RedisReplicat
 	return fmt.Sprintf("%s.%s-headless.%s.svc.%s", redisInfo.PodName, cr.Name, cr.Namespace, envs.GetServiceDNSDomain())
 }
 
+func redisReplicationMasterAddress(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, realMasterInfo RedisDetails, linkByHostname bool) (string, error) {
+	// FORK: a master without an IP does not run yet, so it is refused in hostname mode too.
+	realMasterPodIP := getRedisServerIP(ctx, client, realMasterInfo)
+	if realMasterPodIP == "" {
+		return "", errors.New("CreateMasterSlaveReplication got empty master IP, refusing")
+	}
+	if cr.Spec.TLS != nil || linkByHostname {
+		return getRedisReplicationHostname(realMasterInfo, cr), nil
+	}
+	return realMasterPodIP, nil
+}
+
 func IsRedisPodProbeable(pod *corev1.Pod) bool {
 	if pod == nil || pod.Status.Phase != corev1.PodRunning || pod.Status.PodIP == "" {
 		return false
@@ -1309,7 +1356,8 @@ func checkRedisOffset(ctx context.Context, redisClient *redis.Client, podName st
 	return 0, errors.New("master_repl_offset not found")
 }
 
-func checkAttachedSlave(ctx context.Context, redisClient *redis.Client, podName string) int {
+// checkAttachedSlave returns how many pods of the set are attached to the pod, or -1 when that cannot be read.
+func checkAttachedSlave(ctx context.Context, redisClient *redis.Client, podName string, members RedisReplicationMembers) int {
 	info, err := redisClient.Info(ctx, "Replication").Result()
 	if err != nil {
 		log.FromContext(ctx).Error(err, "Failed to get the connected slaves count of the", "redis pod", podName)
@@ -1327,8 +1375,9 @@ func checkAttachedSlave(ctx context.Context, redisClient *redis.Client, podName 
 			log.FromContext(ctx).Error(err, "Invalid connected_slaves count", "pod", podName, "value", value)
 			return -1
 		}
-		log.FromContext(ctx).V(1).Info("Connected Slaves of the Redis Pod", "pod", podName, "connected_slaves", connected)
-		return connected
+		attached := members.CountReplicas(info)
+		log.FromContext(ctx).V(1).Info("Connected Slaves of the Redis Pod", "pod", podName, "connected_slaves", connected, "podsOfTheSet", attached)
+		return attached
 	}
 
 	log.FromContext(ctx).Error(nil, "Failed to find connected_slaves from Info # Replication in", "redis pod", podName)
@@ -1399,52 +1448,64 @@ func isAlreadyReplicaOf(ctx context.Context, redisClient *redis.Client, podName,
 	return replicationTargetMatches(info, masterAddr, masterPort)
 }
 
-func CreateMasterSlaveReplication(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string, realMasterPod string) error {
-	return createMasterSlaveReplication(ctx, client, cr, masterPods, realMasterPod, func(podName string) *redis.Client {
+// CreateMasterSlaveReplication makes realMasterPod a master and links each other target pod to it.
+func CreateMasterSlaveReplication(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string, realMasterPod string, linkByHostname bool) error {
+	return createMasterSlaveReplication(ctx, client, cr, masterPods, realMasterPod, linkByHostname, func(podName string) *redis.Client {
 		return configureRedisReplicationClient(ctx, client, cr, podName)
 	})
 }
 
+// GetRedisReplicationDriftedReplicas (FORK) returns the replicas that do not replicate from the address
+// CreateMasterSlaveReplication would give them, or that did not answer. A replica whose link is up can
+// have drifted too: Sentinel writes the Pod IP of the master, which is lost when that pod is replaced,
+// and a recycled Pod IP can belong to the master of another set.
+func GetRedisReplicationDriftedReplicas(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, master string, replicas []string, linkByHostname bool) ([]string, error) {
+	return getRedisReplicationDriftedReplicas(ctx, client, cr, master, replicas, linkByHostname, func(podName string) *redis.Client {
+		return configureRedisReplicationClient(ctx, client, cr, podName)
+	})
+}
+
+func getRedisReplicationDriftedReplicas(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, master string, replicas []string, linkByHostname bool, makeClient func(podName string) *redis.Client) ([]string, error) {
+	address, err := redisReplicationMasterAddress(ctx, client, cr, RedisDetails{PodName: master, Namespace: cr.Namespace}, linkByHostname)
+	if err != nil {
+		return nil, err
+	}
+	var drifted []string
+	for _, podName := range replicas {
+		redisClient := makeClient(podName)
+		if !isAlreadyReplicaOf(ctx, redisClient, podName, address, redisReplicationPort) {
+			drifted = append(drifted, podName)
+		}
+		redisClient.Close()
+	}
+	return drifted, nil
+}
+
 // createMasterSlaveReplication takes the redis-client constructor as a parameter so the SKIP
-// decision below is reachable from a test, mirroring setRedisReplicationDynamicConfig /
-// repairDisconnectedNodes in this file. Without the seam the guard is only testable one level down,
-// at isAlreadyReplicaOf — and a unit-green helper proves nothing about the call site that uses it:
+// decision below is reachable from a test. Without the seam the guard is only testable one level down,
+// at isAlreadyReplicaOf, and a unit-green helper proves nothing about the call site that uses it:
 // every fixture still passed with the whole guard deleted.
-func createMasterSlaveReplication(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string, realMasterPod string, makeClient func(podName string) *redis.Client) error {
+func createMasterSlaveReplication(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string, realMasterPod string, linkByHostname bool, makeClient func(podName string) *redis.Client) error {
 	log.FromContext(ctx).V(1).Info("Redis Master Node is set to", "pod", realMasterPod)
 	realMasterInfo := RedisDetails{
 		PodName:   realMasterPod,
 		Namespace: cr.Namespace,
 	}
 
-	// Address the master by its stable headless DNS name (pod.<name>-headless.<ns>.svc.<domain>)
-	// for BOTH TLS and non-TLS, rather than the master's Pod IP. A name follows the pod across a
-	// reschedule, so a replica's `replicaof` re-resolves and re-attaches when the master's Pod IP
-	// changes — instead of being stranded on a recycled IP with master_link_status:down (the
-	// churn-proportional "ghost-master" class). Previously only the TLS path used the DNS name; the
-	// non-TLS path pinned the resolved Pod IP, which a master reschedule then orphaned. We still
-	// require the elected master pod to have an IP first (i.e. it is scheduled + running) so we never
-	// stitch toward a not-yet-ready master. (apexanalytix fork: gitea iac #1135)
-	if getRedisServerIP(ctx, client, realMasterInfo) == "" {
-		return errors.New("CreateMasterSlaveReplication got empty master IP, refusing")
+	realMasterAddr, err := redisReplicationMasterAddress(ctx, client, cr, realMasterInfo, linkByHostname)
+	if err != nil {
+		return err
 	}
-	realMasterAddr := getRedisReplicationHostname(realMasterInfo, cr)
-	log.FromContext(ctx).V(1).Info("Using DNS address for master replication", "masterAddr", realMasterAddr)
+	log.FromContext(ctx).V(1).Info("Linking replicas to the master", "masterAddr", realMasterAddr, "hostname", linkByHostname || cr.Spec.TLS != nil)
 
 	// Ensure the elected master actually IS a master. In the total-master-loss case (every pod is a
-	// replica — the previous master's Pod IP was recycled, leaving replicas attached to a node that
+	// replica: the previous master's Pod IP was recycled, leaving replicas attached to a node that
 	// is no longer their master) the elected pod is itself a replica, so without SLAVEOF NO ONE the
 	// loop below would merely chain replicas onto ANOTHER replica and the set would never regain a
-	// master. Promoting a pod that is already a master is a no-op, so this is safe for every caller
-	// including the ordinary split-brain re-stitch.
+	// master. Promoting a pod that is already a master is a no-op, and valkey logs nothing for it, so
+	// this is DELIBERATELY UNCONDITIONAL.
 	masterClient := makeClient(realMasterPod)
 	defer masterClient.Close()
-	// DELIBERATELY UNCONDITIONAL. It is tempting to gate this on "the pod already reports
-	// role:master", but that would be scope this change has not earned: valkey logs NOTHING when
-	// SLAVEOF NO ONE reaches a pod that is already a master (replication.c: the "PRIMARY MODE
-	// enabled" log sits INSIDE `if (server.primary_host)`), so gating it suppresses zero log lines
-	// — while making the total-master-loss promotion path above conditional. That path is the one
-	// that recovers a set with no master at all; it stays exactly as it was.
 	log.FromContext(ctx).V(1).Info("Promoting elected master node", "pod", realMasterPod)
 	if err := masterClient.SlaveOf(ctx, "NO", "ONE").Err(); err != nil {
 		log.FromContext(ctx).Error(err, "Failed to promote pod to master", "pod", realMasterPod)
@@ -1463,7 +1524,7 @@ func createMasterSlaveReplication(ctx context.Context, client kubernetes.Interfa
 			// for replication, but redis/valkey logs it at NOTICE every single time:
 			//     "REPLICAOF would result into synchronization with the master we are already
 			//      connected with. No operation performed."
-			// which floods the replica log and masks genuine replication errors (apexportal #28698).
+			// which floods the replica log and masks genuine replication errors.
 			//
 			// The enforcement guarantee is unchanged: a replica whose master_host/master_port
 			// DIFFER (a recycled Pod IP, a Sentinel-written IP, `replicaof <self>`) still gets
@@ -1505,16 +1566,34 @@ func createMasterSlaveReplication(ctx context.Context, client kubernetes.Interfa
 	return nil
 }
 
-// GetRedisReplicationAttachedSlaves returns the pod's connected replica count, or -1 on error.
+// GetRedisReplicationAttachedSlaves returns how many pods of the set replicate from the pod, or -1 on error.
 func GetRedisReplicationAttachedSlaves(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, podName string) int {
-	redisClient := configureRedisReplicationClient(ctx, client, cr, podName)
-	defer redisClient.Close()
-	return checkAttachedSlave(ctx, redisClient, podName)
+	return getRedisReplicationAttachedSlaves(ctx, client, cr, podName, func(podName string) *redis.Client {
+		return configureRedisReplicationClient(ctx, client, cr, podName)
+	})
 }
 
+func getRedisReplicationAttachedSlaves(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, podName string, makeClient func(podName string) *redis.Client) int {
+	members, err := GetRedisReplicationMembers(ctx, client, cr)
+	if err != nil {
+		log.FromContext(ctx).Error(err, "Failed to read the pods of the replication, cannot tell which replicas belong to it")
+		return -1
+	}
+	redisClient := makeClient(podName)
+	defer redisClient.Close()
+	return checkAttachedSlave(ctx, redisClient, podName, members)
+}
+
+// GetRedisReplicationRealMaster returns the first master that has another pod of the set attached.
 func GetRedisReplicationRealMaster(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string) string {
+	return getRedisReplicationRealMaster(ctx, client, cr, masterPods, func(podName string) *redis.Client {
+		return configureRedisReplicationClient(ctx, client, cr, podName)
+	})
+}
+
+func getRedisReplicationRealMaster(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string, makeClient func(podName string) *redis.Client) string {
 	for _, podName := range masterPods {
-		if GetRedisReplicationAttachedSlaves(ctx, client, cr, podName) > 0 {
+		if getRedisReplicationAttachedSlaves(ctx, client, cr, podName, makeClient) > 0 {
 			return podName
 		}
 	}
@@ -1535,10 +1614,7 @@ func GetRedisReplicationRealMaster(ctx context.Context, client kubernetes.Interf
 // true.
 func GetRedisReplicationAttachedReplicasKnown(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string) bool {
 	for _, podName := range masterPods {
-		redisClient := configureRedisReplicationClient(ctx, client, cr, podName)
-		defer redisClient.Close()
-
-		if checkAttachedSlave(ctx, redisClient, podName) < 0 {
+		if GetRedisReplicationAttachedSlaves(ctx, client, cr, podName) < 0 {
 			log.FromContext(ctx).Info("Attached-replica count is UNKNOWN for a master; abstaining from master election",
 				"pod", podName)
 			return false

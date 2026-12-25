@@ -16,7 +16,7 @@ import (
 
 func TestGetMasterFromReplicationSoleMasterSuccessCases(t *testing.T) {
 	rr, objects := newReplicationFixture("10.0.0.10", "10.0.0.11", "10.0.0.12")
-	client := &fakeRedisClient{isMasterByHost: map[string]bool{"10.0.0.11": true}}
+	client := &fakeRedisClient{isMasterByHost: map[string]bool{"10.0.0.10": false, "10.0.0.11": true}}
 	c := &checker{redis: client, k8s: k8sfake.NewSimpleClientset(objects...)}
 
 	master, err := c.GetMasterFromReplication(context.Background(), rr)

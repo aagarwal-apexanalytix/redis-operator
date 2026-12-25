@@ -89,11 +89,12 @@ func (c *checker) GetMasterFromReplication(ctx context.Context, rr *rr.RedisRepl
 }
 
 func (c *checker) selectMasterPod(ctx context.Context, rr *rr.RedisReplication, pods []corev1.Pod, password string, expectedReplicas int) (corev1.Pod, error) {
+	members := k8sutils.RedisReplicationMembersOf(rr, pods)
 	allProbed := len(pods) == expectedReplicas
 	var soleMaster corev1.Pod
 	masterCount := 0
 	for _, pod := range pods {
-		master, attached, probed, err := c.probePodMasterStatus(ctx, rr, pod, password)
+		master, attached, probed, err := c.probePodMasterStatus(ctx, rr, pod, password, members)
 		if err != nil {
 			return corev1.Pod{}, err
 		}
@@ -116,7 +117,7 @@ func (c *checker) selectMasterPod(ctx context.Context, rr *rr.RedisReplication, 
 	return corev1.Pod{}, nil
 }
 
-func (c *checker) probePodMasterStatus(ctx context.Context, rr *rr.RedisReplication, pod corev1.Pod, password string) (bool, int, bool, error) {
+func (c *checker) probePodMasterStatus(ctx context.Context, rr *rr.RedisReplication, pod corev1.Pod, password string, members k8sutils.RedisReplicationMembers) (bool, int, bool, error) {
 	if !k8sutils.IsRedisPodProbeable(&pod) {
 		return false, 0, false, nil
 	}
@@ -124,7 +125,7 @@ func (c *checker) probePodMasterStatus(ctx context.Context, rr *rr.RedisReplicat
 	if err != nil {
 		return false, 0, false, err
 	}
-	master, attached, err := probeMasterStatus(ctx, c.redis.Connect(conn))
+	master, attached, err := probeMasterStatus(ctx, c.redis.Connect(conn), members)
 	if err != nil {
 		if ctx.Err() != nil {
 			return false, 0, false, ctx.Err()
@@ -135,13 +136,14 @@ func (c *checker) probePodMasterStatus(ctx context.Context, rr *rr.RedisReplicat
 	return master, attached, true, nil
 }
 
-func probeMasterStatus(ctx context.Context, svc redis.Service) (bool, int, error) {
+// probeMasterStatus reports whether the pod is a master and how many pods of the set replicate from it.
+func probeMasterStatus(ctx context.Context, svc redis.Service, members k8sutils.RedisReplicationMembers) (bool, int, error) {
 	master, err := svc.IsMaster(ctx)
 	if err != nil || !master {
 		return false, 0, err
 	}
-	count, err := svc.GetAttachedReplicaCount(ctx)
-	return true, count, err
+	info, err := svc.ReplicationInfo(ctx)
+	return true, members.CountReplicas(info), err
 }
 
 func (c *checker) GetReplicationKeyCounts(ctx context.Context, rr *rr.RedisReplication, podNames []string) (map[string]int64, error) {

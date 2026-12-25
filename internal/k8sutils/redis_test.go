@@ -144,6 +144,10 @@ e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 127.0.0.1:30001@31001,redis-cluster-lea
 	followerMock.ExpectInfo("replication").SetVal(
 		"# Replication\r\nrole:slave\r\nmaster_host:10.130.24.167\r\nmaster_port:6379\r\nmaster_link_status:down\r\nmaster_last_io_seconds_ago:-1\r\n",
 	)
+	followerMock.ExpectClusterNodes().SetVal(`
+e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 127.0.0.1:30001@31001,redis-cluster-leader-0 master - 0 0 1 connected 0-16383
+07c37dfeb235213a872192d90877d0cd55635b91 127.0.0.1:30002@31002,redis-cluster-follower-0 myself,slave e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 0 1426238317239 1 connected
+`)
 	followerMock.ExpectClusterReplicate("e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca").SetVal("OK")
 
 	namer := newClusterNodePodNamer(k8sClientFake.NewSimpleClientset(), redisCommandTestCluster("redis-cluster", 1, nil))
@@ -528,8 +532,20 @@ func Test_checkAttachedSlave(t *testing.T) {
 			infoReturn: "# Replication\r\n" +
 				"role:master\r\n" +
 				"connected_slaves:2\r\n" +
+				"slave0:ip=10.0.0.11,port=6379,state=online,offset=1,lag=0\r\n" +
+				"slave1:ip=10.0.0.12,port=6379,state=online,offset=1,lag=0\r\n" +
 				replicationBacklogInfo,
 			expectedSlaveCount: 2,
+		},
+		{
+			name: "a reader that is no pod of the set does not count",
+			infoReturn: "# Replication\r\n" +
+				"role:master\r\n" +
+				"connected_slaves:2\r\n" +
+				"slave0:ip=10.0.0.11,port=6379,state=online,offset=1,lag=0\r\n" +
+				"slave1:ip=10.0.9.175,port=65536,state=online,offset=1,lag=0\r\n" +
+				replicationBacklogInfo,
+			expectedSlaveCount: 1,
 		},
 		{
 			name:               "error fetching slave info",
@@ -561,7 +577,10 @@ func Test_checkAttachedSlave(t *testing.T) {
 				mock.ExpectInfo("Replication").SetVal(tt.infoReturn)
 			}
 
-			slaveCount := checkAttachedSlave(ctx, client, "pod")
+			cr, k8s := membersFixture("10.0.0.10", "10.0.0.11", "10.0.0.12")
+			members, err := GetRedisReplicationMembers(ctx, k8s, cr)
+			require.NoError(t, err)
+			slaveCount := checkAttachedSlave(ctx, client, "pod", members)
 			assert.Equal(t, tt.expectedSlaveCount, slaveCount, "Test case: "+tt.name)
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
@@ -937,6 +956,57 @@ func TestClusterNodePodNamerCachesIndexError(t *testing.T) {
 	assert.True(t, client.Actions()[0].Matches("get", "pods"))
 }
 
+func TestRepairStaleReplication_comparesMasterAddress(t *testing.T) {
+	const (
+		masterID      = "e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca"
+		otherMasterID = "1111111111111111111111111111111111111111"
+		followerRow   = "07c37dfeb235213a872192d90877d0cd55635b91 10.0.1.5:6379@16379,redis-cluster-follower-0 slave " + masterID + " 0 1426238317239 1 connected\n"
+	)
+	masterRow := func(id, address, role string) string {
+		return id + " " + address + ",redis-cluster-leader-0 " + role + " - 0 0 1 connected 0-16383\n"
+	}
+	selfFollowerRow := func(targetMaster string) string {
+		return "07c37dfeb235213a872192d90877d0cd55635b91 10.0.1.5:6379@16379,redis-cluster-follower-0 myself,slave " + targetMaster + " 0 1426238317239 1 connected\n"
+	}
+	tests := []struct {
+		name          string
+		followerNodes string
+		repaired      int
+	}{
+		{name: "current address", followerNodes: masterRow(masterID, "10.0.1.4:6379@16379", "master") + selfFollowerRow(masterID), repaired: 0},
+		{name: "stale IP", followerNodes: masterRow(masterID, "10.0.1.9:6379@16379", "master") + selfFollowerRow(masterID), repaired: 1},
+		{name: "stale port", followerNodes: masterRow(masterID, "10.0.1.4:30366@30781", "master") + selfFollowerRow(masterID), repaired: 1},
+		{name: "migrated to another master", followerNodes: masterRow(masterID, "10.0.1.9:6379@16379", "master") + masterRow(otherMasterID, "10.0.1.4:6379@16379", "master") + selfFollowerRow(otherMasterID), repaired: 0},
+		{name: "target no longer master", followerNodes: masterRow(masterID, "10.0.1.9:6379@16379", "slave") + selfFollowerRow(masterID), repaired: 0},
+		{name: "unknown master IP", followerNodes: masterRow(masterID, ":6379@16379", "master") + selfFollowerRow(masterID), repaired: 0},
+		{name: "unknown master", followerNodes: selfFollowerRow(masterID), repaired: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			redisClient, mock := redismock.NewClientMock()
+			mock.ExpectClusterNodes().SetVal(masterRow(masterID, "10.0.1.4:6379@16379", "myself,master") + followerRow)
+
+			followerClient, followerMock := redismock.NewClientMock()
+			followerMock.ExpectInfo("replication").SetVal(
+				"# Replication\r\nrole:slave\r\nmaster_host:10.0.1.4\r\nmaster_port:6379\r\nmaster_link_status:down\r\nmaster_last_io_seconds_ago:-1\r\nmaster_sync_in_progress:0\r\n",
+			)
+			followerMock.ExpectClusterNodes().SetVal(tt.followerNodes)
+			if tt.repaired > 0 {
+				followerMock.ExpectClusterReplicate(masterID).SetVal("OK")
+			}
+
+			namer := newClusterNodePodNamer(k8sClientFake.NewSimpleClientset(), redisCommandTestCluster("redis-cluster", 1, nil))
+			repaired, err := repairStaleReplication(t.Context(), redisClient, func(_ string) *redis.Client {
+				return followerClient
+			}, namer.resolvePod)
+			require.NoError(t, err)
+			assert.Equal(t, tt.repaired, repaired)
+			assert.NoError(t, followerMock.ExpectationsWereMet())
+		})
+	}
+}
+
 func TestRepairStaleReplication_nodePortClusterWithoutHostname(t *testing.T) {
 	ctx := context.Background()
 	redisClient, mock := redismock.NewClientMock()
@@ -951,6 +1021,10 @@ e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 192.0.2.16:30366@30781 myself,master - 
 	followerMock.ExpectInfo("replication").SetVal(
 		"# Replication\r\nrole:slave\r\nmaster_host:10.130.24.167\r\nmaster_port:6379\r\nmaster_link_status:down\r\n",
 	)
+	followerMock.ExpectClusterNodes().SetVal(`
+e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 192.0.2.16:30366@30781 master - 0 0 1 connected 0-16383
+07c37dfeb235213a872192d90877d0cd55635b91 192.0.2.16:30445@30199 myself,slave e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 0 1426238317239 1 connected
+`)
 	followerMock.ExpectDo("cluster", "myid").SetVal("07c37dfeb235213a872192d90877d0cd55635b91")
 	followerMock.ExpectClusterReplicate("e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca").SetVal("OK")
 

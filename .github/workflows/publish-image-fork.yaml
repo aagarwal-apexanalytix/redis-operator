@@ -1,6 +1,6 @@
 name: Publish Fork Image (ghcr)
 
-# apexanalytix fork build: pushes a multi-arch operator image to the fork owner's GHCR
+# Fork build: pushes a multi-arch operator image to the GHCR
 # namespace using the built-in GITHUB_TOKEN (no external secrets). The upstream
 # publish-image.yaml targets ot-container-kit/quay and cannot run in a fork.
 # Trigger: push a tag matching `fqdn-*`, or run manually (workflow_dispatch).

@@ -129,7 +129,7 @@ func TestQuerySentinelFailoverInProgressReachesTheEmbeddedSentinelOverTLS(t *tes
 	r := &Reconciler{K8sClient: fake.NewSimpleClientset(objects...)}
 
 	r.sentinelClient = redisClient
-	obs, err := r.observeSentinels(context.Background(), instance, false, false)
+	obs, err := r.observeSentinels(context.Background(), instance, false)
 
 	require.NoError(t, err)
 	assert.False(t, obs.FailoverInProgress)

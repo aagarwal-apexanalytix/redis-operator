@@ -24,7 +24,7 @@ func TestGetMasterFromReplicationSkipsUnreachableAndUnreadyPods(t *testing.T) {
 	objects = append(objects, newLabeledRedisPod(rr.GetStatefulSetName()+"-2", labels, "10.0.0.12", corev1.PodRunning, false))
 	redisClient := &fakeRedisClient{
 		errByHost:      map[string]error{"10.0.0.10": errors.New("dial tcp 10.0.0.10:6379: i/o timeout")},
-		isMasterByHost: map[string]bool{"10.0.0.11": true, "10.0.0.12": true},
+		isMasterByHost: map[string]bool{"10.0.0.10": false, "10.0.0.11": true, "10.0.0.12": true},
 		replicasByHost: map[string]int{"10.0.0.11": 1, "10.0.0.12": 1},
 	}
 	c := &checker{redis: redisClient, k8s: k8sfake.NewSimpleClientset(objects...)}

@@ -15,86 +15,60 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
-func sentinelContainer(t *testing.T, params containerParameters) corev1.Container {
+func sentinelContainer(t *testing.T, cr *rsvb2.RedisSentinel) corev1.Container {
 	t.Helper()
+	params, err := generateRedisSentinelContainerParams(context.TODO(), nil, cr, cr.Spec.ReadinessProbe, nil, nil)
+	require.NoError(t, err)
 	containers := generateContainerDef("valkey-sentinel", params, false, false, false, nil, nil, nil, nil)
 	require.NotEmpty(t, containers)
 	return containers[0]
 }
 
-func probeScript(t *testing.T, p *corev1.Probe) string {
-	t.Helper()
-	require.NotNil(t, p)
-	require.NotNil(t, p.Exec)
-	require.Len(t, p.Exec.Command, 3)
-	assert.Equal(t, []string{"sh", "-ec"}, p.Exec.Command[:2])
-	return p.Exec.Command[2]
-}
-
 func TestSentinelReadinessProbe_Generation(t *testing.T) {
-	pingOnly := func(sentinel, tls bool) string { return pingCheckScript(sentinel, tls) }
-
+	tlsSentinel := sentinelWithConfig()
+	tlsSentinel.Spec.TLS = &commonapi.TLSConfig{}
 	tests := []struct {
 		name            string
-		params          containerParameters
+		cr              *rsvb2.RedisSentinel
 		wantMasterCheck bool
 		tls             bool
 	}{
-		{
-			name:            "operator-managed sentinel: readiness waits for a real master",
-			params:          containerParameters{Role: "sentinel", SentinelReadinessRequiresMaster: true},
-			wantMasterCheck: true,
-		},
-		{
-			name:            "operator-managed sentinel with TLS: the master check uses TLS too",
-			params:          containerParameters{Role: "sentinel", SentinelReadinessRequiresMaster: true, TLSConfig: &commonapi.TLSConfig{}},
-			wantMasterCheck: true,
-			tls:             true,
-		},
-		{
-			name:   "sentinel the operator does not manage: PING only, as before",
-			params: containerParameters{Role: "sentinel"},
-		},
-		{
-			name:   "non-sentinel role ignores the flag",
-			params: containerParameters{Role: "replication", SentinelReadinessRequiresMaster: true},
-		},
+		{name: "operator-managed sentinel: readiness waits for a real master", cr: sentinelWithConfig(), wantMasterCheck: true},
+		{name: "operator-managed sentinel with TLS: the master check uses TLS too", cr: tlsSentinel, wantMasterCheck: true, tls: true},
+		{name: "sentinel the operator does not manage: PING only", cr: &rsvb2.RedisSentinel{}},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c := sentinelContainer(t, tt.params)
-			sentinel := tt.params.Role == "sentinel"
-
+			c := sentinelContainer(t, tt.cr)
 			readiness := probeScript(t, c.ReadinessProbe)
 			liveness := probeScript(t, c.LivenessProbe)
 
-			// Liveness is PING-only for every role: a sentinel waiting for the operator to set
-			// its master must not be restarted.
-			assert.Equal(t, pingOnly(sentinel, tt.tls), liveness)
-			assert.NotContains(t, liveness, "get-master-addr-by-name")
-
+			// Liveness is PING-only: a sentinel waiting for the operator to set its master must not
+			// be restarted.
+			assert.Equal(t, pingCheckScript(true, tt.tls), liveness)
 			if !tt.wantMasterCheck {
-				assert.Equal(t, pingOnly(sentinel, tt.tls), readiness, "readiness must be byte-identical to the PING probe so these pods do not roll")
+				assert.Equal(t, pingCheckScript(true, tt.tls), readiness, "nothing would ever replace a placeholder master here")
 				return
 			}
-			assert.True(t, strings.HasPrefix(readiness, pingOnly(true, tt.tls)+"\n"), "the master check extends the PING probe")
+			assert.True(t, strings.HasPrefix(readiness, pingCheckScript(true, tt.tls)+"\n"), "the master check extends the PING probe")
 			assert.Contains(t, readiness, `sentinel get-master-addr-by-name "${MASTER_GROUP_NAME:-mymaster}"`)
-			assert.Contains(t, readiness, `[ "$1" != "0.0.0.0" ]`)
 			if tt.tls {
 				assert.Equal(t, 2, strings.Count(readiness, "--tls"), "both redis-cli calls must use TLS")
 			}
 		})
 	}
+
+	t.Run("a redis pod keeps the PING probe", func(t *testing.T) {
+		containers := generateContainerDef("valkey", containerParameters{Role: "replication"}, false, false, false, nil, nil, nil, nil)
+		assert.Equal(t, pingCheckScript(false, false), probeScript(t, containers[0].ReadinessProbe))
+	})
 }
 
 func TestSentinelReadinessProbe_KeepsCRSettings(t *testing.T) {
 	t.Run("timings from the CR are kept", func(t *testing.T) {
-		c := sentinelContainer(t, containerParameters{
-			Role:                            "sentinel",
-			SentinelReadinessRequiresMaster: true,
-			ReadinessProbe:                  &corev1.Probe{TimeoutSeconds: 5, PeriodSeconds: 10, FailureThreshold: 3, InitialDelaySeconds: 10},
-		})
+		cr := sentinelWithConfig()
+		cr.Spec.ReadinessProbe = &corev1.Probe{TimeoutSeconds: 5, PeriodSeconds: 10, FailureThreshold: 3, InitialDelaySeconds: 10}
+		c := sentinelContainer(t, cr)
 		assert.Equal(t, int32(5), c.ReadinessProbe.TimeoutSeconds)
 		assert.Equal(t, int32(10), c.ReadinessProbe.PeriodSeconds)
 		assert.Equal(t, int32(3), c.ReadinessProbe.FailureThreshold)
@@ -102,29 +76,10 @@ func TestSentinelReadinessProbe_KeepsCRSettings(t *testing.T) {
 	})
 
 	t.Run("a handler supplied in the CR is never replaced", func(t *testing.T) {
-		custom := &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"true"}}}}
-		c := sentinelContainer(t, containerParameters{
-			Role:                            "sentinel",
-			SentinelReadinessRequiresMaster: true,
-			ReadinessProbe:                  custom,
-		})
-		assert.Equal(t, []string{"true"}, c.ReadinessProbe.Exec.Command)
+		cr := sentinelWithConfig()
+		cr.Spec.ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"true"}}}}
+		assert.Equal(t, []string{"true"}, sentinelContainer(t, cr).ReadinessProbe.Exec.Command)
 	})
-}
-
-func Test_generateRedisSentinelContainerParams_ReadinessRequiresMaster(t *testing.T) {
-	withConfig := &rsvb2.RedisSentinel{}
-	withConfig.Spec.RedisSentinelConfig = &rsvb2.RedisSentinelConfig{}
-	withConfig.Spec.RedisSentinelConfig.RedisReplicationName = "valkey"
-	withConfig.Spec.RedisSentinelConfig.MasterGroupName = "mymaster"
-
-	got, err := generateRedisSentinelContainerParams(context.TODO(), nil, withConfig, nil, nil, nil)
-	require.NoError(t, err)
-	assert.True(t, got.SentinelReadinessRequiresMaster, "the operator sets this sentinel's master, so readiness may wait for it")
-
-	got, err = generateRedisSentinelContainerParams(context.TODO(), nil, &rsvb2.RedisSentinel{}, nil, nil, nil)
-	require.NoError(t, err)
-	assert.False(t, got.SentinelReadinessRequiresMaster, "nothing would ever replace a placeholder master here")
 }
 
 // TestSentinelReadinessScript_Decision EXECUTES the generated readiness and liveness scripts
@@ -135,7 +90,7 @@ func TestSentinelReadinessScript_Decision(t *testing.T) {
 		t.Skip("sh not available")
 	}
 
-	readiness := getSentinelReadinessProbe(nil, false).Exec.Command[2]
+	readiness := sentinelMasterReadinessScript(false)
 	liveness := GetProbeInfo(nil, true, false).Exec.Command[2]
 
 	stubDir := t.TempDir()
