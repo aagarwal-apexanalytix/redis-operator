@@ -68,6 +68,8 @@ type voteCase struct {
 	unreachable     int                 // sentinels at the end of the list that run but do not answer
 	tracked         []string            // pods Sentinel knows as replicas
 	drifted         []string
+	noCopies        bool     // no master has a pod of the set attached
+	empty           []string // pods without keys
 }
 
 type voteResult struct {
@@ -110,18 +112,22 @@ func reconcileVote(t *testing.T, tt voteCase) voteResult {
 		}
 	}
 	crClient := clientfake.NewClientBuilder().WithScheme(ctrlClientWith(t).Scheme()).WithObjects(crs...).WithStatusSubresource(instance).Build()
+	keys := map[string]int64{voteOld: 1, voteReplica: 1, voteNew: 1}
+	for _, pod := range tt.empty {
+		keys[pod] = 0
+	}
 	healer := &fakeHealer{}
 	var got voteResult
 	r := &Reconciler{
 		Client:                   crClient,
 		K8sClient:                fake.NewSimpleClientset(objs...),
 		Healer:                   healer,
-		Checker:                  keyCountsOf(map[string]int64{voteOld: 1, voteReplica: 1, voteNew: 1}),
+		Checker:                  keyCountsOf(keys),
 		sentinelClient:           answers,
 		RedisReplicationTopology: topologyOf(tt.masters, tt.slaves, nil),
 		AttachedReplicasKnown:    knownAttached(true),
 		RedisReplicationRealMaster: func(_ context.Context, _ kubernetes.Interface, _ *rrvb2.RedisReplication, masters []string) string {
-			if len(tt.slaves) > 0 && masters[0] == voteOld {
+			if len(tt.slaves) > 0 && !tt.noCopies && masters[0] == voteOld {
 				return voteOld
 			}
 			return ""
@@ -175,10 +181,36 @@ func TestReconcileRedisFollowsStandaloneSentinels(t *testing.T) {
 			wantStatus: voteOld,
 		},
 		{
-			name: "two masters, the sentinels name a pod that is not one of them: nothing is changed",
+			// The RedisSentinel controller points the sentinels at the master with the replica.
+			name: "two masters, the sentinels name a replica of one of them: nothing is changed",
 			voteCase: voteCase{masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
 				sentinels: []map[string]string{names(voteReplica, "7"), names(voteReplica, "7"), names(voteReplica, "7")}},
 			wantStatus: voteOld,
+		},
+		{
+			name: "all pods replaced at once: two masters without copies, the sentinels name a replica: it is promoted",
+			voteCase: voteCase{masters: []string{voteOld, voteReplica}, slaves: []string{voteNew}, noCopies: true, tracked: []string{voteOld, voteReplica},
+				sentinels: []map[string]string{names(voteNew, "3"), names(voteNew, "3"), names(voteOld, "2")}},
+			wantLinkTo: voteNew, wantStatus: voteNew,
+		},
+		{
+			name: "the same, and that replica holds no keys: a master that holds data",
+			voteCase: voteCase{masters: []string{voteOld, voteReplica}, slaves: []string{voteNew}, noCopies: true, empty: []string{voteOld, voteNew},
+				sentinels: []map[string]string{names(voteNew, "3"), names(voteNew, "3"), names(voteNew, "3")}},
+			wantLinkTo: voteReplica, wantStatus: voteNew,
+		},
+		{
+			name: "the same during a failover: nothing is changed",
+			voteCase: voteCase{masters: []string{voteOld, voteReplica}, slaves: []string{voteNew}, noCopies: true,
+				sentinels: []map[string]string{names(voteNew, "3"), names(voteNew, "3"),
+					{"ip": voteIPs[voteNew], "port": "6379", "config-epoch": "3", "flags": "master,failover_in_progress"}}},
+			wantStatus: voteOld,
+		},
+		{
+			name: "two masters, one sentinel is down, the two others agree",
+			voteCase: voteCase{masters: []string{voteOld, voteNew}, slaves: []string{voteReplica}, unreachable: 1,
+				sentinels: []map[string]string{names(voteNew, "7"), names(voteNew, "7"), nil}},
+			wantLinkTo: voteNew, wantStatus: voteNew,
 		},
 		{
 			name:       "no sentinel: the master with replicas",

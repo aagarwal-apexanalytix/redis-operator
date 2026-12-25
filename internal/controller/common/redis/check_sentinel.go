@@ -177,10 +177,16 @@ type sentinelVote struct {
 // observed configuration epoch can establish a majority.
 func ObserveSentinels(ctx context.Context, client redis.Client, voters *SentinelVoters, candidates []corev1.Pod, readReplicas bool) (SentinelObservation, error) {
 	obs, monitors, err := voters.observeElection(ctx, client, candidates)
-	if err != nil || !readReplicas || obs.ElectedHost == "" || obs.Pending() || obs.Incomplete {
+	if err != nil || !readReplicas || obs.ElectedHost == "" || obs.Pending() {
 		return obs, err
 	}
-	if obs.ElectionDisputed() {
+	if voters.standalone {
+		// FORK: a quorum decides, also while one Sentinel is down or still names an older master. Nothing
+		// may ever correct that one while the elected pod is no master.
+		monitors = obs.electingMonitors()
+	} else if obs.Incomplete {
+		return obs, nil
+	} else if obs.ElectionDisputed() {
 		return obs, ErrSentinelUnconverged
 	}
 	obs.TrackedReplicas, err = trackedReplicaPods(ctx, monitors, voters.Group, candidates)
@@ -293,6 +299,17 @@ func (obs *SentinelObservation) monitors() []redis.Service {
 	monitors := make([]redis.Service, 0, len(obs.votes))
 	for _, vote := range obs.votes {
 		monitors = append(monitors, vote.monitor)
+	}
+	return monitors
+}
+
+// electingMonitors returns the Sentinels that name the elected host.
+func (obs *SentinelObservation) electingMonitors() []redis.Service {
+	var monitors []redis.Service
+	for _, vote := range obs.votes {
+		if vote.host == obs.ElectedHost {
+			monitors = append(monitors, vote.monitor)
+		}
 	}
 	return monitors
 }

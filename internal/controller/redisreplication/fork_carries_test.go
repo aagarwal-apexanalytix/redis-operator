@@ -126,9 +126,9 @@ func TestForkTotalMasterLossSkipsPromotionWhenTopologyIsIncomplete(t *testing.T)
 	assert.Empty(t, calls)
 }
 
-// A promoted pod that holds no keys while another replica does is refused (upstream's empty-master
-// guard still applies to the promotion).
-func TestForkTotalMasterLossRefusesEmptyPromotionTarget(t *testing.T) {
+// A promoted pod that holds no keys while another replica does would lose the data, and refusing it would
+// never end, because no replica gets writes: a pod that holds data is promoted.
+func TestForkTotalMasterLossPromotesAPodThatHoldsData(t *testing.T) {
 	inst := newReplicationInstanceForTest()
 	inst.Status.MasterNode = forkPodA
 	var calls []linkCall
@@ -142,7 +142,8 @@ func TestForkTotalMasterLossRefusesEmptyPromotionTarget(t *testing.T) {
 	}
 	_, err := r.reconcileRedis(context.Background(), inst, nil)
 	require.NoError(t, err)
-	assert.Empty(t, calls)
+	require.Len(t, calls, 1)
+	assert.Equal(t, forkPod0, calls[0].master)
 }
 
 // A stale Status.MasterNode naming a pod that is NOT among the observed replicas must not be

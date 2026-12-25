@@ -365,7 +365,8 @@ func namedHost(obs *redishealer.SentinelObservation) string {
 }
 
 func (r *Reconciler) resolveMultiMaster(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, obs *redishealer.SentinelObservation) (string, bool, error) {
-	if obs != nil && obs.Incomplete && !initialStandaloneBootstrap(instance, topology, obs) {
+	quorumElected := !instance.EnableSentinel() && obs != nil && obs.ElectedHost != "" // FORK: one Sentinel may be down
+	if obs != nil && obs.Incomplete && !quorumElected && !initialStandaloneBootstrap(instance, topology, obs) {
 		return "", false, redishealer.ErrSentinelUnconverged
 	}
 	host := namedHost(obs)
@@ -380,10 +381,29 @@ func (r *Reconciler) resolveMultiMaster(ctx context.Context, instance *rrvb2.Red
 	if retiredErr != nil {
 		return "", false, retiredErr
 	}
-	if !retired {
-		return "", false, err
+	if retired {
+		return r.redisReplicationRealMaster(ctx, instance, topology.Masters), true, nil
 	}
-	return r.redisReplicationRealMaster(ctx, instance, topology.Masters), true, nil
+	if replica := r.demotedElectedMaster(ctx, instance, topology, obs); replica != "" {
+		return replica, false, nil
+	}
+	return "", false, err
+}
+
+// demotedElectedMaster (FORK) returns the replica that a quorum of the standalone Sentinels names as
+// master while none of the masters has a pod of the set attached. Sentinel records a pod only after it
+// was promoted, so this one was demoted later, for example when all pods were replaced at once. Nothing
+// else gets the set out of this state: Sentinel finds no other good replica, and the roles name no
+// master either. When a master has replicas, the RedisSentinel controller points the Sentinels at it.
+func (r *Reconciler) demotedElectedMaster(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, obs *redishealer.SentinelObservation) string {
+	if instance.EnableSentinel() || !topology.Complete() || obs.ElectedHost == "" || obs.FailoverInProgress {
+		return ""
+	}
+	replica, err := r.electedCandidate(ctx, instance, topology.Slaves, obs.ElectedHost)
+	if err != nil || r.redisReplicationRealMaster(ctx, instance, topology.Masters) != "" || !r.attachedReplicasKnown(ctx, instance, topology.Masters) {
+		return ""
+	}
+	return replica
 }
 
 func canEvaluateRetiredAddress(topology k8sutils.RedisReplicationTopology, obs *redishealer.SentinelObservation) bool {
@@ -770,6 +790,10 @@ func (r *Reconciler) reconcileMultipleMasters(ctx context.Context, instance *rrv
 	if master == "" {
 		return "", nil
 	}
+	if slices.Contains(topology.Slaves, master) {
+		pods := append(slices.Clone(topology.Masters), topology.Slaves...)
+		return r.promote(ctx, instance, pods, master)
+	}
 	targets := topology.Masters
 	if obs := round.observation; obs != nil && obs.ElectedHost != "" && !round.retiredSentinelMaster {
 		var err error
@@ -821,8 +845,7 @@ func (r *Reconciler) bootstrapReplicationMaster(ctx context.Context, instance *r
 // The elected pod is, in order: the replica Sentinel currently names as master (so the operator
 // never fights a failover Sentinel has already decided), else the last recorded master if it is
 // still one of the observed replicas and running, else the replica with the highest replication
-// offset, else the first replica. createRedisReplicationLink refuses an elected pod that holds no
-// keys while another does, and CreateMasterSlaveReplication issues SLAVEOF NO ONE on it.
+// offset, else the first replica. See promote for an elected pod that holds no keys.
 func (r *Reconciler) promoteReplica(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, obs *redishealer.SentinelObservation) (string, error) {
 	replicas := topology.Slaves
 	elected := ""
@@ -844,7 +867,21 @@ func (r *Reconciler) promoteReplica(ctx context.Context, instance *rrvb2.RedisRe
 	}
 	log.FromContext(ctx).Info("No master found among replication pods; promoting a replica to master",
 		"electedMaster", elected, "replicas", replicas)
-	return elected, r.createRedisReplicationLink(ctx, instance, replicas, replicas, elected)
+	return r.promote(ctx, instance, replicas, elected)
+}
+
+// promote (FORK) makes a replica the master of all pods. createRedisReplicationLink refuses a master that
+// holds no keys while another pod does. A replica gets no writes, so waiting would not change that: a pod
+// that holds data is promoted instead.
+func (r *Reconciler) promote(ctx context.Context, instance *rrvb2.RedisReplication, pods []string, elected string) (string, error) {
+	err := r.createRedisReplicationLink(ctx, instance, pods, pods, elected)
+	var empty *emptyMasterError
+	if !errors.As(err, &empty) || len(empty.holdingData) == 0 || len(empty.unknown) > 0 {
+		return elected, err
+	}
+	holder := r.bootstrapReplicationMaster(ctx, instance, empty.holdingData)
+	log.FromContext(ctx).Info("The elected pod holds no keys, using one that holds data", "elected", elected, "master", holder)
+	return holder, r.createRedisReplicationLink(ctx, instance, pods, pods, holder)
 }
 
 func (r *Reconciler) reconcileDisconnectedReplicas(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string, obs *redishealer.SentinelObservation, _ bool) (bool, error) {

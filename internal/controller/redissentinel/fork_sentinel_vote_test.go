@@ -58,6 +58,7 @@ func TestReconcileSentinelDoesNotPutTheOldMasterBack(t *testing.T) {
 		{name: "agreement: the elected master", sentinels: []map[string]string{names("10.0.0.12", "7"), names("10.0.0.12", "7"), names("10.0.0.12", "7")}, want: []string{"10.0.0.12"}},
 		{name: "one sentinel is stale: it is moved to the elected master", sentinels: []map[string]string{names("10.0.0.12", "7"), names("10.0.0.12", "7"), names("10.0.0.10", "6")}, want: []string{"10.0.0.12"}},
 		{name: "one sentinel holds a gone pod in the newest epoch: it is moved too", sentinels: []map[string]string{names("10.0.0.99", "8"), names("10.0.0.12", "7"), names("10.0.0.12", "7")}, want: []string{"10.0.0.12"}},
+		{name: "the elected pod is a replica: the master with replicas", sentinels: []map[string]string{names("10.0.0.11", "7"), names("10.0.0.11", "7"), names("10.0.0.11", "7")}, want: []string{"10.0.0.10"}},
 		{name: "in the middle of a failover: no sentinel is touched", sentinels: []map[string]string{names("10.0.0.12", "8"), names("10.0.0.10", "7"), names("10.0.0.10", "7")}},
 		{name: "first start: the master with replicas", sentinels: []map[string]string{nil, nil, nil}, want: []string{"10.0.0.10"}},
 	}
