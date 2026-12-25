@@ -4,6 +4,9 @@ apiVersion: chainsaw.kyverno.io/v1alpha1
 kind: Test
 metadata:
   name: sentinel-failover-foreign-reader
+  labels:
+    e2e.redis.opstreelabs.in/scope: sentinel
+    e2e.redis.opstreelabs.in/sentinel: "true"
 spec:
   steps:
     - try:

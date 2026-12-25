@@ -163,53 +163,71 @@ func TestReconcileRedisFollowsStandaloneSentinels(t *testing.T) {
 	}{
 		{
 			name: "two masters, a reader on the old one: the master the sentinels name stays master",
-			voteCase: voteCase{masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
-				sentinels: []map[string]string{names(voteNew, "7"), names(voteNew, "7"), names(voteNew, "7")}},
+			voteCase: voteCase{
+				masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
+				sentinels: []map[string]string{names(voteNew, "7"), names(voteNew, "7"), names(voteNew, "7")},
+			},
 			wantLinkTo: voteNew, wantStatus: voteNew,
 		},
 		{
 			// Sentinel demotes a returning master it tracks by itself; the operator only follows.
 			name: "the same, and the sentinels track the old master as a replica",
-			voteCase: voteCase{masters: []string{voteOld, voteNew}, slaves: []string{voteReplica}, tracked: []string{voteOld, voteReplica},
-				sentinels: []map[string]string{names(voteNew, "7"), names(voteNew, "7"), names(voteNew, "7")}},
+			voteCase: voteCase{
+				masters: []string{voteOld, voteNew}, slaves: []string{voteReplica}, tracked: []string{voteOld, voteReplica},
+				sentinels: []map[string]string{names(voteNew, "7"), names(voteNew, "7"), names(voteNew, "7")},
+			},
 			wantStatus: voteNew,
 		},
 		{
 			name: "two masters, the sentinels disagree: nothing is changed",
-			voteCase: voteCase{masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
-				sentinels: []map[string]string{names(voteNew, "8"), names(voteOld, "7"), names(voteOld, "7")}},
+			voteCase: voteCase{
+				masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
+				sentinels: []map[string]string{names(voteNew, "8"), names(voteOld, "7"), names(voteOld, "7")},
+			},
 			wantStatus: voteOld,
 		},
 		{
 			// The RedisSentinel controller points the sentinels at the master with the replica.
 			name: "two masters, the sentinels name a replica of one of them: nothing is changed",
-			voteCase: voteCase{masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
-				sentinels: []map[string]string{names(voteReplica, "7"), names(voteReplica, "7"), names(voteReplica, "7")}},
+			voteCase: voteCase{
+				masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
+				sentinels: []map[string]string{names(voteReplica, "7"), names(voteReplica, "7"), names(voteReplica, "7")},
+			},
 			wantStatus: voteOld,
 		},
 		{
 			name: "all pods replaced at once: two masters without copies, the sentinels name a replica: it is promoted",
-			voteCase: voteCase{masters: []string{voteOld, voteReplica}, slaves: []string{voteNew}, noCopies: true, tracked: []string{voteOld, voteReplica},
-				sentinels: []map[string]string{names(voteNew, "3"), names(voteNew, "3"), names(voteOld, "2")}},
+			voteCase: voteCase{
+				masters: []string{voteOld, voteReplica}, slaves: []string{voteNew}, noCopies: true, tracked: []string{voteOld, voteReplica},
+				sentinels: []map[string]string{names(voteNew, "3"), names(voteNew, "3"), names(voteOld, "2")},
+			},
 			wantLinkTo: voteNew, wantStatus: voteNew,
 		},
 		{
 			name: "the same, and that replica holds no keys: a master that holds data",
-			voteCase: voteCase{masters: []string{voteOld, voteReplica}, slaves: []string{voteNew}, noCopies: true, empty: []string{voteOld, voteNew},
-				sentinels: []map[string]string{names(voteNew, "3"), names(voteNew, "3"), names(voteNew, "3")}},
+			voteCase: voteCase{
+				masters: []string{voteOld, voteReplica}, slaves: []string{voteNew}, noCopies: true, empty: []string{voteOld, voteNew},
+				sentinels: []map[string]string{names(voteNew, "3"), names(voteNew, "3"), names(voteNew, "3")},
+			},
 			wantLinkTo: voteReplica, wantStatus: voteNew,
 		},
 		{
 			name: "the same during a failover: nothing is changed",
-			voteCase: voteCase{masters: []string{voteOld, voteReplica}, slaves: []string{voteNew}, noCopies: true,
-				sentinels: []map[string]string{names(voteNew, "3"), names(voteNew, "3"),
-					{"ip": voteIPs[voteNew], "port": "6379", "config-epoch": "3", "flags": "master,failover_in_progress"}}},
+			voteCase: voteCase{
+				masters: []string{voteOld, voteReplica}, slaves: []string{voteNew}, noCopies: true,
+				sentinels: []map[string]string{
+					names(voteNew, "3"), names(voteNew, "3"),
+					{"ip": voteIPs[voteNew], "port": "6379", "config-epoch": "3", "flags": "master,failover_in_progress"},
+				},
+			},
 			wantStatus: voteOld,
 		},
 		{
 			name: "two masters, one sentinel is down, the two others agree",
-			voteCase: voteCase{masters: []string{voteOld, voteNew}, slaves: []string{voteReplica}, unreachable: 1,
-				sentinels: []map[string]string{names(voteNew, "7"), names(voteNew, "7"), nil}},
+			voteCase: voteCase{
+				masters: []string{voteOld, voteNew}, slaves: []string{voteReplica}, unreachable: 1,
+				sentinels: []map[string]string{names(voteNew, "7"), names(voteNew, "7"), nil},
+			},
 			wantLinkTo: voteNew, wantStatus: voteNew,
 		},
 		{
@@ -219,32 +237,42 @@ func TestReconcileRedisFollowsStandaloneSentinels(t *testing.T) {
 		},
 		{
 			name: "one sentinel holds the address of a gone pod in the newest epoch, the others name the same pod",
-			voteCase: voteCase{masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
-				sentinels: []map[string]string{names(voteGone, "8"), names(voteNew, "7"), names(voteNew, "7")}},
+			voteCase: voteCase{
+				masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
+				sentinels: []map[string]string{names(voteGone, "8"), names(voteNew, "7"), names(voteNew, "7")},
+			},
 			wantLinkTo: voteNew, wantStatus: voteNew,
 		},
 		{
 			name: "the same with a single master: status and labels do not wait for the gone pod",
-			voteCase: voteCase{masters: []string{voteNew}, slaves: []string{voteReplica, voteOld},
-				sentinels: []map[string]string{names(voteGone, "8"), names(voteNew, "7"), names(voteNew, "7")}},
+			voteCase: voteCase{
+				masters: []string{voteNew}, slaves: []string{voteReplica, voteOld},
+				sentinels: []map[string]string{names(voteGone, "8"), names(voteNew, "7"), names(voteNew, "7")},
+			},
 			wantStatus: voteNew,
 		},
 		{
 			name: "two sentinels restarted, the third knows the master",
-			voteCase: voteCase{masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
-				sentinels: []map[string]string{names(voteNew, "7"), nil, nil}},
+			voteCase: voteCase{
+				masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
+				sentinels: []map[string]string{names(voteNew, "7"), nil, nil},
+			},
 			wantLinkTo: voteNew, wantStatus: voteNew,
 		},
 		{
 			name: "failover after the roles were read: replicas are not attached to the old master again",
-			voteCase: voteCase{masters: []string{voteOld}, slaves: []string{voteReplica, voteNew}, drifted: []string{voteNew},
-				sentinels: []map[string]string{names(voteNew, "8"), names(voteNew, "8"), names(voteNew, "8")}},
+			voteCase: voteCase{
+				masters: []string{voteOld}, slaves: []string{voteReplica, voteNew}, drifted: []string{voteNew},
+				sentinels: []map[string]string{names(voteNew, "8"), names(voteNew, "8"), names(voteNew, "8")},
+			},
 			wantStatus: voteOld,
 		},
 		{
 			name: "failover finished: the replicas are kept on the new master",
-			voteCase: voteCase{masters: []string{voteNew}, slaves: []string{voteReplica, voteOld}, drifted: []string{voteOld},
-				sentinels: []map[string]string{names(voteNew, "8"), names(voteNew, "8"), names(voteNew, "8")}},
+			voteCase: voteCase{
+				masters: []string{voteNew}, slaves: []string{voteReplica, voteOld}, drifted: []string{voteOld},
+				sentinels: []map[string]string{names(voteNew, "8"), names(voteNew, "8"), names(voteNew, "8")},
+			},
 			wantLinkTo: voteNew, wantStatus: voteNew,
 		},
 		{
@@ -269,8 +297,10 @@ func TestReconcileRedisFollowsStandaloneSentinels(t *testing.T) {
 		},
 		{
 			name: "no master left: the pod the sentinels name is promoted, not the recorded one",
-			voteCase: voteCase{slaves: all,
-				sentinels: []map[string]string{names(voteNew, "8"), names(voteNew, "8"), names(voteNew, "8")}},
+			voteCase: voteCase{
+				slaves:    all,
+				sentinels: []map[string]string{names(voteNew, "8"), names(voteNew, "8"), names(voteNew, "8")},
+			},
 			wantLinkTo: voteNew,
 		},
 		{
