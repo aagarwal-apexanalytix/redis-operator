@@ -37,7 +37,8 @@ type sentinelView struct {
 // that again, which is the check between two Sentinels. Anything unreadable means: change nothing.
 //
 // It returns the entries that a reset cannot remove: they answer, do not belong to the set and are
-// connected to its master, which would report them again. A person has to look at those.
+// connected to its master, which would report them again. A person has to look at those. The result is
+// nil when the entries were not checked, and empty when they were and there is none.
 func (h *healer) SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) ([]string, error) {
 	logger := log.FromContext(ctx)
 	pods, err := PodsOfStatefulSet(ctx, h.k8s, rr.Namespace, rr.RedisStatefulSet())
@@ -84,7 +85,7 @@ type staleEntry struct {
 // that are connected to the master of the set although they do not belong to it.
 func (h *healer) staleEntries(ctx context.Context, pods []corev1.Pod, views []sentinelView) ([]staleEntry, []string, error) {
 	var down, answering []staleEntry
-	var connected []string
+	connected := []string{}
 	foreign := map[string]bool{}
 	for _, view := range views {
 		for _, replica := range view.replicas {

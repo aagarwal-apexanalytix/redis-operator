@@ -11,8 +11,12 @@ import (
 )
 
 // reportUnexpectedReplicas (FORK) reports replicas that are connected to the master of this set but do
-// not belong to it. The operator does not change them: a person decides what is right.
+// not belong to it. The operator does not change them: a person decides what is right. Without a check
+// (nil) the last value stays, so that an alert does not clear by itself.
 func (r *RedisSentinelReconciler) reportUnexpectedReplicas(ctx context.Context, instance *rsvb2.RedisSentinel, hosts []string) {
+	if hosts == nil {
+		return
+	}
 	monitoring.RedisSentinelUnexpectedReplicas.WithLabelValues(instance.Namespace, instance.Name).Set(float64(len(hosts)))
 	if len(hosts) == 0 {
 		return

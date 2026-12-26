@@ -198,6 +198,26 @@ func TestReportConnectedReplicaThatDoesNotBelongToThisSet(t *testing.T) {
 	require.Equal(t, goneSentinels, f.resets)
 }
 
+func TestKeepEntryThatOneSentinelSeesConnected(t *testing.T) {
+	f := newGoneFixture(t, redisservice.SentinelReplicaState{Host: goneHost})
+	f.addPod(t, "other", map[string]string{"redis_setup_type": "replication"})
+	f.states[goneSentinels[2]] = liveReplicas(redisservice.SentinelReplicaState{Host: goneHost, MasterHost: "10.0.0.10"})
+	require.NoError(t, f.check())
+	require.Empty(t, f.resets)
+	require.Equal(t, []string{goneHost}, f.connected)
+}
+
+func TestForgetGoneReplicasTellsNoCheckFromNoFinding(t *testing.T) {
+	f := newGoneFixture(t, down(time.Second))
+	require.NoError(t, f.check())
+	require.NotNil(t, f.connected)
+	require.Empty(t, f.connected)
+
+	f.states[goneSentinels[0]] = nil
+	require.NoError(t, f.check())
+	require.Nil(t, f.connected)
+}
+
 func TestForgetEntriesThatAreDownFirst(t *testing.T) {
 	f := newGoneFixture(t, redisservice.SentinelReplicaState{Host: goneHost})
 	f.addPod(t, "other", map[string]string{"redis_setup_type": "replication"})

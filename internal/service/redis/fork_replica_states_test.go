@@ -9,8 +9,8 @@ import (
 
 func TestSentinelReplicaStatesReadsRESP2AndRESP3(t *testing.T) {
 	for name, reply := range map[string]string{
-		"RESP2": "*2\r\n*8\r\n+ip\r\n+Redis-0.Example.\r\n+flags\r\n+slave\r\n+master-link-status\r\n+ok\r\n+master-host\r\n+Redis-1.Example.\r\n*6\r\n+ip\r\n+10.0.0.9\r\n+flags\r\n+s_down,slave,disconnected\r\n+s-down-time\r\n+61000\r\n",
-		"RESP3": "*2\r\n%4\r\n+ip\r\n+Redis-0.Example.\r\n+flags\r\n+slave\r\n+master-link-status\r\n+ok\r\n+master-host\r\n+Redis-1.Example.\r\n%3\r\n+ip\r\n+10.0.0.9\r\n+flags\r\n+s_down,slave,disconnected\r\n+s-down-time\r\n+61000\r\n",
+		"RESP2": "*2\r\n*10\r\n+role-reported\r\n+slave\r\n+ip\r\n+Redis-0.Example.\r\n+flags\r\n+slave\r\n+master-link-status\r\n+ok\r\n+master-host\r\n+Redis-1.Example.\r\n*6\r\n+ip\r\n+10.0.0.9\r\n+flags\r\n+s_down,slave,disconnected\r\n+s-down-time\r\n+61000\r\n",
+		"RESP3": "*2\r\n%5\r\n+role-reported\r\n+slave\r\n+ip\r\n+Redis-0.Example.\r\n+flags\r\n+slave\r\n+master-link-status\r\n+ok\r\n+master-host\r\n+Redis-1.Example.\r\n%3\r\n+ip\r\n+10.0.0.9\r\n+flags\r\n+s_down,slave,disconnected\r\n+s-down-time\r\n+61000\r\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			svc, srv := testSentinelService(t, reply)
@@ -23,6 +23,13 @@ func TestSentinelReplicaStatesReadsRESP2AndRESP3(t *testing.T) {
 			require.Equal(t, [][]string{{"SENTINEL", "REPLICAS", "mymaster"}}, srv.recordedCommands())
 		})
 	}
+}
+
+func TestSentinelReplicaStatesIgnoresTheOldLinkOfAMaster(t *testing.T) {
+	svc, _ := testSentinelService(t, "*1\r\n%5\r\n+ip\r\n+10.0.0.9\r\n+flags\r\n+slave\r\n+role-reported\r\n+master\r\n+master-link-status\r\n+ok\r\n+master-host\r\n+10.0.0.10\r\n")
+	states, err := svc.SentinelReplicaStates(t.Context(), "mymaster")
+	require.NoError(t, err)
+	require.Equal(t, []SentinelReplicaState{{Host: "10.0.0.9"}}, states)
 }
 
 func TestSentinelReplicaStatesRefusesAnIncompleteReply(t *testing.T) {

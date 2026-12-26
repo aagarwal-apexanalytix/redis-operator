@@ -49,9 +49,15 @@ func TestReconcileSentinelReportsUnexpectedReplicas(t *testing.T) {
 	require.InDelta(t, 1, gauge(), 0)
 	require.Contains(t, <-recorder.Events, "UnexpectedReplica")
 
-	healer.connected = nil
-	_, err = r.configureSentinels(t.Context(), instance, &rrvb2.RedisReplication{}, podWithIP("example-replication-0", "10.0.0.10"))
-	require.NoError(t, err)
-	require.InDelta(t, 0, gauge(), 0)
-	require.Empty(t, recorder.Events)
+	// nil means that nothing was checked: the value stays.
+	for _, next := range []struct {
+		connected []string
+		value     float64
+	}{{nil, 1}, {[]string{}, 0}} {
+		healer.connected = next.connected
+		_, err = r.configureSentinels(t.Context(), instance, &rrvb2.RedisReplication{}, podWithIP("example-replication-0", "10.0.0.10"))
+		require.NoError(t, err)
+		require.InDelta(t, next.value, gauge(), 0)
+		require.Empty(t, recorder.Events)
+	}
 }

@@ -492,7 +492,8 @@ func (c *service) sentinelStates(ctx context.Context, list, group string) ([]Sen
 		if state.Host == "" {
 			return nil, fmt.Errorf("invalid Sentinel replica address %q", replica["ip"])
 		}
-		if replica["master-link-status"] == "ok" {
+		// A server that now answers as a master keeps the link fields of the replica that was there before.
+		if replica["role-reported"] == "slave" && replica["master-link-status"] == "ok" {
 			state.MasterHost = NormalizeHost(replica["master-host"])
 		}
 		for _, flag := range strings.Split(replica["flags"], ",") {

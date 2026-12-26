@@ -35,7 +35,7 @@ type Healer interface {
 	SentinelSet(ctx context.Context, rs *rsvb2.RedisSentinel, master string) error
 	SentinelReset(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) error
 	// SentinelForgetGoneReplicas (FORK) resets at most one Sentinel that lists an entry that no longer
-	// belongs to the set, and returns the entries that a reset cannot remove.
+	// belongs to the set, and returns the entries that a reset cannot remove, or nil when it did not check.
 	SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) ([]string, error)
 
 	// UpdateRedisRoleLabel publishes a confirmed masterPod exclusively and labels observed replicas.
