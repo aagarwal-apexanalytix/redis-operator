@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync"
 
 	commonapi "github.com/OT-CONTAINER-KIT/redis-operator/api/common/v1beta2"
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
@@ -33,6 +34,9 @@ type Healer interface {
 	// See: https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/#reconfiguring-sentinel-at-runtime
 	SentinelSet(ctx context.Context, rs *rsvb2.RedisSentinel, master string) error
 	SentinelReset(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) error
+	// SentinelForgetGoneReplicas (FORK) resets at most one Sentinel that lists an entry that no longer
+	// belongs to the set, and returns the entries that a reset cannot remove.
+	SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) ([]string, error)
 
 	// UpdateRedisRoleLabel publishes a confirmed masterPod exclusively and labels observed replicas.
 	// With no identified master it publishes each pod's observed role and clears unreachable
@@ -43,6 +47,8 @@ type Healer interface {
 type healer struct {
 	redis redis.Client
 	k8s   kubernetes.Interface
+	// forgotten (FORK) holds when a Sentinel was reset for an entry.
+	forgotten sync.Map
 }
 
 func NewHealer(clientset kubernetes.Interface) Healer {
@@ -305,6 +311,10 @@ func isTLSVerificationError(err error) bool {
 }
 
 func forEachSentinel(ctx context.Context, k8s kubernetes.Interface, client redis.Client, rs *rsvb2.RedisSentinel, action func(redis.Service) error) error {
+	return forEachSentinelPod(ctx, k8s, client, rs, func(_ *v1.Pod, sentinel redis.Service) error { return action(sentinel) })
+}
+
+func forEachSentinelPod(ctx context.Context, k8s kubernetes.Interface, client redis.Client, rs *rsvb2.RedisSentinel, action func(*v1.Pod, redis.Service) error) error {
 	pods, err := PodsOfStatefulSet(ctx, k8s, rs.Namespace, rs.GetStatefulSetName())
 	if err != nil {
 		return err
@@ -320,7 +330,7 @@ func forEachSentinel(ctx context.Context, k8s kubernetes.Interface, client redis
 		}
 		conn, err := SentinelConnectionInfo(ctx, k8s, pod, password, rs.Spec.TLS, rs.Namespace)
 		if err == nil {
-			err = action(client.Connect(conn))
+			err = action(&pod, client.Connect(conn))
 		}
 		if err != nil {
 			if ctx.Err() != nil {

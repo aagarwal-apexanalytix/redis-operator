@@ -13,10 +13,12 @@ import (
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/redis"
 	intctrlutil "github.com/OT-CONTAINER-KIT/redis-operator/internal/controllerutil"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/monitoring"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -35,6 +37,7 @@ type RedisSentinelReconciler struct {
 	Healer             redis.Healer
 	K8sClient          kubernetes.Interface
 	ReplicationWatcher *intctrlutil.ResourceWatcher
+	Recorder           record.EventRecorder // FORK
 	lastReset          sync.Map
 }
 
@@ -48,6 +51,7 @@ func (r *RedisSentinelReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	if k8sutils.IsDeleted(instance) {
 		r.lastReset.Delete(req.NamespacedName)
+		monitoring.RedisSentinelUnexpectedReplicas.DeleteLabelValues(req.Namespace, req.Name)
 		if err := k8sutils.HandleRedisSentinelFinalizer(ctx, r.Client, instance, RedisSentinelFinalizer); err != nil {
 			return intctrlutil.RequeueE(ctx, err, "")
 		}
@@ -171,6 +175,12 @@ func (r *RedisSentinelReconciler) configureSentinels(ctx context.Context, instan
 		}
 	}
 	r.lastReset.Store(key, version)
+	// FORK: the reset above runs once per version, and a replaced pod can leave its old entry after that.
+	connected, err := r.Healer.SentinelForgetGoneReplicas(ctx, instance, rr)
+	r.reportUnexpectedReplicas(ctx, instance, connected)
+	if err != nil {
+		return intctrlutil.RequeueAfter(ctx, sentinelResyncInterval, "Could not check the replicas that Sentinel tracks", "error", err)
+	}
 	return intctrlutil.RequeueAfter(ctx, sentinelResyncInterval, "")
 }
 

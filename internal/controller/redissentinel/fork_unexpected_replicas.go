@@ -1,0 +1,25 @@
+package redissentinel
+
+import (
+	"context"
+	"strings"
+
+	rsvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redissentinel/v1beta2"
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/monitoring"
+	corev1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+)
+
+// reportUnexpectedReplicas (FORK) reports replicas that are connected to the master of this set but do
+// not belong to it. The operator does not change them: a person decides what is right.
+func (r *RedisSentinelReconciler) reportUnexpectedReplicas(ctx context.Context, instance *rsvb2.RedisSentinel, hosts []string) {
+	monitoring.RedisSentinelUnexpectedReplicas.WithLabelValues(instance.Namespace, instance.Name).Set(float64(len(hosts)))
+	if len(hosts) == 0 {
+		return
+	}
+	message := "Connected replicas that do not belong to this set: " + strings.Join(hosts, ", ")
+	log.FromContext(ctx).Error(nil, message)
+	if r.Recorder != nil {
+		r.Recorder.Event(instance, corev1.EventTypeWarning, "UnexpectedReplica", message)
+	}
+}

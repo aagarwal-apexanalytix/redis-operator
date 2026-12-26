@@ -1253,6 +1253,14 @@ func (f *fakeSentinelInfoService) SentinelSet(context.Context, string, string, s
 
 func (f *fakeSentinelInfoService) SentinelReset(context.Context, string) error { return nil }
 
+func (f *fakeSentinelInfoService) SentinelPeerStates(context.Context, string) ([]redis.SentinelReplicaState, error) {
+	panic("unexpected Sentinel lookup")
+}
+
+func (f *fakeSentinelInfoService) SentinelReplicaStates(context.Context, string) ([]redis.SentinelReplicaState, error) {
+	panic("unexpected Sentinel replica lookup")
+}
+
 func (f *fakeSentinelInfoService) GetInfoSentinel(context.Context) (*redis.InfoSentinelResult, error) {
 	if f.monitoredGroup == "" {
 		panic("unexpected INFO sentinel during observation")
@@ -1378,6 +1386,10 @@ func (f *fakeHealer) SentinelSet(context.Context, *rsvb2.RedisSentinel, string) 
 
 func (f *fakeHealer) SentinelReset(context.Context, *rsvb2.RedisSentinel, *rrvb2.RedisReplication) error {
 	return nil
+}
+
+func (f *fakeHealer) SentinelForgetGoneReplicas(context.Context, *rsvb2.RedisSentinel, *rrvb2.RedisReplication) ([]string, error) {
+	return nil, nil
 }
 
 func (f *fakeHealer) UpdateRedisRoleLabel(_ context.Context, _ string, _ map[string]string, _ *commonapi.ExistingPasswordSecret, _ *commonapi.TLSConfig, masterPod string) error {

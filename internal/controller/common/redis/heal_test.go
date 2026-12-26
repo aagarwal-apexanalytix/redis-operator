@@ -1022,6 +1022,14 @@ func (f *fakeRedisService) GetInfoSentinel(context.Context) (*redisservice.InfoS
 	return &redisservice.InfoSentinelResult{}, nil
 }
 
+func (f *fakeRedisService) SentinelPeerStates(context.Context, string) ([]redisservice.SentinelReplicaState, error) {
+	panic("unexpected Sentinel lookup")
+}
+
+func (f *fakeRedisService) SentinelReplicaStates(context.Context, string) ([]redisservice.SentinelReplicaState, error) {
+	panic("unexpected Sentinel replica lookup")
+}
+
 func (f *fakeRedisService) SentinelReplicas(context.Context, string) ([]string, error) {
 	panic("unexpected Sentinel replica lookup")
 }

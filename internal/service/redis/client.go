@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	rediscli "github.com/redis/go-redis/v9"
 )
@@ -89,7 +90,20 @@ type Service interface {
 	SentinelMaster(ctx context.Context, masterGroupName string) (map[string]string, error)
 	// SentinelReplicas returns the normalized host:port of each replica tracked in the group.
 	SentinelReplicas(ctx context.Context, masterGroupName string) ([]string, error)
+	// SentinelReplicaStates (FORK) returns each replica tracked in the group with its state.
+	SentinelReplicaStates(ctx context.Context, masterGroupName string) ([]SentinelReplicaState, error)
+	// SentinelPeerStates (FORK) returns each other Sentinel known in the group with its state.
+	SentinelPeerStates(ctx context.Context, masterGroupName string) ([]SentinelReplicaState, error)
 	GetClusterInfo(ctx context.Context) (*ClusterStatus, error)
+}
+
+// SentinelReplicaState (FORK) is one entry of SENTINEL REPLICAS or SENTINEL SENTINELS. DownFor is
+// zero unless Down. MasterHost is the master the replica is connected to, "" when it is not.
+type SentinelReplicaState struct {
+	Host       string
+	Down       bool
+	DownFor    time.Duration
+	MasterHost string
 }
 
 type InfoSentinelResult struct {
@@ -451,6 +465,49 @@ func (c *service) SentinelReplicas(ctx context.Context, group string) ([]string,
 		endpoints = append(endpoints, net.JoinHostPort(host, strconv.FormatUint(port, 10)))
 	}
 	return endpoints, nil
+}
+
+func (c *service) SentinelReplicaStates(ctx context.Context, group string) ([]SentinelReplicaState, error) {
+	return c.sentinelStates(ctx, "REPLICAS", group)
+}
+
+func (c *service) SentinelPeerStates(ctx context.Context, group string) ([]SentinelReplicaState, error) {
+	return c.sentinelStates(ctx, "SENTINELS", group)
+}
+
+func (c *service) sentinelStates(ctx context.Context, list, group string) ([]SentinelReplicaState, error) {
+	client := c.createClient()
+	if client == nil {
+		return nil, fmt.Errorf("cannot read Sentinel state without a connection")
+	}
+	defer client.Close()
+
+	cmd := rediscli.NewMapStringStringSliceCmd(ctx, "SENTINEL", list, group)
+	if err := client.Process(ctx, cmd); err != nil {
+		return nil, err
+	}
+	var states []SentinelReplicaState
+	for _, replica := range cmd.Val() {
+		state := SentinelReplicaState{Host: NormalizeHost(replica["ip"])}
+		if state.Host == "" {
+			return nil, fmt.Errorf("invalid Sentinel replica address %q", replica["ip"])
+		}
+		if replica["master-link-status"] == "ok" {
+			state.MasterHost = NormalizeHost(replica["master-host"])
+		}
+		for _, flag := range strings.Split(replica["flags"], ",") {
+			state.Down = state.Down || flag == "s_down"
+		}
+		if state.Down {
+			ms, err := strconv.ParseInt(replica["s-down-time"], 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("invalid s-down-time %q of Sentinel replica %s", replica["s-down-time"], state.Host)
+			}
+			state.DownFor = time.Duration(ms) * time.Millisecond
+		}
+		states = append(states, state)
+	}
+	return states, nil
 }
 
 // SentinelFailoverInProgress reports whether the fields of SENTINEL MASTER

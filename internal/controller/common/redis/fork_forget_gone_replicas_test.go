@@ -1,0 +1,313 @@
+package redis
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	redisservice "github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
+	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
+)
+
+const goneHost = "10.0.0.99"
+
+type goneFixture struct {
+	h       *healer
+	k8s     *k8sfake.Clientset
+	masters map[string]map[string]string
+	peers   map[string][]redisservice.SentinelReplicaState
+	states  map[string][]redisservice.SentinelReplicaState
+	readErr map[string]error
+	resets  []string
+	pods    []*corev1.Pod
+	check   func() error
+	// connected is what the last check returned.
+	connected []string
+	lookups   int
+}
+
+func (f *goneFixture) Connect(info *redisservice.ConnectionInfo) redisservice.Service {
+	return &goneSentinel{f: f, host: info.Host}
+}
+
+type goneSentinel struct {
+	redisservice.Service
+	f    *goneFixture
+	host string
+}
+
+func (s *goneSentinel) SentinelMaster(context.Context, string) (map[string]string, error) {
+	return s.f.masters[s.host], s.f.readErr[s.host]
+}
+
+func (s *goneSentinel) SentinelPeerStates(context.Context, string) ([]redisservice.SentinelReplicaState, error) {
+	return s.f.peers[s.host], nil
+}
+
+func (s *goneSentinel) SentinelReplicaStates(context.Context, string) ([]redisservice.SentinelReplicaState, error) {
+	return s.f.states[s.host], nil
+}
+
+func (s *goneSentinel) SentinelReset(context.Context, string) error {
+	s.f.resets = append(s.f.resets, s.host)
+	return nil
+}
+
+var goneSentinels = []string{"10.0.1.10", "10.0.1.11", "10.0.1.12"}
+
+func liveReplicas(extra ...redisservice.SentinelReplicaState) []redisservice.SentinelReplicaState {
+	return append([]redisservice.SentinelReplicaState{{Host: "10.0.0.11"}, {Host: "10.0.0.12"}}, extra...)
+}
+
+// newGoneFixture is a healthy set whose three Sentinels all track one more replica at goneHost.
+func newGoneFixture(t *testing.T, extra redisservice.SentinelReplicaState) *goneFixture {
+	t.Helper()
+	rs, rr, objects := newSentinelFixture(goneSentinels...)
+	labels := map[string]string{"app": rr.Name, "redis_setup_type": "replication"}
+	objects = append(objects, &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: rr.Name, Namespace: "default"},
+		Spec:       appsv1.StatefulSetSpec{Selector: &metav1.LabelSelector{MatchLabels: labels}},
+	})
+	f := &goneFixture{
+		masters: map[string]map[string]string{}, peers: map[string][]redisservice.SentinelReplicaState{},
+		states: map[string][]redisservice.SentinelReplicaState{}, readErr: map[string]error{},
+	}
+	for i, ip := range []string{"10.0.0.10", "10.0.0.11", "10.0.0.12"} {
+		pod := newLabeledRedisPod(rr.Name+"-"+string(rune('0'+i)), labels, ip, corev1.PodRunning, true)
+		f.pods = append(f.pods, pod)
+		objects = append(objects, pod)
+	}
+	for _, host := range goneSentinels {
+		f.masters[host] = map[string]string{"ip": "10.0.0.10", "flags": "master", "num-other-sentinels": "2"}
+		f.peers[host] = peersOf(host)
+		f.states[host] = liveReplicas(extra)
+	}
+	f.k8s = k8sfake.NewSimpleClientset(objects...)
+	f.h = &healer{redis: f, k8s: f.k8s}
+	f.k8s.PrependReactor("list", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.GetNamespace() != "" {
+			return false, nil, nil
+		}
+		f.lookups++
+		// The fake client ignores field selectors.
+		ip, byIP := a.(k8stesting.ListAction).GetListRestrictions().Fields.RequiresExactMatch("status.podIP")
+		if !byIP {
+			return false, nil, nil
+		}
+		all, err := f.k8s.Tracker().List(schema.GroupVersionResource{Version: "v1", Resource: "pods"}, schema.GroupVersionKind{Version: "v1", Kind: "Pod"}, "")
+		if err != nil {
+			return true, nil, err
+		}
+		selected := &corev1.PodList{}
+		for _, pod := range all.(*corev1.PodList).Items {
+			if pod.Status.PodIP == ip {
+				selected.Items = append(selected.Items, pod)
+			}
+		}
+		return true, selected, nil
+	})
+	f.check = func() (err error) {
+		f.connected, err = f.h.SentinelForgetGoneReplicas(t.Context(), rs, rr)
+		return err
+	}
+	return f
+}
+
+func peersOf(host string) (peers []redisservice.SentinelReplicaState) {
+	for _, other := range goneSentinels {
+		if other != host {
+			peers = append(peers, redisservice.SentinelReplicaState{Host: other})
+		}
+	}
+	return peers
+}
+
+func down(age time.Duration) redisservice.SentinelReplicaState {
+	return redisservice.SentinelReplicaState{Host: goneHost, Down: true, DownFor: age}
+}
+
+func (f *goneFixture) addPod(t *testing.T, namespace string, labels map[string]string) {
+	t.Helper()
+	pod := newLabeledRedisPod("other-0", labels, goneHost, corev1.PodRunning, true)
+	pod.Namespace = namespace
+	require.NoError(t, f.k8s.Tracker().Add(pod))
+}
+
+func TestForgetGoneReplicasOneSentinelAtATime(t *testing.T) {
+	f := newGoneFixture(t, down(2*time.Minute))
+	require.NoError(t, f.check())
+	require.Equal(t, goneSentinels[:1], f.resets)
+
+	// The first Sentinel has not found its replicas again: the others must wait.
+	f.states[goneSentinels[0]] = nil
+	require.NoError(t, f.check())
+	require.Len(t, f.resets, 1)
+
+	// It found the replicas, but not yet the other Sentinels.
+	f.states[goneSentinels[0]] = liveReplicas()
+	f.peers[goneSentinels[0]] = append(peersOf(goneSentinels[0])[:1], redisservice.SentinelReplicaState{Host: goneSentinels[2], Down: true})
+	require.NoError(t, f.check())
+	require.Len(t, f.resets, 1)
+
+	f.peers[goneSentinels[0]] = peersOf(goneSentinels[0])
+	require.NoError(t, f.check())
+	f.states[goneSentinels[1]] = liveReplicas()
+	require.NoError(t, f.check())
+	f.states[goneSentinels[2]] = liveReplicas()
+	require.NoError(t, f.check())
+	require.Equal(t, goneSentinels, f.resets)
+}
+
+func TestForgetEntryThatNoLongerBelongsToThisSet(t *testing.T) {
+	f := newGoneFixture(t, redisservice.SentinelReplicaState{Host: goneHost, MasterHost: "10.0.9.9"})
+	f.addPod(t, "other", map[string]string{"redis_setup_type": "replication"})
+	// The entry stays listed: every Sentinel is reset once and no more, with one lookup per pass.
+	for range 6 {
+		require.NoError(t, f.check())
+	}
+	require.Equal(t, goneSentinels, f.resets)
+	require.Equal(t, 6, f.lookups)
+	require.Empty(t, f.connected)
+}
+
+func TestReportConnectedReplicaThatDoesNotBelongToThisSet(t *testing.T) {
+	f := newGoneFixture(t, redisservice.SentinelReplicaState{Host: goneHost, MasterHost: "10.0.0.10"})
+	f.addPod(t, "other", map[string]string{"redis_setup_type": "replication"})
+	for range 3 {
+		require.NoError(t, f.check())
+		require.Equal(t, []string{goneHost}, f.connected)
+	}
+	require.Empty(t, f.resets)
+
+	// Another entry that is down is still forgotten, on every Sentinel.
+	for _, host := range goneSentinels {
+		f.states[host] = append(f.states[host], redisservice.SentinelReplicaState{Host: "10.0.0.98", Down: true, DownFor: time.Hour})
+	}
+	for range 5 {
+		require.NoError(t, f.check())
+	}
+	require.Equal(t, goneSentinels, f.resets)
+}
+
+func TestForgetEntriesThatAreDownFirst(t *testing.T) {
+	f := newGoneFixture(t, redisservice.SentinelReplicaState{Host: goneHost})
+	f.addPod(t, "other", map[string]string{"redis_setup_type": "replication"})
+	last := goneSentinels[2]
+	f.states[last] = append(f.states[last], redisservice.SentinelReplicaState{Host: "10.0.0.98", Down: true, DownFor: time.Hour})
+	require.NoError(t, f.check())
+	require.Equal(t, []string{last}, f.resets)
+}
+
+func TestForgetEntryFoundByTheSecondAddressOfAPod(t *testing.T) {
+	f := newGoneFixture(t, redisservice.SentinelReplicaState{Host: "fd00::99"})
+	pod := newLabeledRedisPod("other-0", map[string]string{"redis_setup_type": "replication"}, "10.0.7.7", corev1.PodRunning, true)
+	pod.Namespace, pod.Status.PodIPs = "other", []corev1.PodIP{{IP: "10.0.7.7"}, {IP: "fd00::99"}}
+	require.NoError(t, f.k8s.Tracker().Add(pod))
+	require.NoError(t, f.check())
+	require.Equal(t, goneSentinels[:1], f.resets)
+}
+
+func TestForgetReplicaWhoseAddressBelongsToAnotherWorkload(t *testing.T) {
+	f := newGoneFixture(t, down(2*time.Minute))
+	f.addPod(t, "other", map[string]string{"app": "web"})
+	require.NoError(t, f.check())
+	require.Equal(t, goneSentinels[:1], f.resets)
+}
+
+func TestForgetGoneReplicasChangesNothing(t *testing.T) {
+	second := goneSentinels[1]
+	for name, tc := range map[string]struct {
+		extra   redisservice.SentinelReplicaState
+		change  func(t *testing.T, f *goneFixture)
+		wantErr bool
+	}{
+		"inside the grace time": {extra: down(goneReplicaGrace - time.Second)},
+		"a reader that is not managed here answers": {
+			extra: redisservice.SentinelReplicaState{Host: goneHost},
+			change: func(t *testing.T, f *goneFixture) {
+				t.Helper()
+				f.addPod(t, "default", map[string]string{"app": "reader"})
+			},
+		},
+		"a pod on the host network answers": {
+			extra: redisservice.SentinelReplicaState{Host: goneHost},
+			change: func(t *testing.T, f *goneFixture) {
+				t.Helper()
+				pod := newLabeledRedisPod("other-0", map[string]string{"redis_setup_type": "replication"}, goneHost, corev1.PodRunning, true)
+				pod.Namespace, pod.Spec.HostNetwork = "other", true
+				require.NoError(t, f.k8s.Tracker().Add(pod))
+			},
+		},
+		"a pod of the set is ready but down for one Sentinel": {extra: down(time.Hour), change: func(_ *testing.T, f *goneFixture) {
+			f.states[second] = []redisservice.SentinelReplicaState{{Host: "10.0.0.11"}, {Host: "10.0.0.12", Down: true, DownFor: time.Hour}, down(time.Hour)}
+		}},
+		"a Sentinel counts an old Sentinel instead of a live one": {extra: down(time.Hour), change: func(_ *testing.T, f *goneFixture) {
+			f.peers[second] = []redisservice.SentinelReplicaState{{Host: goneSentinels[0]}, {Host: "10.0.1.99", Down: true, DownFor: time.Hour}}
+		}},
+		"a failover runs on another Sentinel": {extra: down(time.Hour), change: func(_ *testing.T, f *goneFixture) {
+			f.masters[second]["flags"] = "master,failover_in_progress"
+		}},
+		"the master is down for one Sentinel": {extra: down(time.Hour), change: func(_ *testing.T, f *goneFixture) {
+			f.masters[second]["flags"] = "s_down,master"
+		}},
+		"the Sentinels name different masters": {extra: down(time.Hour), change: func(_ *testing.T, f *goneFixture) {
+			f.masters[second]["ip"] = "10.0.0.11"
+			f.states[second] = []redisservice.SentinelReplicaState{{Host: "10.0.0.10"}, {Host: "10.0.0.12"}, down(time.Hour)}
+		}},
+		"a Sentinel cannot be read": {extra: down(time.Hour), wantErr: true, change: func(_ *testing.T, f *goneFixture) {
+			f.readErr[second] = errors.New("i/o timeout")
+		}},
+		"a pod of the set only restarts": {
+			extra: redisservice.SentinelReplicaState{Host: "10.0.0.12", Down: true, DownFor: time.Hour},
+			change: func(t *testing.T, f *goneFixture) {
+				t.Helper()
+				f.pods[2].Status.Conditions[0].Status = corev1.ConditionFalse
+				require.NoError(t, f.k8s.Tracker().Update(schema.GroupVersionResource{Version: "v1", Resource: "pods"}, f.pods[2], "default"))
+			},
+		},
+		"a pod of the set is still missing": {extra: down(time.Hour), change: func(t *testing.T, f *goneFixture) {
+			t.Helper()
+			require.NoError(t, f.k8s.Tracker().Delete(schema.GroupVersionResource{Version: "v1", Resource: "pods"}, "default", f.pods[2].Name))
+		}},
+		"the new pod is not tracked yet": {extra: down(time.Hour), change: func(_ *testing.T, f *goneFixture) {
+			f.states[second] = []redisservice.SentinelReplicaState{{Host: "10.0.0.11"}, down(time.Hour)}
+		}},
+		"the pods cannot be listed": {extra: down(time.Hour), wantErr: true, change: func(_ *testing.T, f *goneFixture) {
+			f.k8s.PrependReactor("list", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, errors.New("apiserver timeout")
+			})
+		}},
+		"other namespaces may not be listed": {
+			extra: redisservice.SentinelReplicaState{Host: goneHost},
+			change: func(t *testing.T, f *goneFixture) {
+				t.Helper()
+				f.addPod(t, "other", map[string]string{"redis_setup_type": "replication"})
+				f.k8s.PrependReactor("list", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+					if a.GetNamespace() != "" {
+						return false, nil, nil
+					}
+					return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", nil)
+				})
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newGoneFixture(t, tc.extra)
+			if tc.change != nil {
+				tc.change(t, f)
+			}
+			err := f.check()
+			require.Equal(t, tc.wantErr, err != nil, "%v", err)
+			require.Empty(t, f.resets)
+		})
+	}
+}

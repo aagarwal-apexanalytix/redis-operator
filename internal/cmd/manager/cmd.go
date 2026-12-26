@@ -128,6 +128,7 @@ func runManager(opts *managerOptions) error {
 	rediscli.SetLogger(newGoRedisLogger(logger.WithName("go-redis")))
 
 	monitoring.RegisterRedisReplicationMetrics()
+	monitoring.RegisterRedisSentinelMetrics()
 	monitoring.RegisterRedisClusterMetrics()
 
 	setupLog.Info("setting up v1beta2 scheme")
@@ -279,6 +280,7 @@ func setupControllers(mgr ctrl.Manager, k8sClient kubernetes.Interface, maxConcu
 		Healer:             healer,
 		K8sClient:          k8sClient,
 		ReplicationWatcher: intctrlutil.NewResourceWatcher(),
+		Recorder:           mgr.GetEventRecorderFor("redissentinel-controller"),
 	}).SetupWithManager(mgr, controller.Options{MaxConcurrentReconciles: maxConcurrentReconciles}); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "RedisSentinel")
 		return err

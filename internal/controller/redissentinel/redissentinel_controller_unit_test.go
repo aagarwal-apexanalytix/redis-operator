@@ -169,6 +169,9 @@ func (f *fakeChecker) GetReplicationKeyCounts(context.Context, *rrvb2.RedisRepli
 }
 
 type fakeHealer struct {
+	forgets                      int
+	forgetErr                    error
+	connected                    []string
 	sets, resets                 int
 	monitorErr, setErr, resetErr error
 	monitoredMasters             []string
@@ -187,6 +190,11 @@ func (f *fakeHealer) SentinelSet(context.Context, *rsvb2.RedisSentinel, string) 
 func (f *fakeHealer) SentinelReset(context.Context, *rsvb2.RedisSentinel, *rrvb2.RedisReplication) error {
 	f.resets++
 	return f.resetErr
+}
+
+func (f *fakeHealer) SentinelForgetGoneReplicas(context.Context, *rsvb2.RedisSentinel, *rrvb2.RedisReplication) ([]string, error) {
+	f.forgets++
+	return f.connected, f.forgetErr
 }
 
 func (f *fakeHealer) UpdateRedisRoleLabel(context.Context, string, map[string]string, *commonapi.ExistingPasswordSecret, *commonapi.TLSConfig, string) error {
