@@ -32,6 +32,17 @@ type Checker interface {
 type checker struct {
 	redis redis.Client
 	k8s   kubernetes.Interface
+	// masters (FORK) are those of the healer, so that both judge a set by the same history.
+	masters *masterRecords
+}
+
+// NewCheckerFor (FORK) returns the checker that belongs to the healer.
+func NewCheckerFor(owner Healer, clientset kubernetes.Interface) Checker {
+	c := &checker{k8s: clientset, redis: redis.NewClient(), masters: &masterRecords{}}
+	if h, ok := owner.(*healer); ok {
+		c.masters = &h.masters
+	}
+	return c
 }
 
 func NewChecker(clientset kubernetes.Interface) Checker {
@@ -40,7 +51,7 @@ func NewChecker(clientset kubernetes.Interface) Checker {
 
 // NewCheckerWithRedisClient uses the supplied client for Redis and Sentinel probes.
 func NewCheckerWithRedisClient(k8s kubernetes.Interface, client redis.Client) Checker {
-	return &checker{k8s: k8s, redis: client}
+	return &checker{k8s: k8s, redis: client, masters: &masterRecords{}}
 }
 
 func (c *checker) GetPassword(ctx context.Context, ns string, secret *commonapi.ExistingPasswordSecret) (string, error) {

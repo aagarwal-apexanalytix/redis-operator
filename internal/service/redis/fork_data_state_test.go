@@ -28,10 +28,12 @@ func TestParseDataState(t *testing.T) {
 	state, err = ParseDataState(info("role:slave", "master_host:10.0.0.10", "master_link_status:up", "# Keyspace"))
 	require.NoError(t, err)
 	require.Equal(t, "10.0.0.10", state.Upstream)
+	require.True(t, state.Linked)
 	require.Zero(t, state.Keys)
 	state, err = ParseDataState(info("role:slave", "master_host:10.0.0.10", "master_link_status:down", "# Keyspace"))
 	require.NoError(t, err)
-	require.Empty(t, state.Upstream)
+	require.Equal(t, "10.0.0.10", state.Upstream)
+	require.False(t, state.Linked)
 
 	_, err = ParseDataState(info("role:master"))
 	require.Error(t, err, "no keys must be a fact")

@@ -269,7 +269,7 @@ func setupControllers(mgr ctrl.Manager, k8sClient kubernetes.Interface, maxConcu
 		Client:      mgr.GetClient(),
 		K8sClient:   k8sClient,
 		Healer:      healer,
-		Checker:     redis.NewChecker(k8sClient),
+		Checker:     redis.NewCheckerFor(healer, k8sClient),
 		StatefulSet: k8sutils.NewStatefulSetService(k8sClient),
 	}).SetupWithManager(mgr, controller.Options{MaxConcurrentReconciles: maxConcurrentReconciles}); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "RedisReplication")
@@ -277,7 +277,7 @@ func setupControllers(mgr ctrl.Manager, k8sClient kubernetes.Interface, maxConcu
 	}
 	if err := (&redissentinelcontroller.RedisSentinelReconciler{
 		Client:             mgr.GetClient(),
-		Checker:            redis.NewChecker(k8sClient),
+		Checker:            redis.NewCheckerFor(healer, k8sClient),
 		Healer:             healer,
 		K8sClient:          k8sClient,
 		ReplicationWatcher: intctrlutil.NewResourceWatcher(),

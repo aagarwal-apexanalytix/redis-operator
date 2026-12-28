@@ -37,13 +37,10 @@ type PodState struct {
 	redis.DataState
 	// Read is false when the pod does not answer or its keys do not count.
 	Read bool
-	// Foreign is set when it follows an address that is not known to belong to the set.
-	Foreign bool
 }
 
-// ReadSet asks all pods at once. More hosts than those of the pods can belong to the set: the address that a
-// lost master had. A replica that follows any other address may hold the data of another set.
-func ReadSet(ctx context.Context, k8s kubernetes.Interface, client redis.Client, rr *rrvb2.RedisReplication, pods []corev1.Pod, own ...string) ([]PodState, error) {
+// readSet asks all pods at once. The keys of a replica that may hold the data of another set do not count.
+func (r *masterRecords) readSet(ctx context.Context, k8s kubernetes.Interface, client redis.Client, rr *rrvb2.RedisReplication, pods []corev1.Pod) ([]PodState, error) {
 	ctx, cancel := context.WithTimeout(ctx, lookLimit)
 	defer cancel()
 	password, err := GetPassword(ctx, k8s, rr.Namespace, rr.Spec.KubernetesConfig.ExistingPasswordSecret)
@@ -74,10 +71,12 @@ func ReadSet(ctx context.Context, k8s kubernetes.Interface, client redis.Client,
 			log.FromContext(ctx).Info("Could not read the data state of a pod", "pod", states[i].Pod.Name, "error", answer.err.Error())
 			continue
 		}
-		data := answer.value
-		states[i].DataState = data
-		states[i].Foreign = isForeign(data.Upstream, members, own)
-		states[i].Read = !data.Busy && !states[i].Foreign
+		states[i].DataState = answer.value
+		states[i].Read = !answer.value.Busy
+	}
+	known := r.history(rr, states)
+	for i := range states {
+		states[i].Read = states[i].Read && hasOwnData(states[i].DataState, members, known)
 	}
 	return append(states, unseenVolumes(rr, missing)...), nil
 }
@@ -103,15 +102,12 @@ func unseenVolumes(rr *rrvb2.RedisReplication, missing []corev1.Pod) (states []P
 	return states
 }
 
-func isForeign(upstream string, members k8sutils.RedisReplicationMembers, own []string) bool {
-	return upstream != "" && members.PodOf(upstream) == "" && !slices.Contains(own, upstream)
-}
-
-// readSet is ReadSet that also knows a replica whose link to the address of the lost master looks up for a while:
-// it has the history that the own master had. The address alone proves nothing, another set can have it by now.
-func (h *healer) readSet(ctx context.Context, rr *rrvb2.RedisReplication, pods []corev1.Pod, own ...string) ([]PodState, error) {
-	states, err := ReadSet(ctx, h.k8s, h.redis, rr, pods, own...)
-	h.masters.change(rr.Namespace+"/"+rr.Name, func(record *masterRecord) {
+// history returns the replication ids of the last master of the set that was read with data.
+func (r *masterRecords) history(rr *rrvb2.RedisReplication, states []PodState) (known []string) {
+	if r == nil {
+		return nil
+	}
+	r.change(rr.Namespace+"/"+rr.Name, func(record *masterRecord) {
 		var ids []string
 		for _, state := range states {
 			if state.Read && state.Master && state.Keys > 0 {
@@ -121,13 +117,22 @@ func (h *healer) readSet(ctx context.Context, rr *rrvb2.RedisReplication, pods [
 		if len(ids) > 0 {
 			record.ids = ids
 		}
-		for i, state := range states {
-			if state.Foreign && !state.Busy && shareHistory(state.IDs, record.ids) {
-				states[i].Foreign, states[i].Read = false, true
-			}
-		}
+		known = record.ids
 	})
-	return states, err
+	return known
+}
+
+// hasOwnData tells whether the data of a pod is that of the set. A replica that follows an address of no pod of
+// the set must have the history of its master: the address can be that of the lost master, and another set can have
+// it by now. A full copy leaves only the id of its source. Before a master was read, a link that is up is refused.
+func hasOwnData(data redis.DataState, members k8sutils.RedisReplicationMembers, known []string) bool {
+	if data.Upstream == "" || members.PodOf(data.Upstream) != "" {
+		return true
+	}
+	if len(known) == 0 {
+		return !data.Linked
+	}
+	return shareHistory(data.IDs, known)
 }
 
 func shareHistory(a, b []string) bool {
@@ -257,7 +262,7 @@ func (h *healer) forceFailover(ctx context.Context, req failoverRequest) (runnin
 		return view.running, nil
 	}
 	master := view.host
-	states, err := h.readSet(ctx, req.rr, req.pods, master)
+	states, err := h.masters.readSet(ctx, h.k8s, h.redis, req.rr, req.pods)
 	if err != nil {
 		return false, err
 	}
@@ -367,7 +372,7 @@ func (h *healer) WatchMaster(ctx context.Context, rr *rrvb2.RedisReplication, vo
 	if view.host == "" {
 		return 0, false, nil
 	}
-	states, err := h.readSet(ctx, rr, pods, view.host)
+	states, err := h.masters.readSet(ctx, h.k8s, h.redis, rr, pods)
 	if err != nil {
 		return 0, false, err
 	}

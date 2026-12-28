@@ -33,6 +33,7 @@ import (
 // master, otherwise it undoes the failover with SLAVEOF.
 func failoverInProgressReconciler(gotMaster *string) *Reconciler {
 	return &Reconciler{
+		Healer:                   &fakeHealer{},
 		Client:                   emptyCtrlClient(),
 		StatefulSet:              &fakeStatefulSetService{},
 		K8sClient:                fake.NewSimpleClientset(newRunningPodForTest("default", pod0, "10.0.0.10", nil, true), newRunningPodForTest("default", pod2, "10.0.0.12", nil, true)),

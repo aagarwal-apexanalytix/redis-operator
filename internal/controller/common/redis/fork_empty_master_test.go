@@ -85,7 +85,7 @@ var lostAfterReset = []struct {
 		f.data["10.0.0.12"] = redisservice.DataState{Keys: 500, Busy: true}
 	}},
 	{name: "a replica that follows another set could be chosen", setup: func(f *goneFixture) {
-		f.data["10.0.0.12"] = redisservice.DataState{Keys: 500, Upstream: "10.0.0.50"}
+		f.data["10.0.0.12"] = redisservice.DataState{Keys: 500, Upstream: "10.0.0.50", Linked: true}
 	}},
 }
 
@@ -346,6 +346,12 @@ var emptyMasterCases = []struct {
 		c.infoByHost[backIP] = infoOfReplica("b", 5, "master_replid2:a\r\n")
 		pods[0].Labels = map[string]string{"app": "example-replication"}
 	}},
+	{name: "the same with storage: a master that loads its file has a second id too", named: backIP, unread: []string{holderPod}, setup: func(c *fakeRedisClient, rr *rrvb2.RedisReplication, pods []*corev1.Pod) {
+		c.keyCountByHost, c.errByHost = nil, map[string]error{holderIP: errors.New("i/o timeout")}
+		c.infoByHost[backIP] = infoOfReplica("b", 5, "master_replid2:a\r\n")
+		pods[0].Labels = map[string]string{"app": "example-replication"}
+		rr.Spec.Storage = &commonapi.Storage{}
+	}},
 	{name: "promoted without keys, a pod that can be read has data", named: backIP, promote: otherPod, others: []string{holderPod}, holders: []string{holderPod, otherPod}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
 		c.infoByHost[backIP] = infoOfReplica("b", 5, "master_replid2:a\r\n")
 	}},
@@ -413,34 +419,55 @@ func TestMissingPodWithStorageCanHoldData(t *testing.T) {
 	require.Equal(t, []string{"example-replication-2"}, got.Unread)
 }
 
-// The link of a replica to the old address of the lost master looks up for a while.
-func TestReplicaWithTheHistoryOfTheLostMaster(t *testing.T) {
-	const master, holder = "10.0.0.10", "10.0.0.11"
-	for id, promote := range map[string]string{"a": "example-replication-1", "c": ""} {
-		t.Run("follows with history "+id, func(t *testing.T) {
-			rr, objects := newReplicationFixture(master, holder)
+// The master is back without data at a new address and another set can have the old one: 10.0.9.9.
+func TestReplicaOfAnUnknownAddressNeedsTheHistoryOfTheLostMaster(t *testing.T) {
+	const own, foreign = "master_replid:a\r\n", "master_replid:c\r\n"
+	for _, tc := range []struct {
+		name, history, link, named string
+		restarted                  bool // the operator, so it has read no master with data
+		promote                    string
+	}{
+		{name: "own history, link up", history: own, link: "up", named: backIP, promote: holderPod},
+		{name: "own history, link down", history: own, link: "down", named: backIP, promote: holderPod},
+		{name: "foreign history, link up", history: foreign, link: "up", named: backIP},
+		{name: "foreign history, the Sentinels name that address", history: foreign, link: "up", named: "10.0.9.9"},
+		{name: "foreign copy, the link was lost after it", history: foreign, link: "down", named: backIP},
+		{name: "operator restarted, link up", history: own, link: "up", named: backIP, restarted: true},
+		{name: "operator restarted, link down", history: own, link: "down", named: backIP, restarted: true, promote: holderPod},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rr, objects := newReplicationFixture(backIP, holderIP)
 			rr.Spec.Size = ptr.To(int32(2))
 			client := &fakeRedisClient{
-				isMasterByHost: map[string]bool{master: true},
-				keyCountByHost: map[string]int64{master: 500, holder: 500},
-				infoByHost:     map[string]string{master: "master_replid:a\r\n", holder: "master_replid:a\r\n"},
+				isMasterByHost: map[string]bool{backIP: true},
+				keyCountByHost: map[string]int64{backIP: 500, holderIP: 500},
+				infoByHost:     map[string]string{backIP: own, holderIP: own},
 			}
 			h := &healer{redis: client, k8s: k8sfake.NewSimpleClientset(objects...)}
-			got, err := h.RefuseEmptyMaster(t.Context(), rr, master)
-			require.NoError(t, err)
-			require.Nil(t, got)
-			// Back without data at a new address; another set can have the old one.
-			client.keyCountByHost[master] = 0
-			client.infoByHost[master] = "master_replid:b\r\n"
-			client.infoByHost[holder] = "master_replid:" + id + "\r\nmaster_host:10.0.9.9\r\nmaster_link_status:up\r\n"
+			if !tc.restarted {
+				got, err := h.RefuseEmptyMaster(t.Context(), rr, backIP)
+				require.NoError(t, err)
+				require.Nil(t, got)
+			}
+			client.keyCountByHost[backIP] = 0
+			client.infoByHost[backIP] = "master_replid:b\r\n"
+			client.infoByHost[holderIP] = tc.history + "master_host:10.0.9.9\r\nmaster_link_status:" + tc.link + "\r\n"
 			for range 2 {
-				got, err = h.RefuseEmptyMaster(t.Context(), rr, master)
+				got, err := h.RefuseEmptyMaster(t.Context(), rr, tc.named)
 				require.NoError(t, err)
 				require.NotNil(t, got)
-				require.Equal(t, promote, got.Promote)
+				require.Equal(t, tc.promote, got.Promote)
 			}
 		})
 	}
+}
+
+// Both controllers must judge a set by the same history.
+func TestCheckerSharesTheHistoryOfTheHealer(t *testing.T) {
+	h := &healer{}
+	c, ok := NewCheckerFor(h, k8sfake.NewSimpleClientset()).(*checker)
+	require.True(t, ok)
+	require.Same(t, &h.masters, c.masters)
 }
 
 // A replica that follows the name of a pod whose object is gone follows no other set.
@@ -450,7 +477,7 @@ func TestReplicaOfAPodThatDoesNotExistNow(t *testing.T) {
 	client := &fakeRedisClient{infoByHost: map[string]string{
 		"10.0.0.11": "master_host:" + podHostname("default", "example-replication-2") + "\r\nmaster_link_status:up\r\n",
 	}}
-	states, err := ReadSet(t.Context(), k8sfake.NewSimpleClientset(objects...), client, rr, []corev1.Pod{*objects[1].(*corev1.Pod), *objects[2].(*corev1.Pod)})
+	states, err := (&masterRecords{}).readSet(t.Context(), k8sfake.NewSimpleClientset(objects...), client, rr, []corev1.Pod{*objects[1].(*corev1.Pod), *objects[2].(*corev1.Pod)})
 	require.NoError(t, err)
 	require.Len(t, states, 2)
 	require.True(t, states[1].Read)

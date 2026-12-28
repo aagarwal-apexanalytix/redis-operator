@@ -13,8 +13,9 @@ type DataState struct {
 	Keys   int64
 	// Busy is set while the keys do not count: the server loads them or takes a full copy.
 	Busy bool
-	// Upstream is the master of a replica whose link is up, "" otherwise.
+	// Upstream is the master of a replica, Linked whether the link to it is up.
 	Upstream string
+	Linked   bool
 	// IDs are the replication ids. Offsets of servers without a common one cannot be compared.
 	IDs    []string
 	Offset int64
@@ -56,8 +57,8 @@ func ParseDataState(info string) (DataState, error) {
 		Busy:     fields["loading"] == "1" || fields["async_loading"] == "1" || fields["master_sync_in_progress"] == "1",
 		Attached: AttachedReplicaHosts(before),
 	}
-	if !state.Master && fields["master_link_status"] == "up" {
-		state.Upstream = NormalizeHost(fields["master_host"])
+	if !state.Master {
+		state.Upstream, state.Linked = NormalizeHost(fields["master_host"]), fields["master_link_status"] == "up"
 	}
 	for _, id := range []string{fields["master_replid"], fields["master_replid2"]} {
 		if strings.Trim(id, "0") != "" {

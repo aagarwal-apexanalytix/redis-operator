@@ -13,6 +13,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
@@ -83,7 +84,9 @@ func TestReplaceEmptyMaster(t *testing.T) {
 				*now = now.Add(emptyMasterLook)
 			}
 			require.Equal(t, []string{"master " + holderPod, holderPod, backPod, otherPod}, *linked)
-			require.Equal(t, holderPod, instance.Status.MasterNode)
+			stored := &rrvb2.RedisReplication{}
+			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(instance), stored))
+			require.Equal(t, holderPod, stored.Status.MasterNode)
 		})
 	}
 	t.Run("another pod between the looks", func(t *testing.T) {

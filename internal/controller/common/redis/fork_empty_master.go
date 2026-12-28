@@ -34,8 +34,9 @@ func (e *EmptyMasterError) Error() string {
 //
 // When no pod that can be read has data, only a pod that is not the published master is refused: a set that is
 // really empty must not lose its master because the node of a replica is gone. Nor one that was promoted because
-// the node of the master is gone: it has a second replication id, a pod that is back without data has one.
-func JudgeMaster(name string, states []PodState) *EmptyMasterError {
+// the node of the master is gone: it has a second replication id, a pod that is back without data has one. With
+// storage that proves nothing, a master that loads its file has two as well.
+func JudgeMaster(name string, states []PodState, storage bool) *EmptyMasterError {
 	at := slices.IndexFunc(states, func(state PodState) bool { return state.Pod.Name == name })
 	if at < 0 || !states[at].Read || states[at].Keys > 0 {
 		return nil
@@ -43,7 +44,8 @@ func JudgeMaster(name string, states []PodState) *EmptyMasterError {
 	master, refused := states[at], &EmptyMasterError{Master: name}
 	refused.Holders, refused.Unread = dataElsewhere(&master, states)
 	published := master.Pod.Labels[common.RedisRoleLabelKey] == common.RedisRoleLabelMaster
-	if len(refused.Holders) == 0 && (published || len(master.IDs) > 1 || len(refused.Unread) == 0) {
+	promoted := len(master.IDs) > 1 && !storage
+	if len(refused.Holders) == 0 && (published || promoted || len(refused.Unread) == 0) {
 		return nil
 	}
 	return refused
@@ -90,7 +92,7 @@ func (h *healer) RefuseEmptyMaster(ctx context.Context, rr *rrvb2.RedisReplicati
 	if err != nil {
 		return nil, err
 	}
-	states, err := h.readSet(ctx, rr, pods, named)
+	states, err := h.masters.readSet(ctx, h.k8s, h.redis, rr, pods)
 	if err != nil {
 		return nil, err
 	}
@@ -98,7 +100,7 @@ func (h *healer) RefuseEmptyMaster(ctx context.Context, rr *rrvb2.RedisReplicati
 	if master == nil {
 		return nil, nil
 	}
-	refused := JudgeMaster(master.Pod.Name, states)
+	refused := JudgeMaster(master.Pod.Name, states, rr.Spec.Storage != nil)
 	if refused == nil {
 		return nil, nil
 	}
@@ -189,11 +191,11 @@ func (h *healer) HoldFailovers(rr *rrvb2.RedisReplication) (free bool) {
 // unlessRefused returns the pod, or none when it is empty and another one can hold the data. The Sentinels
 // then stay as they are: the RedisReplication controller promotes a pod that has the data.
 func (c *checker) unlessRefused(ctx context.Context, rr *rrvb2.RedisReplication, pods []corev1.Pod, pod corev1.Pod) (corev1.Pod, error) {
-	states, err := ReadSet(ctx, c.k8s, c.redis, rr, pods)
+	states, err := c.masters.readSet(ctx, c.k8s, c.redis, rr, pods)
 	if err != nil {
 		return corev1.Pod{}, err
 	}
-	if refused := JudgeMaster(pod.Name, states); refused != nil {
+	if refused := JudgeMaster(pod.Name, states, rr.Spec.Storage != nil); refused != nil {
 		log.FromContext(ctx).Info("Not pointing the Sentinels at an empty master", "reason", refused.Error())
 		return corev1.Pod{}, nil
 	}
