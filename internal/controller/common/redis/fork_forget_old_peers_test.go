@@ -17,7 +17,10 @@ const oldPeer = "10.0.1.99"
 
 func newPeerFixture(t *testing.T, peer redisservice.SentinelReplicaState) *goneFixture {
 	t.Helper()
-	f := newGoneFixture(t, redisservice.SentinelReplicaState{Host: "10.0.0.12"})
+	f := newGoneFixture(t, down(0))
+	for _, host := range goneSentinels {
+		f.states[host] = liveReplicas()
+	}
 	for _, host := range goneSentinels {
 		f.peers[host] = append(f.peers[host], peer)
 	}

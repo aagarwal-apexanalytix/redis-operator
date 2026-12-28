@@ -264,7 +264,7 @@ func TestLookOftenForANewMixUpAfterAFailedRound(t *testing.T) {
 	listed := m.states
 	m.states = map[string][]redisservice.SentinelReplicaState{}
 	for _, host := range goneSentinels {
-		m.states[host] = liveReplicas(redisservice.SentinelReplicaState{Host: "10.0.0.12"})
+		m.states[host] = liveReplicas()
 	}
 	m.clock = m.clock.Add(40 * time.Minute)
 	require.NoError(t, m.check())

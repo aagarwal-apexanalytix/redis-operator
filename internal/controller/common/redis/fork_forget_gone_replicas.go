@@ -29,6 +29,8 @@ const (
 	helloWait = 10 * time.Second
 	// peerKeyPrefix keeps the record of a Sentinel address apart from that of a replica with the same one.
 	peerKeyPrefix = "peer/"
+	// twiceKeyPrefix does the same for a pod of the set, whose other records are dropped on every pass.
+	twiceKeyPrefix = "twice/"
 )
 
 type sentinelView struct {
@@ -51,6 +53,10 @@ type sentinelView struct {
 //
 // The same goes for the address of a Sentinel that is gone: it still counts for the majority that a failover
 // needs. While a pod of either set is missing, such an address stays.
+//
+// A pod of the set that a Sentinel lists twice is handled like an address that is down. When such a pod is
+// promoted, Sentinel marks only one of the entries and tells the other one, so the same pod, to replicate
+// from itself.
 //
 // It returns the entries that need a person: they answer, do not belong to the set and cannot be removed
 // now, or the resets did not remove them. The result is nil when the entries were not checked, and empty
@@ -102,7 +108,7 @@ func (h *healer) forgetDown(ctx context.Context, rs *rsvb2.RedisSentinel, pods [
 		if slices.Contains(stale.held, entry.host) || !h.mayForget(rs, entry) {
 			continue
 		}
-		log.FromContext(ctx).Info("WARNING: resetting a Sentinel that lists an entry that no longer belongs to this set", "sentinel", entry.view.pod, "entry", entry.host, "isSentinel", entry.peer)
+		log.FromContext(ctx).Info("WARNING: resetting a Sentinel that lists an entry that no longer belongs to this set", "sentinel", entry.view.pod, "entry", entry.host, "isSentinel", entry.peer, "listedTwice", entry.twice)
 		if err := h.resetOne(ctx, rs, pods, entry.view); err != nil {
 			h.forgotten.Delete(forgetKey(rs, entry))
 			return err
@@ -128,13 +134,14 @@ func (h *healer) resetOne(ctx context.Context, rs *rsvb2.RedisSentinel, pods []c
 }
 
 type staleEntry struct {
-	view sentinelView
-	host string
-	peer bool // another Sentinel, not a replica
+	view  sentinelView
+	host  string // the name of the pod when twice is set
+	peer  bool   // another Sentinel, not a replica
+	twice bool   // a pod of the set with more than one entry
 }
 
 type staleSet struct {
-	down    []staleEntry // for at least goneReplicaGrace
+	down    []staleEntry // for at least goneReplicaGrace, and pods of the set that are listed twice
 	foreign []staleEntry // running caches of another set, on every Sentinel that lists them
 	// held are the hosts of running caches of another set that must wait: they are connected to the master
 	// of this set, which would report them again after a reset, or a replica of this set is not.
@@ -156,6 +163,9 @@ func (h *healer) staleEntries(ctx context.Context, pods []corev1.Pod, views []se
 			}
 			stale.add(staleEntry{view: view, host: replica.Host}, replica, foreign[replica.Host], pods)
 		}
+		for _, pod := range listedTwice(pods, view.replicas) {
+			stale.down = append(stale.down, staleEntry{view: view, host: pod, twice: true})
+		}
 		for _, host := range view.oldPeers {
 			stale.down = append(stale.down, staleEntry{view: view, host: host, peer: true})
 		}
@@ -165,6 +175,20 @@ func (h *healer) staleEntries(ctx context.Context, pods []corev1.Pod, views []se
 		log.FromContext(ctx).Info("WARNING: Sentinels that are not of this set still say hello to it", "entries", slices.Compact(talking))
 	}
 	return stale, nil
+}
+
+// listedTwice returns the names of the pods that have more than one entry.
+func listedTwice(pods []corev1.Pod, replicas []redis.SentinelReplicaState) (names []string) {
+	entries := map[string]int{}
+	for _, replica := range replicas {
+		if pod := podWithHost(pods, replica.Host); pod != nil {
+			entries[pod.Name]++
+			if entries[pod.Name] == 2 {
+				names = append(names, pod.Name)
+			}
+		}
+	}
+	return names
 }
 
 // foreignHosts tells for every running replica that is no pod of the set whether another set has it.
@@ -217,8 +241,11 @@ func (s *staleSet) holdForeign(match func(host string) bool) {
 
 func forgetKey(rs *rsvb2.RedisSentinel, entry staleEntry) string {
 	host := entry.host
-	if entry.peer {
+	switch {
+	case entry.peer:
 		host = peerKeyPrefix + host
+	case entry.twice:
+		host = twiceKeyPrefix + host
 	}
 	return rs.Namespace + "/" + entry.view.pod + "/" + host
 }

@@ -400,3 +400,52 @@ func TestForgetGoneReplicasChangesNothing(t *testing.T) {
 		})
 	}
 }
+
+// After a failover a Sentinel can have two entries for the former master: one that it made while the name did
+// not resolve, and one by the address that the new master reports.
+func TestForgetPodOfTheSetListedTwice(t *testing.T) {
+	for _, byName := range []bool{false, true} {
+		t.Run(fmt.Sprintf("by name %t", byName), func(t *testing.T) {
+			second := "10.0.0.11"
+			f := newGoneFixture(t, redisservice.SentinelReplicaState{Host: second})
+			if byName {
+				second = podHostname("default", f.pods[1].Name)
+				for _, host := range goneSentinels {
+					f.states[host] = liveReplicas(redisservice.SentinelReplicaState{Host: second})
+				}
+			}
+			require.NoError(t, f.check())
+			require.Equal(t, goneSentinels[:1], f.resets, "one Sentinel per pass")
+			require.Empty(t, f.connected, "nothing for a person to do")
+
+			// Not while the first one does not track every pod again.
+			f.states[goneSentinels[0]] = nil
+			require.NoError(t, f.check())
+			require.Len(t, f.resets, 1)
+
+			// It stays listed: every Sentinel is reset once and no more in this time.
+			f.states[goneSentinels[0]] = liveReplicas(redisservice.SentinelReplicaState{Host: second})
+			for range 5 {
+				require.NoError(t, f.check())
+			}
+			require.Equal(t, goneSentinels, f.resets)
+			f.clock = f.clock.Add(forgetAgainAfter)
+			require.NoError(t, f.check())
+			require.Len(t, f.resets, 4)
+
+			for _, host := range goneSentinels {
+				f.states[host] = liveReplicas()
+			}
+			f.clock = f.clock.Add(forgetAgainAfter)
+			require.NoError(t, f.check())
+			require.Len(t, f.resets, 4)
+		})
+	}
+}
+
+func TestKeepPodListedTwiceDuringAFailover(t *testing.T) {
+	f := newGoneFixture(t, redisservice.SentinelReplicaState{Host: "10.0.0.11"})
+	f.masters[goneSentinels[2]]["flags"] = "master,failover_in_progress"
+	require.NoError(t, f.check())
+	require.Empty(t, f.resets)
+}
