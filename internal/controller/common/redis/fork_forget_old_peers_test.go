@@ -49,6 +49,7 @@ func TestLeaveOtherSentinelsAlone(t *testing.T) {
 		"silent for a short time": {Host: oldPeer, Down: true, Silent: goneReplicaGrace - time.Second},
 		"unknown time":            {Host: oldPeer, Silent: -1},
 		"says hello":              {Host: oldPeer, Silent: time.Second},
+		"just replaced":           {Host: oldPeer, Silent: 25 * time.Second},
 		"own pod":                 {Host: goneSentinels[0], Silent: time.Hour},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -57,7 +58,11 @@ func TestLeaveOtherSentinelsAlone(t *testing.T) {
 			f.ctx = log.IntoContext(t.Context(), funcr.New(func(_, args string) { lines = append(lines, args) }, funcr.Options{}))
 			require.NoError(t, f.check())
 			require.Empty(t, f.resets)
-			require.Equal(t, name == "says hello", strings.Contains(strings.Join(lines, "\n"), "lists a Sentinel that is not one of this set"))
+			want := 0
+			if name == "says hello" {
+				want = 1
+			}
+			require.Equal(t, want, strings.Count(strings.Join(lines, "\n"), "Sentinels that are not of this set"), "one line for all Sentinels")
 		})
 	}
 }

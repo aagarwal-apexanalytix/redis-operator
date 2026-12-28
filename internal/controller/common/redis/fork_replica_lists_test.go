@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -93,6 +94,24 @@ func TestReadTheReplicaListsOfAQuorum(t *testing.T) {
 	}
 }
 
+// The quorum is the one of all Sentinels, not of those that name the master.
+func TestReadTheReplicaListsWithFiveSentinels(t *testing.T) {
+	c := &listClient{masters: map[string]map[string]string{}, listErr: map[string]error{}}
+	hosts := append(slices.Clone(sentinelIPs), "10.0.1.13", "10.0.1.14")
+	for i, host := range hosts {
+		c.masters[host] = epochReport(cacheIP0, "5", "master")
+		if i > 2 {
+			c.masters[host] = epochReport(cacheIP2, "4", "master")
+		}
+	}
+	obs, err := c.observe(t, t.Context(), hosts...)
+	require.NoError(t, err)
+	require.Equal(t, cacheIP0, obs.ElectedHost)
+	c.listErr[hosts[0]] = errors.New("NOPERM")
+	_, err = c.observe(t, t.Context(), hosts...)
+	require.ErrorIs(t, err, ErrSentinelUnconverged)
+}
+
 func TestReadTheReplicaListOfTheOnlyElector(t *testing.T) {
 	t.Run("only one names a pod that exists", func(t *testing.T) {
 		c := &listClient{masters: map[string]map[string]string{}, listErr: map[string]error{}}
@@ -120,9 +139,12 @@ func TestReadTheReplicaListOfTheOnlyElector(t *testing.T) {
 	})
 }
 
-func (c *listClient) observe(t *testing.T, ctx context.Context) (SentinelObservation, error) { //nolint:revive // the test comes first
+func (c *listClient) observe(t *testing.T, ctx context.Context, hosts ...string) (SentinelObservation, error) { //nolint:revive // the test comes first
 	t.Helper()
-	rs, _, objects := newSentinelFixture(sentinelIPs...)
+	if hosts == nil {
+		hosts = sentinelIPs
+	}
+	rs, _, objects := newSentinelFixture(hosts...)
 	voters, err := StandaloneSentinelVoters(t.Context(), k8sfake.NewSimpleClientset(objects...), rs)
 	require.NoError(t, err)
 	voters.ExpectedCandidates = 3

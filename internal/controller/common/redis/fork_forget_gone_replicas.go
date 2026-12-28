@@ -25,6 +25,8 @@ const (
 	goneReplicaGrace = 60 * time.Second
 	// forgetAgainAfter keeps a Sentinel that lists the same entry again from being reset on every pass.
 	forgetAgainAfter = time.Hour
+	// helloWait is some times the 2 s after which a running Sentinel says hello again.
+	helloWait = 10 * time.Second
 	// peerKeyPrefix keeps the record of a Sentinel address apart from that of a replica with the same one.
 	peerKeyPrefix = "peer/"
 )
@@ -34,7 +36,8 @@ type sentinelView struct {
 	pod      string
 	master   string // the name of the master pod
 	replicas []redis.SentinelReplicaState
-	oldPeers []string // the hosts of other Sentinels that it lists and that are gone, see oldPeersOf
+	oldPeers []string // the hosts of other Sentinels that it lists and that are gone, see otherPeers
+	talking  []string // the same for those that still say hello
 }
 
 // SentinelForgetGoneReplicas (FORK) removes entries that no longer belong to the set. Sentinel never
@@ -144,7 +147,9 @@ func (h *healer) staleEntries(ctx context.Context, pods []corev1.Pod, views []se
 	if err != nil {
 		return staleSet{}, err
 	}
+	var talking []string
 	for _, view := range views {
+		talking = append(talking, view.talking...)
 		for _, replica := range view.replicas {
 			if podWithHost(pods, replica.Host) != nil {
 				continue
@@ -154,6 +159,10 @@ func (h *healer) staleEntries(ctx context.Context, pods []corev1.Pod, views []se
 		for _, host := range view.oldPeers {
 			stale.down = append(stale.down, staleEntry{view: view, host: host, peer: true})
 		}
+	}
+	if len(talking) > 0 {
+		slices.Sort(talking)
+		log.FromContext(ctx).Info("WARNING: Sentinels that are not of this set still say hello to it", "entries", slices.Compact(talking))
 	}
 	return stale, nil
 }
@@ -302,9 +311,10 @@ func (h *healer) settledSentinels(ctx context.Context, rs *rsvb2.RedisSentinel, 
 				unsettled = "a Sentinel does not track every pod of the set"
 			}
 		}
+		old, talking := otherPeers(sentinels, peers)
 		views = append(views, sentinelView{
 			service: sentinel, pod: pod.Name, master: master.Name, replicas: replicas,
-			oldPeers: oldPeersOf(ctx, pod.Name, sentinels, peers),
+			oldPeers: old, talking: talking,
 		})
 		return nil
 	})
@@ -314,20 +324,21 @@ func (h *healer) settledSentinels(ctx context.Context, rs *rsvb2.RedisSentinel, 
 	return views, unsettled, err
 }
 
-// oldPeersOf returns the other Sentinels that are no pod of the set and sent no hello for goneReplicaGrace.
-// Down is not enough: a Sentinel of another set that has the address now answers, but it never votes here.
-// One that does say hello would be listed again after a reset, so it is only reported.
-func oldPeersOf(ctx context.Context, pod string, sentinels []corev1.Pod, peers []redis.SentinelReplicaState) (old []string) {
+// otherPeers returns the other Sentinels that are no pod of the set: those that sent no hello for
+// goneReplicaGrace, and those that sent one just now. Down is not enough for the first: a Sentinel of another
+// set that has the address now answers, but it never votes here. A reset does not help against the second,
+// which would be listed again, so they are only reported.
+func otherPeers(sentinels []corev1.Pod, peers []redis.SentinelReplicaState) (old, talking []string) {
 	for _, peer := range peers {
 		switch {
 		case peer.Silent < 0 || podWithHost(sentinels, peer.Host) != nil:
 		case peer.Silent >= goneReplicaGrace:
 			old = append(old, peer.Host)
-		case !peer.Down:
-			log.FromContext(ctx).Info("WARNING: a Sentinel lists a Sentinel that is not one of this set and still says hello", "sentinel", pod, "entry", peer.Host)
+		case peer.Silent < helloWait:
+			talking = append(talking, peer.Host)
 		}
 	}
-	return old
+	return old, talking
 }
 
 // managedElsewhere reports whether a Redis pod outside the set has the address. Other replicas that
