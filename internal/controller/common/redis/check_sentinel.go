@@ -241,10 +241,14 @@ func (voters *SentinelVoters) observeElection(ctx context.Context, client redis.
 	quorum := max(1, voters.ExpectedSize, probeable)/2 + 1
 	obs.quorum = quorum
 	obs.finishElection(votes, quorum)
+	voters.settleRetired(&obs, candidates, quorum)
+	return obs, obs.monitors(), ctx.Err()
+}
+
+func (voters *SentinelVoters) settleRetired(obs *SentinelObservation, candidates []corev1.Pod, quorum int) {
 	if voters.IgnoreRetiredVotes && allCandidatesAddressed(candidates, voters.ExpectedCandidates) {
 		obs.settleWithoutRetiredVotes(quorum)
 	}
-	return obs, obs.monitors(), ctx.Err()
 }
 
 // settleWithoutRetiredVotes (FORK) decides an election that cannot settle because Sentinels hold the
@@ -258,14 +262,7 @@ func (voters *SentinelVoters) observeElection(ctx context.Context, client redis.
 // It changes nothing while a failover runs, while a Sentinel cannot be read, and when a quorum exists
 // and all Sentinels agree, also on a retired address: upstream recovers from that (#2016).
 func (obs *SentinelObservation) settleWithoutRetiredVotes(quorum int) {
-	var living, retired []sentinelVote
-	for _, vote := range obs.votes {
-		if vote.retired {
-			retired = append(retired, vote)
-		} else {
-			living = append(living, vote)
-		}
-	}
+	living, retired := splitRetired(obs.votes)
 	obs.RetiredVotes = len(retired)
 	settled := obs.ElectedHost != "" && !obs.ElectionDisputed()
 	if len(retired) == 0 || obs.FailoverInProgress || obs.unobservedVoters || settled {
@@ -286,6 +283,18 @@ func (obs *SentinelObservation) settleWithoutRetiredVotes(quorum int) {
 	case obs.Monitored+obs.Uninitialized >= quorum:
 		obs.ElectedHost = obs.agreedHost
 	}
+}
+
+// splitRetired separates the votes for a pod that exists from those for the address of a pod that is gone.
+func splitRetired(votes []sentinelVote) (living, retired []sentinelVote) {
+	for _, vote := range votes {
+		if vote.retired {
+			retired = append(retired, vote)
+		} else {
+			living = append(living, vote)
+		}
+	}
+	return living, retired
 }
 
 func newestEpoch(votes []sentinelVote) uint64 {
