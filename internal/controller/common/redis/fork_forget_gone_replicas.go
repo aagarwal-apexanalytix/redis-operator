@@ -40,10 +40,10 @@ type sentinelView struct {
 // next call checks again, which is the check between two Sentinels. An address that now belongs to a
 // running cache of another set needs all Sentinels at once, see forgetForeign.
 //
-// It returns the entries that need a person: they answer, do not belong to the set and are connected to
-// its master, or the resets did not remove them. The result is nil when the entries were not checked, and
-// empty when they were and there is none. The second result asks for the next call soon: a cache of
-// another set is connected now, and only the time after its own operator took it back is of use.
+// It returns the entries that need a person: they answer, do not belong to the set and cannot be removed
+// now, or the resets did not remove them. The result is nil when the entries were not checked, and empty
+// when they were and there is none. The second result asks for the next call soon: a cache of another set
+// is connected now, and only the time after its own operator took it back is of use, or a reset failed.
 func (h *healer) SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) ([]string, bool, error) {
 	logger := log.FromContext(ctx)
 	pods, err := PodsOfStatefulSet(ctx, h.k8s, rr.Namespace, rr.RedisStatefulSet())
@@ -52,7 +52,7 @@ func (h *healer) SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.Redis
 	}
 	if !allReady(pods, int(rr.Spec.GetReplicationCounts("replication"))) {
 		logger.Info("Not checking the entries of the Sentinels: a pod of the set is missing or not ready", "statefulset", rr.RedisStatefulSet())
-		return nil, false, nil
+		return nil, h.mustRepeat(rs), nil
 	}
 	views, unsettled, err := h.settledSentinels(ctx, rs, pods)
 	if err != nil {
@@ -60,7 +60,7 @@ func (h *healer) SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.Redis
 	}
 	if unsettled != "" {
 		logger.Info("Not checking the entries of the Sentinels: they are not settled", "reason", unsettled)
-		return nil, false, nil
+		return nil, h.mustRepeat(rs), nil
 	}
 
 	stale, err := h.staleEntries(ctx, pods, views)
@@ -68,24 +68,24 @@ func (h *healer) SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.Redis
 		return nil, false, err
 	}
 	if err := h.dropAttached(ctx, rr, pods, views[0].master, &stale); err != nil {
-		if len(stale.connected) == 0 {
+		if len(stale.held) == 0 {
 			return nil, false, err
 		}
-		return stale.connected, false, err
+		return stale.held, false, err
 	}
 	gaveUp, reset, err := h.forgetForeign(ctx, rs, stale.foreign)
-	report := append(stale.connected, gaveUp...)
+	report := append(stale.held, gaveUp...)
 	if err != nil || reset {
-		return report, false, err
+		return report, err != nil, err
 	}
-	soon := slices.ContainsFunc(stale.connected, func(host string) bool { return h.huntForeign(rs, host) })
+	soon := slices.ContainsFunc(stale.held, func(host string) bool { return h.huntForeign(rs, host) })
 	return report, soon, h.forgetDown(ctx, rs, stale)
 }
 
 // forgetDown resets at most one Sentinel that lists an address that is down.
 func (h *healer) forgetDown(ctx context.Context, rs *rsvb2.RedisSentinel, stale staleSet) error {
 	for _, entry := range stale.down {
-		if slices.Contains(stale.connected, entry.host) || !h.mayForget(rs, entry) {
+		if slices.Contains(stale.held, entry.host) || !h.mayForget(rs, entry) {
 			continue
 		}
 		log.FromContext(ctx).Info("WARNING: resetting a Sentinel that lists an entry that no longer belongs to this set", "sentinel", entry.view.pod, "entry", entry.host)
@@ -105,25 +105,31 @@ type staleEntry struct {
 
 type staleSet struct {
 	down    []staleEntry // for at least goneReplicaGrace
-	foreign []staleEntry // running caches of another set
-	// connected holds the hosts of the running caches of another set that are connected to the master of
-	// this set. A reset does not remove them: that master would report them again.
-	connected []string
+	foreign []staleEntry // running caches of another set, on every Sentinel that lists them
+	// held are the hosts of running caches of another set that must wait: they are connected to the master
+	// of this set, which would report them again after a reset, or a replica of this set is not.
+	held []string
 }
 
 func (h *healer) staleEntries(ctx context.Context, pods []corev1.Pod, views []sentinelView) (staleSet, error) {
-	stale, foreign := staleSet{connected: []string{}}, map[string]bool{}
+	stale, foreign := staleSet{held: []string{}}, map[string]bool{}
+	// What one Sentinel sees running counts for all: another one may not see yet that it came up.
+	for _, view := range views {
+		for _, replica := range view.replicas {
+			if _, known := foreign[replica.Host]; known || replica.Down || podWithHost(pods, replica.Host) != nil {
+				continue
+			}
+			isForeign, err := h.managedElsewhere(ctx, replica.Host)
+			if err != nil {
+				return staleSet{}, err
+			}
+			foreign[replica.Host] = isForeign
+		}
+	}
 	for _, view := range views {
 		for _, replica := range view.replicas {
 			if podWithHost(pods, replica.Host) != nil {
 				continue
-			}
-			if _, known := foreign[replica.Host]; !known && !replica.Down {
-				isForeign, err := h.managedElsewhere(ctx, replica.Host)
-				if err != nil {
-					return staleSet{}, err
-				}
-				foreign[replica.Host] = isForeign
 			}
 			stale.add(staleEntry{view: view, host: replica.Host}, replica, foreign[replica.Host], pods)
 		}
@@ -133,18 +139,31 @@ func (h *healer) staleEntries(ctx context.Context, pods []corev1.Pod, views []se
 
 func (s *staleSet) add(entry staleEntry, replica redis.SentinelReplicaState, foreign bool, pods []corev1.Pod) {
 	switch {
-	case replica.Down:
-		if replica.DownFor >= goneReplicaGrace {
+	case !foreign:
+		if replica.Down && replica.DownFor >= goneReplicaGrace {
 			s.down = append(s.down, entry)
 		}
-	case !foreign:
-	case replica.MasterHost != "" && podWithHost(pods, replica.MasterHost) != nil:
-		if !slices.Contains(s.connected, entry.host) {
-			s.connected = append(s.connected, entry.host)
-		}
+	case !replica.Down && replica.MasterHost != "" && podWithHost(pods, replica.MasterHost) != nil:
+		s.hold(entry.host)
 	default:
 		s.foreign = append(s.foreign, entry)
 	}
+}
+
+func (s *staleSet) hold(host string) {
+	if !slices.Contains(s.held, host) {
+		s.held = append(s.held, host)
+	}
+}
+
+// holdForeign takes the hosts that match, and those already held, out of the next round.
+func (s *staleSet) holdForeign(match func(host string) bool) {
+	for _, entry := range s.foreign {
+		if match(entry.host) {
+			s.hold(entry.host)
+		}
+	}
+	s.foreign = slices.DeleteFunc(s.foreign, func(entry staleEntry) bool { return slices.Contains(s.held, entry.host) })
 }
 
 func forgetKey(rs *rsvb2.RedisSentinel, entry staleEntry) string {
@@ -227,6 +246,7 @@ func (h *healer) managedElsewhere(ctx context.Context, host string) (bool, error
 	} {
 		pods, err := h.k8s.CoreV1().Pods(metav1.NamespaceAll).List(ctx, options)
 		if apierrors.IsForbidden(err) {
+			log.FromContext(ctx).Info("Cannot tell whether a tracked replica belongs to another set: the pods of all namespaces may not be listed", "entry", host)
 			return false, nil
 		}
 		if err != nil {

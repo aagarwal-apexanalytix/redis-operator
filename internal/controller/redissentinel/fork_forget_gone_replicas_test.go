@@ -33,6 +33,10 @@ func TestReconcileSentinelChecksForGoneReplicasOnEveryPass(t *testing.T) {
 	healer.forgetErr = errors.New("apiserver timeout")
 	result, err = r.configureSentinels(t.Context(), instance, rr, master)
 	require.NoError(t, err)
+	require.Equal(t, foreignResyncInterval, result.RequeueAfter, "a failed round is repeated soon")
+	healer.soon = false
+	result, err = r.configureSentinels(t.Context(), instance, rr, master)
+	require.NoError(t, err)
 	require.Equal(t, sentinelResyncInterval, result.RequeueAfter)
 	require.Equal(t, 1, healer.resets)
 }

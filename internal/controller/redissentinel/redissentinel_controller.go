@@ -28,7 +28,7 @@ import (
 const (
 	RedisSentinelFinalizer = "redisSentinelFinalizer"
 	sentinelResyncInterval = 30 * time.Second
-	// foreignResyncInterval (FORK) is used while a cache of another set is connected to the master.
+	// foreignResyncInterval (FORK) is used while a cache of another set waits for its reset, or a reset failed.
 	foreignResyncInterval = 5 * time.Second
 )
 
@@ -180,13 +180,14 @@ func (r *RedisSentinelReconciler) configureSentinels(ctx context.Context, instan
 	// FORK: the reset above runs once per version, and a replaced pod can leave its old entry after that.
 	connected, soon, err := r.Healer.SentinelForgetGoneReplicas(ctx, instance, rr)
 	r.reportUnexpectedReplicas(ctx, instance, connected)
-	if err != nil {
-		return intctrlutil.RequeueAfter(ctx, sentinelResyncInterval, "Could not check the replicas that Sentinel tracks", "error", err)
-	}
+	interval := sentinelResyncInterval
 	if soon {
-		return intctrlutil.RequeueAfter(ctx, foreignResyncInterval, "")
+		interval = foreignResyncInterval
 	}
-	return intctrlutil.RequeueAfter(ctx, sentinelResyncInterval, "")
+	if err != nil {
+		return intctrlutil.RequeueAfter(ctx, interval, "Could not check the replicas that Sentinel tracks", "error", err)
+	}
+	return intctrlutil.RequeueAfter(ctx, interval, "")
 }
 
 func (r *RedisSentinelReconciler) monitoredMaster(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) (corev1.Pod, error) {

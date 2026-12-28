@@ -1,6 +1,7 @@
 package redis
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -33,6 +34,7 @@ type goneFixture struct {
 	// onReset, when set, changes the state of a Sentinel after its reset.
 	onReset  func(host string) error
 	attached []string // the replicas that the master itself lists
+	role     string   // of the master, "master" when empty
 	check    func() error
 	// connected is what the last check returned.
 	connected []string
@@ -74,7 +76,7 @@ func (s *goneSentinel) SentinelReset(context.Context, string) error {
 }
 
 func (s *goneSentinel) ReplicationInfo(context.Context) (string, error) {
-	info := "# Replication\r\nrole:master\r\n"
+	info := "# Replication\r\nrole:" + cmp.Or(s.f.role, "master") + "\r\n"
 	for i, host := range s.f.attached {
 		info += fmt.Sprintf("slave%d:ip=%s,port=6379,state=online,offset=1,lag=0\r\n", i, host)
 	}
@@ -110,6 +112,7 @@ func newGoneFixture(t *testing.T, extra redisservice.SentinelReplicaState) *gone
 		f.peers[host] = peersOf(host)
 		f.states[host] = liveReplicas(extra)
 	}
+	f.attached = []string{"10.0.0.11", "10.0.0.12"}
 	f.k8s = k8sfake.NewSimpleClientset(objects...)
 	f.clock, f.ctx = time.Now(), t.Context()
 	f.h = &healer{redis: f, k8s: f.k8s, now: func() time.Time { return f.clock }}
