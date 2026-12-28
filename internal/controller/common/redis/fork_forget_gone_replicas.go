@@ -83,6 +83,7 @@ func (h *healer) SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.Redis
 		return nil, h.mustRepeat(rs), nil
 	}
 
+	h.dropListedOnce(rs, pods, views)
 	stale, err := h.staleEntries(ctx, pods, views)
 	if err != nil {
 		return nil, h.mustRepeat(rs), err
@@ -189,6 +190,19 @@ func listedTwice(pods []corev1.Pod, replicas []redis.SentinelReplicaState) (name
 		}
 	}
 	return names
+}
+
+// dropListedOnce drops the record of a pod that was listed twice once its Sentinel has one entry for it: only
+// another failover can add a second one, and that is a new one.
+func (h *healer) dropListedOnce(rs *rsvb2.RedisSentinel, pods []corev1.Pod, views []sentinelView) {
+	for _, view := range views {
+		twice := listedTwice(pods, view.replicas)
+		own := rs.Namespace + "/" + view.pod + "/" + twiceKeyPrefix
+		dropKeys(&h.forgotten, func(key string) bool {
+			pod, found := strings.CutPrefix(key, own)
+			return found && !slices.Contains(twice, pod)
+		})
+	}
 }
 
 // foreignHosts tells for every running replica that is no pod of the set whether another set has it.

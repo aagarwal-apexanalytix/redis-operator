@@ -449,3 +449,30 @@ func TestKeepPodListedTwiceDuringAFailover(t *testing.T) {
 	require.NoError(t, f.check())
 	require.Empty(t, f.resets)
 }
+
+// A second failover soon after the first can leave a new second entry, which must not wait for the hour.
+func TestForgetPodListedTwiceAgainAfterItWasListedOnce(t *testing.T) {
+	twice := liveReplicas(redisservice.SentinelReplicaState{Host: "10.0.0.11"})
+	f := newGoneFixture(t, redisservice.SentinelReplicaState{Host: goneHost})
+	for _, host := range goneSentinels {
+		f.states[host] = liveReplicas()
+	}
+	f.states[goneSentinels[0]] = twice
+	for range 3 {
+		require.NoError(t, f.check())
+	}
+	require.Equal(t, goneSentinels[:1], f.resets, "the reset did not help: once per hour")
+
+	f.states[goneSentinels[0]] = liveReplicas()
+	require.NoError(t, f.check())
+	f.states[goneSentinels[0]] = twice
+	require.NoError(t, f.check())
+	require.Len(t, f.resets, 2)
+
+	// The record of one Sentinel says nothing about another one.
+	f.states[goneSentinels[1]] = twice
+	for range 3 {
+		require.NoError(t, f.check())
+	}
+	require.Equal(t, []string{goneSentinels[0], goneSentinels[0], goneSentinels[1]}, f.resets)
+}
