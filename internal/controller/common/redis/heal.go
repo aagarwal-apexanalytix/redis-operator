@@ -40,6 +40,9 @@ type Healer interface {
 	// it again soon.
 	SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) ([]string, bool, error)
 
+	// WatchMaster (FORK) asks for a failover when the master is lost and nobody starts one.
+	WatchMaster(ctx context.Context, rr *rrvb2.RedisReplication, voters *SentinelVoters) (again time.Duration, skip bool, err error)
+
 	// UpdateRedisRoleLabel publishes a confirmed masterPod exclusively and labels observed replicas.
 	// With no identified master it publishes each pod's observed role and clears unreachable
 	// master labels only when another master has attached replicas.
@@ -58,6 +61,7 @@ type healer struct {
 	// Sentinel has its own value.
 	infoPeriods, infoPeriodsKept sync.Map
 	pause                        func(time.Duration) // time.Sleep when nil
+	masters                      masterRecords       // (FORK)
 }
 
 func NewHealer(clientset kubernetes.Interface) Healer {

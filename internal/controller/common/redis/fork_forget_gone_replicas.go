@@ -100,17 +100,17 @@ func (h *healer) SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.Redis
 		return report, err != nil, err
 	}
 	soon := slices.ContainsFunc(stale.held, func(host string) bool { return h.huntForeign(rs, host) })
-	return report, soon, h.forgetDown(ctx, rs, pods, stale)
+	return report, soon, h.forgetDown(ctx, rs, rr, pods, stale)
 }
 
 // forgetDown resets at most one Sentinel that lists an address that is down.
-func (h *healer) forgetDown(ctx context.Context, rs *rsvb2.RedisSentinel, pods []corev1.Pod, stale staleSet) error {
+func (h *healer) forgetDown(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication, pods []corev1.Pod, stale staleSet) error {
 	for _, entry := range stale.down {
 		if slices.Contains(stale.held, entry.host) || !h.mayForget(rs, entry) {
 			continue
 		}
 		log.FromContext(ctx).Info("WARNING: resetting a Sentinel that lists an entry that no longer belongs to this set", "sentinel", entry.view.pod, "entry", entry.host, "isSentinel", entry.peer, "listedTwice", entry.twice)
-		if err := h.resetOne(ctx, rs, pods, entry.view); err != nil {
+		if err := h.resetOne(ctx, rs, rr, pods, entry.view); err != nil {
 			h.forgotten.Delete(forgetKey(rs, entry))
 			return err
 		}
@@ -120,7 +120,7 @@ func (h *healer) forgetDown(ctx context.Context, rs *rsvb2.RedisSentinel, pods [
 }
 
 // resetOne resets one Sentinel, which then learns the replicas again within about a second.
-func (h *healer) resetOne(ctx context.Context, rs *rsvb2.RedisSentinel, pods []corev1.Pod, view sentinelView) error {
+func (h *healer) resetOne(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication, pods []corev1.Pod, view sentinelView) error {
 	group := rs.Spec.RedisSentinelConfig.MasterGroupName
 	defer h.restoreInfoPeriod(ctx, rs)
 	short, err := h.shortenInfoPeriod(ctx, rs, []sentinelView{view})
@@ -130,7 +130,9 @@ func (h *healer) resetOne(ctx context.Context, rs *rsvb2.RedisSentinel, pods []c
 	if err := resetInTime(ctx, view.service, group); err != nil {
 		return err
 	}
-	h.awaitReplicas(ctx, group, pods, short)
+	if !h.awaitReplicas(ctx, group, pods, short) {
+		h.failoverAfterReset(ctx, rs, rr, pods)
+	}
 	return nil
 }
 

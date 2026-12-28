@@ -98,6 +98,10 @@ type Service interface {
 	SentinelInfoPeriod(ctx context.Context) (time.Duration, error)
 	// SetSentinelInfoPeriod (FORK) changes that until the Sentinel restarts; it is not saved.
 	SetSentinelInfoPeriod(ctx context.Context, period time.Duration) error
+	// DataState (FORK) returns what the server says about its data.
+	DataState(ctx context.Context) (DataState, error)
+	// SentinelFailover (FORK) starts a failover without a vote and without the wait after an aborted one.
+	SentinelFailover(ctx context.Context, masterGroupName string) error
 	GetClusterInfo(ctx context.Context) (*ClusterStatus, error)
 }
 

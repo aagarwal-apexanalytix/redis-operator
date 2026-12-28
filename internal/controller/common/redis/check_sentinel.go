@@ -632,7 +632,7 @@ func (c *checker) verifyElectedMaster(ctx context.Context, rr *rrvb2.RedisReplic
 			log.FromContext(ctx).Info("Sentinel quorum names a pod that does not report role:master, not trusting it", "pod", pod.Name)
 			return corev1.Pod{}, nil
 		}
-		return pod, nil
+		return c.unlessRefused(ctx, rr, pods, pod)
 	}
 	if err := c.verifyRetiredAddress(ctx, rr, pods, password); err != nil {
 		return corev1.Pod{}, fmt.Errorf("no replication pod matches %s: %w", host, err)

@@ -60,8 +60,8 @@ func (h *healer) shortenOne(ctx context.Context, key string, sentinel redis.Serv
 	return sentinel.SetSentinelInfoPeriod(ctx, roundInfoPeriod)
 }
 
-// awaitReplicas waits until the Sentinels track every pod of the set again.
-func (h *healer) awaitReplicas(ctx context.Context, group string, pods []corev1.Pod, views []sentinelView) {
+// awaitReplicas waits until the Sentinels track every pod of the set again. It returns false when it gave up.
+func (h *healer) awaitReplicas(ctx context.Context, group string, pods []corev1.Pod, views []sentinelView) bool {
 	pause := h.pause
 	if pause == nil {
 		pause = time.Sleep
@@ -81,11 +81,12 @@ func (h *healer) awaitReplicas(ctx context.Context, group string, pods []corev1.
 			})
 		})
 		if len(views) == 0 {
-			return
+			return true
 		}
 		pause(learnPoll)
 	}
 	log.FromContext(ctx).Info("WARNING: Sentinels do not track every pod of the set again yet", "sentinels", len(views))
+	return false
 }
 
 // restoreInfoPeriod gives every Sentinel its own INFO period back. It runs after each round, also when the

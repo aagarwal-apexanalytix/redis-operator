@@ -1,0 +1,271 @@
+package redis
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	common "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
+	redisservice "github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+)
+
+func (s *goneSentinel) SentinelFailover(context.Context, string) error {
+	s.f.failovers = append(s.f.failovers, s.host)
+	return s.f.failoverErr[s.host]
+}
+
+func (s *goneSentinel) DataState(context.Context) (redisservice.DataState, error) {
+	state, found := s.f.data[s.host]
+	if !found {
+		return state, errors.New("i/o timeout")
+	}
+	return state, nil
+}
+
+// The master is lost right after a Sentinel was reset. That Sentinel knows no replica, can win the vote and
+// give up, and then nobody starts a failover for twice the failover timeout.
+func TestFailoverWhenTheMasterIsLostRightAfterAReset(t *testing.T) {
+	const master, foreign = "10.0.0.10", "10.0.0.50"
+	first, second, third := goneSentinels[0], goneSentinels[1], goneSentinels[2]
+	twice := redisservice.SentinelReplicaState{Host: "10.0.0.11"}
+	both := func(f *goneFixture, entries ...redisservice.SentinelReplicaState) {
+		f.states[second], f.states[third] = entries, entries
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(f *goneFixture)
+		want  []string
+	}{
+		{name: "the others list the pod twice too", want: []string{second}},
+		{name: "one lists it once", want: []string{third}, setup: func(f *goneFixture) { f.states[third] = liveReplicas() }},
+		{name: "a majority sees the master down, not agreed yet", want: []string{second}, setup: func(f *goneFixture) {
+			f.masters[second]["flags"], f.masters[third]["flags"] = "s_down,master", "s_down,master"
+		}},
+		{name: "only one sees the master down", setup: func(f *goneFixture) {
+			f.masters[second]["flags"], f.masters[third]["flags"] = "s_down,master", "master"
+		}},
+		{name: "the master is up", setup: func(f *goneFixture) {
+			f.masters[second]["flags"], f.masters[third]["flags"] = "master", "master"
+		}},
+		{name: "the master answers with data", setup: func(f *goneFixture) {
+			f.data[master] = redisservice.DataState{Master: true, Keys: 500}
+		}},
+		{name: "the master came back empty", want: []string{second}, setup: func(f *goneFixture) {
+			f.data[master] = redisservice.DataState{Master: true}
+		}},
+		{name: "a failover is running", setup: func(f *goneFixture) {
+			f.masters[third]["flags"] = "s_down,o_down,master,failover_in_progress"
+		}},
+		{name: "a failover started meanwhile", want: []string{second}, setup: func(f *goneFixture) {
+			f.failoverErr[second] = refusal("INPROG Failover already in progress")
+		}},
+		{name: "one has no good replica", want: []string{second, third}, setup: func(f *goneFixture) {
+			f.failoverErr[second] = refusal("NOGOODSLAVE No suitable replica to promote")
+		}},
+		{name: "no answer, the command may have arrived", want: []string{second}, setup: func(f *goneFixture) {
+			f.failoverErr[second] = errors.New("i/o timeout")
+		}},
+		{name: "the replicas are down", setup: func(f *goneFixture) {
+			both(f, redisservice.SentinelReplicaState{Host: "10.0.0.11", Down: true}, redisservice.SentinelReplicaState{Host: "10.0.0.12", Down: true})
+		}},
+		{name: "a cache of another set could be chosen", setup: func(f *goneFixture) {
+			both(f, liveReplicas(redisservice.SentinelReplicaState{Host: foreign})...)
+		}},
+		{name: "an empty replica could be chosen", setup: func(f *goneFixture) {
+			f.data["10.0.0.12"] = redisservice.DataState{Upstream: master}
+		}},
+		{name: "a replica that still loads could be chosen", setup: func(f *goneFixture) {
+			f.data["10.0.0.12"] = redisservice.DataState{Keys: 500, Busy: true}
+		}},
+		{name: "a replica that follows another set could be chosen", setup: func(f *goneFixture) {
+			f.data["10.0.0.12"] = redisservice.DataState{Keys: 500, Upstream: foreign}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGoneFixture(t, twice)
+			f.onReset = func(host string) error {
+				f.states[host] = nil
+				delete(f.data, master)
+				f.masters[second]["flags"], f.masters[third]["flags"] = "s_down,o_down,master", "s_down,o_down,master"
+				if tc.setup != nil {
+					tc.setup(f)
+				}
+				return nil
+			}
+			require.NoError(t, f.check())
+			require.Equal(t, []string{first}, f.resets)
+			require.Equal(t, tc.want, f.failovers)
+		})
+	}
+	t.Run("the replicas come back in time", func(t *testing.T) {
+		f := newGoneFixture(t, twice)
+		f.onReset = func(host string) error { f.states[host] = liveReplicas(); return nil }
+		require.NoError(t, f.check())
+		require.Empty(t, f.failovers)
+	})
+}
+
+// Only the Sentinel that leads a failover knows about it, so nobody asks another one meanwhile.
+func TestOneFailoverPerSetAtATime(t *testing.T) {
+	now, records := time.Now(), &masterRecords{}
+	free := func(set string, at time.Time) bool { _, free := records.begin(set, at); return free }
+	require.True(t, free("a", now))
+	require.False(t, free("a", now), "the other controller looks at the same set")
+	require.True(t, free("b", now), "another set")
+	records.end("a", "", false, false, now)
+	for range failoverTries {
+		require.True(t, free("a", now))
+		records.end("a", "sentinel-1", true, true, now)
+		require.False(t, free("a", now.Add(failoverPause-time.Second)))
+		now = now.Add(failoverPause)
+	}
+	last, again := records.begin("a", now)
+	require.False(t, again, "no more tries")
+	require.Equal(t, "sentinel-1", last, "the same Sentinel first")
+}
+
+// Another failover was given up: nobody was reset. The replicas are asked for while the master is gone.
+func TestFailoverWhileTheMasterIsGone(t *testing.T) {
+	const master = "10.0.0.10"
+	lose := func(f *goneFixture) { delete(f.data, master) }
+	flag := func(f *goneFixture, flags string) {
+		for _, host := range goneSentinels {
+			f.masters[host]["flags"] = flags
+		}
+	}
+	start := func(t *testing.T) (*goneFixture, func() (time.Duration, bool)) {
+		t.Helper()
+		f := newGoneFixture(t, redisservice.SentinelReplicaState{Host: "10.0.0.11"})
+		rr, _ := newReplicationFixture(master, "10.0.0.11", "10.0.0.12")
+		voters, err := StandaloneSentinelVoters(t.Context(), f.k8s, f.rs)
+		require.NoError(t, err)
+		return f, func() (time.Duration, bool) {
+			again, skip, err := f.h.WatchMaster(t.Context(), rr, voters)
+			require.NoError(t, err)
+			return again, skip
+		}
+	}
+	t.Run("healthy", func(t *testing.T) {
+		f, look := start(t)
+		again, skip := look()
+		require.Zero(t, again)
+		require.False(t, skip)
+		require.Empty(t, f.failovers)
+	})
+	t.Run("the Sentinels see it later than the operator", func(t *testing.T) {
+		f, look := start(t)
+		lose(f)
+		again, skip := look()
+		require.Equal(t, quickLook, again, "no flag yet")
+		require.True(t, skip)
+		f.clock = f.clock.Add(quickLook)
+		flag(f, "s_down,o_down,master")
+		look()
+		require.Empty(t, f.failovers, "Sentinel can start one by itself")
+		f.clock = f.clock.Add(quickLook)
+		look()
+		require.Equal(t, goneSentinels[:1], f.failovers)
+		f.clock = f.clock.Add(quickLook)
+		look()
+		require.Len(t, f.failovers, 1, "the pause")
+	})
+	t.Run("Sentinel starts one between the looks", func(t *testing.T) {
+		f, look := start(t)
+		lose(f)
+		flag(f, "s_down,o_down,master")
+		look()
+		f.masters[goneSentinels[1]]["flags"] = "s_down,o_down,master,failover_in_progress"
+		f.clock = f.clock.Add(quickLook)
+		look()
+		flag(f, "s_down,o_down,master")
+		f.clock = f.clock.Add(quickLook)
+		look()
+		require.Empty(t, f.failovers, "two looks without one are needed again")
+	})
+	t.Run("it never comes back", func(t *testing.T) {
+		f, look := start(t)
+		lose(f)
+		flag(f, "s_down,o_down,master")
+		full, begin := 0, f.clock
+		for f.clock.Sub(begin) < slowLooks {
+			again, skip := look()
+			want := quickLook
+			if f.clock.Sub(begin) >= quickLooks {
+				want = slowLook
+			}
+			require.Equal(t, want, again)
+			if !skip {
+				full++
+			}
+			f.clock = f.clock.Add(again)
+		}
+		require.Len(t, f.failovers, failoverTries)
+		require.LessOrEqual(t, full, int(slowLooks/slowLook), "the other steps run at most every 10 s")
+		require.Greater(t, full, 30, "but they do run")
+		again, skip := look()
+		require.Zero(t, again, "the normal period")
+		require.False(t, skip)
+	})
+}
+
+// The former master comes back empty and says role:master while two pods still have the data.
+func TestGetMasterFromReplicationRefusesAnEmptyMaster(t *testing.T) {
+	const empty, holder, other = "10.0.0.10", "10.0.0.11", "10.0.0.12"
+	online := func(host string) string {
+		return "role:master\r\nconnected_slaves:1\r\nslave0:ip=" + host + ",port=6379,state=online,offset=1,lag=0\r\n"
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(c *fakeRedisClient)
+		want  string
+	}{
+		{name: "two others hold data", setup: func(c *fakeRedisClient) { c.keyCountByHost = map[string]int64{holder: 500, other: 500} }},
+		{name: "the keys of another pod cannot be read", setup: func(c *fakeRedisClient) {
+			c.keyCountErrByHost = map[string]error{other: errors.New("i/o timeout")}
+		}},
+		{name: "one was emptied by it, the other holds the last copy", setup: func(c *fakeRedisClient) {
+			c.keyCountByHost = map[string]int64{other: 500}
+			c.infoByHost = map[string]string{empty: online(holder)}
+		}},
+		{name: "all are empty", want: "example-replication-0", setup: func(*fakeRedisClient) {}},
+		{name: "it holds data", want: "example-replication-0", setup: func(c *fakeRedisClient) {
+			c.keyCountByHost = map[string]int64{empty: 1, holder: 500, other: 500}
+		}},
+		// FLUSHALL reaches a replica that is online a moment later.
+		{name: "flushed, the replica with keys follows", want: "example-replication-0", setup: func(c *fakeRedisClient) {
+			c.keyCountByHost = map[string]int64{other: 500}
+			c.infoByHost = map[string]string{empty: online(other)}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rr, objects := newReplicationFixture(empty, holder, other)
+			client := &fakeRedisClient{isMasterByHost: map[string]bool{empty: true, holder: false, other: false}}
+			tc.setup(client)
+			c := &checker{redis: client, k8s: k8sfake.NewSimpleClientset(objects...)}
+			master, err := c.GetMasterFromReplication(t.Context(), rr)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, master.Name)
+		})
+	}
+	// The node of a replica is gone. A set that is really empty keeps the master that it had.
+	for published, want := range map[bool]string{true: "example-replication-0", false: ""} {
+		t.Run(fmt.Sprintf("another pod is not ready, published %t", published), func(t *testing.T) {
+			rr, objects := newReplicationFixture(empty, holder, other)
+			if published {
+				metav1.SetMetaDataLabel(&objects[1].(*corev1.Pod).ObjectMeta, common.RedisRoleLabelKey, common.RedisRoleLabelMaster)
+			}
+			objects[3].(*corev1.Pod).Status.Conditions[0].Status = corev1.ConditionFalse
+			client := &fakeRedisClient{isMasterByHost: map[string]bool{empty: true}, infoByHost: map[string]string{empty: online(holder)}}
+			c := &checker{redis: client, k8s: k8sfake.NewSimpleClientset(objects...)}
+			master, err := c.GetMasterFromReplication(t.Context(), rr)
+			require.NoError(t, err)
+			require.Equal(t, want, master.Name)
+		})
+	}
+}

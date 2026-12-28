@@ -1,0 +1,93 @@
+package redis
+
+import (
+	"context"
+	"errors"
+	"strconv"
+	"strings"
+)
+
+// DataState (FORK) is what a server says about its data in INFO.
+type DataState struct {
+	Master bool
+	Keys   int64
+	// Busy is set while the keys do not count: the server loads them or takes a full copy.
+	Busy bool
+	// Upstream is the master of a replica whose link is up, "" otherwise.
+	Upstream string
+	// IDs are the replication ids. Offsets of servers without a common one cannot be compared.
+	IDs    []string
+	Offset int64
+	// Online are the replicas that have a full copy and follow, Attached are all.
+	Online, Attached []string
+}
+
+func (c *service) DataState(ctx context.Context) (DataState, error) {
+	client := c.createClient()
+	if client == nil {
+		return DataState{}, errors.New("cannot read the data state without a connection")
+	}
+	defer client.Close()
+
+	info, err := client.Info(ctx).Result()
+	if err != nil {
+		return DataState{}, err
+	}
+	return ParseDataState(info)
+}
+
+// ParseDataState fails when the payload has no role or no keyspace section: no keys must be a fact.
+func ParseDataState(info string) (DataState, error) {
+	before, keyspace, found := strings.Cut(info, "# Keyspace")
+	if !found {
+		return DataState{}, errors.New("INFO has no keyspace section")
+	}
+	keys, err := countKeyspaceKeys(keyspace)
+	if err != nil {
+		return DataState{}, err
+	}
+	fields := map[string]string{}
+	for _, line := range strings.Split(before, "\r\n") {
+		if name, value, ok := strings.Cut(line, ":"); ok {
+			fields[name] = value
+		}
+	}
+	if fields["role"] == "" {
+		return DataState{}, errors.New("INFO has no role")
+	}
+	state := DataState{
+		Master:   fields["role"] == "master",
+		Keys:     keys,
+		Busy:     fields["loading"] == "1" || fields["async_loading"] == "1" || fields["master_sync_in_progress"] == "1",
+		Attached: AttachedReplicaHosts(before),
+	}
+	if !state.Master && fields["master_link_status"] == "up" {
+		state.Upstream = NormalizeHost(fields["master_host"])
+	}
+	for _, id := range []string{fields["master_replid"], fields["master_replid2"]} {
+		if strings.Trim(id, "0") != "" {
+			state.IDs = append(state.IDs, id)
+		}
+	}
+	state.Offset, _ = strconv.ParseInt(fields["master_repl_offset"], 10, 64)
+	for name, value := range fields {
+		index, isReplica := strings.CutPrefix(name, "slave")
+		if _, err := strconv.Atoi(index); !isReplica || err != nil {
+			continue
+		}
+		if replica := parseCommaFields(value); replica["state"] == "online" {
+			state.Online = append(state.Online, replica["ip"])
+		}
+	}
+	return state, nil
+}
+
+func (c *service) SentinelFailover(ctx context.Context, group string) error {
+	client := c.createClient()
+	if client == nil {
+		return errors.New("cannot ask for a failover without a connection")
+	}
+	defer client.Close()
+
+	return client.Do(ctx, "SENTINEL", "FAILOVER", group).Err()
+}

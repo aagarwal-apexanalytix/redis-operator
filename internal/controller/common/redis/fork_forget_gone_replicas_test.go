@@ -53,7 +53,11 @@ type goneFixture struct {
 	onRead    func()
 	// resetLimit is the time that the last reset had at most.
 	resetLimit time.Duration
-	ctx        context.Context //nolint:containedctx // replaced by a test that reads the log
+	// failovers holds the Sentinels that were asked for a failover.
+	failovers   []string
+	failoverErr map[string]error
+	data        map[string]redisservice.DataState // of a pod that is missing here: no answer
+	ctx         context.Context                   //nolint:containedctx // replaced by a test that reads the log
 }
 
 func (f *goneFixture) Connect(info *redisservice.ConnectionInfo) redisservice.Service {
@@ -134,6 +138,10 @@ func newGoneFixture(t *testing.T, extra redisservice.SentinelReplicaState) *gone
 		masters: map[string]map[string]string{}, peers: map[string][]redisservice.SentinelReplicaState{},
 		states: map[string][]redisservice.SentinelReplicaState{}, readErr: map[string]error{},
 		periods: map[string]time.Duration{}, periodErr: map[string]error{},
+		failoverErr: map[string]error{}, data: map[string]redisservice.DataState{
+			"10.0.0.10": {Master: true, Keys: 500},
+			"10.0.0.11": {Keys: 500, Upstream: "10.0.0.10"}, "10.0.0.12": {Keys: 500, Upstream: "10.0.0.10"},
+		},
 	}
 	for i, ip := range []string{"10.0.0.10", "10.0.0.11", "10.0.0.12"} {
 		pod := newLabeledRedisPod(rr.Name+"-"+string(rune('0'+i)), labels, ip, corev1.PodRunning, true)

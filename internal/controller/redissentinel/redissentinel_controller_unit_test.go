@@ -198,6 +198,10 @@ func (f *fakeHealer) SentinelForgetGoneReplicas(context.Context, *rsvb2.RedisSen
 	return f.connected, f.soon, f.forgetErr
 }
 
+func (f *fakeHealer) WatchMaster(context.Context, *rrvb2.RedisReplication, *redischecker.SentinelVoters) (time.Duration, bool, error) {
+	return 0, false, nil
+}
+
 func (f *fakeHealer) UpdateRedisRoleLabel(context.Context, string, map[string]string, *commonapi.ExistingPasswordSecret, *commonapi.TLSConfig, string) error {
 	return nil
 }

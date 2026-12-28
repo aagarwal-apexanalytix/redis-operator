@@ -105,14 +105,17 @@ func (c *checker) selectMasterPod(ctx context.Context, rr *rr.RedisReplication, 
 		if !master {
 			continue
 		}
-		if attached > 0 || expectedReplicas == 1 {
+		if expectedReplicas == 1 {
 			return pod, nil
+		}
+		if attached > 0 {
+			return c.unlessRefused(ctx, rr, pods, pod)
 		}
 		masterCount++
 		soleMaster = pod
 	}
 	if allProbed && masterCount == 1 {
-		return soleMaster, nil
+		return c.unlessRefused(ctx, rr, pods, soleMaster)
 	}
 	return corev1.Pod{}, nil
 }

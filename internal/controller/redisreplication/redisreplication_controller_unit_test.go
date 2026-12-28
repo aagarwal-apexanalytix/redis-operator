@@ -1414,6 +1414,10 @@ func (f *fakeHealer) SentinelForgetGoneReplicas(context.Context, *rsvb2.RedisSen
 	return nil, false, nil
 }
 
+func (f *fakeHealer) WatchMaster(context.Context, *rrvb2.RedisReplication, *redischecker.SentinelVoters) (time.Duration, bool, error) {
+	return 0, false, nil
+}
+
 func (f *fakeHealer) UpdateRedisRoleLabel(_ context.Context, _ string, _ map[string]string, _ *commonapi.ExistingPasswordSecret, _ *commonapi.TLSConfig, masterPod string) error {
 	f.updateCalled = true
 	f.master = masterPod
