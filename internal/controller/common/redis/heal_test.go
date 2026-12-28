@@ -1004,6 +1004,12 @@ func (f *fakeRedisService) SentinelSet(_ context.Context, _, key, value string) 
 	return nil
 }
 
+func (*fakeRedisService) SentinelInfoPeriod(context.Context) (time.Duration, error) {
+	return 10 * time.Second, nil
+}
+
+func (*fakeRedisService) SetSentinelInfoPeriod(context.Context, time.Duration) error { return nil }
+
 func (f *fakeRedisService) SentinelReset(context.Context, string) error {
 	if err := f.client.errByHost[f.host]; err != nil {
 		return err

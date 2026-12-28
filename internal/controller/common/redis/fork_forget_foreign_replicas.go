@@ -64,7 +64,7 @@ func (h *healer) foreignRecordOf(rs *rsvb2.RedisSentinel, host string) foreignRe
 		record.rounds = 0
 	}
 	if newRounds || now.Sub(record.last) >= foreignGoneAfter {
-		record.first = now
+		record.first, record.repeat = now, false
 	}
 	record.last = now
 	h.foreign.Store(foreignKey(rs, host), record)
@@ -151,8 +151,8 @@ func detachedReplica(pods []corev1.Pod, master string, attached []string) string
 // still lists the cache connects it again, and those already reset read it from the master. So all that list
 // it are reset one right after the other, while it is not connected.
 //
-// The price: a Sentinel finds its replicas again only through the master, some seconds later. When the
-// master dies before that, no Sentinel knows a replica and there is no failover, also not later: the set
+// The price: a Sentinel finds its replicas again only through the master, about 1 s later, or up to 10 s
+// when it refuses the shorter period, see shortenInfoPeriod. When the master dies before that, no Sentinel knows a replica and there is no failover, also not later: the set
 // waits until the pod of the master is back. Replicas that reach it again on their own copy it, and when it
 // came back without data, theirs is gone too. Those that do not are attached by the RedisReplication
 // controller, which refuses an empty master while a replica holds data: that needs a person. Replicas
@@ -160,7 +160,7 @@ func detachedReplica(pods []corev1.Pod, master string, attached []string) string
 // there are few rounds, and none while something else is wrong with the set.
 //
 // It returns the hosts for which the limit is reached, and whether Sentinels were reset.
-func (h *healer) forgetForeign(ctx context.Context, rs *rsvb2.RedisSentinel, foreign []staleEntry) ([]string, bool, error) {
+func (h *healer) forgetForeign(ctx context.Context, rs *rsvb2.RedisSentinel, pods []corev1.Pod, foreign []staleEntry) ([]string, bool, error) {
 	due, gaveUp := h.dueForeign(ctx, rs, foreign)
 	if len(due) == 0 {
 		return gaveUp, false, nil
@@ -173,9 +173,11 @@ func (h *healer) forgetForeign(ctx context.Context, rs *rsvb2.RedisSentinel, for
 		}
 	}
 	h.countRound(ctx, rs, due, names)
+	defer h.restoreInfoPeriod(ctx, rs)
+	short, group := h.shortenInfoPeriod(ctx, rs, views), rs.Spec.RedisSentinelConfig.MasterGroupName
 	var errs []error
 	for _, view := range views {
-		if err := view.service.SentinelReset(ctx, rs.Spec.RedisSentinelConfig.MasterGroupName); err != nil {
+		if err := view.service.SentinelReset(ctx, group); err != nil {
 			errs = append(errs, fmt.Errorf("reset of %s: %w", view.pod, err))
 		}
 	}
@@ -186,6 +188,7 @@ func (h *healer) forgetForeign(ctx context.Context, rs *rsvb2.RedisSentinel, for
 		record.repeat = len(errs) > 0 && !record.repeat
 		h.foreign.Store(foreignKey(rs, host), record)
 	}
+	h.awaitReplicas(ctx, group, pods, short)
 	return gaveUp, true, errors.Join(errs...)
 }
 

@@ -342,8 +342,10 @@ func TestLookSoonAfterAFailedRound(t *testing.T) {
 		m.clock = m.clock.Add(foreignSetWait)
 		require.NoError(t, m.check())
 		require.True(t, m.soon)
-		m.clock = m.clock.Add(foreignHunt)
-		require.NoError(t, m.check())
+		for range 10 {
+			m.clock = m.clock.Add(foreignHunt / 10)
+			require.NoError(t, m.check())
+		}
 		require.False(t, m.soon, "not for hours")
 	})
 }

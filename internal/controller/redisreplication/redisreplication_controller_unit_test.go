@@ -1206,6 +1206,8 @@ func (f *fakeSentinelInfoClient) Connect(info *redis.ConnectionInfo) redis.Servi
 }
 
 type fakeSentinelInfoService struct {
+	redis.Service
+
 	replicas       []string
 	replicaErr     error
 	monitoredGroup string

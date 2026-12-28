@@ -833,6 +833,8 @@ func (f *fakeSentinelRedisClient) Connect(info *redis.ConnectionInfo) redis.Serv
 }
 
 type fakeSentinelRedisService struct {
+	redis.Service
+
 	flags           string
 	slaves          int
 	sentinels       int

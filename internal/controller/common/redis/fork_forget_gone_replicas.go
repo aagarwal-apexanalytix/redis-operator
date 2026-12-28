@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
@@ -46,10 +47,12 @@ type sentinelView struct {
 // is connected now, and only the time after its own operator took it back is of use, or a reset failed.
 func (h *healer) SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) ([]string, bool, error) {
 	logger := log.FromContext(ctx)
+	h.restoreInfoPeriod(ctx, rs)
 	pods, err := PodsOfStatefulSet(ctx, h.k8s, rr.Namespace, rr.RedisStatefulSet())
 	if err != nil {
 		return nil, false, fmt.Errorf("pods of %s: %w", rr.RedisStatefulSet(), err)
 	}
+	h.dropOwnFromForgotten(rs, pods)
 	if !allReady(pods, int(rr.Spec.GetReplicationCounts("replication"))) {
 		logger.Info("Not checking the entries of the Sentinels: a pod of the set is missing or not ready", "statefulset", rr.RedisStatefulSet())
 		return nil, h.mustRepeat(rs), nil
@@ -73,7 +76,7 @@ func (h *healer) SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.Redis
 		}
 		return stale.held, h.mustRepeat(rs), err
 	}
-	gaveUp, reset, err := h.forgetForeign(ctx, rs, stale.foreign)
+	gaveUp, reset, err := h.forgetForeign(ctx, rs, pods, stale.foreign)
 	report := append(stale.held, gaveUp...)
 	if err != nil || reset {
 		return report, err != nil, err
@@ -181,6 +184,17 @@ func (h *healer) mayForget(rs *rsvb2.RedisSentinel, entry staleEntry) bool {
 	})
 	_, recent := h.forgotten.LoadOrStore(forgetKey(rs, entry), now)
 	return !recent
+}
+
+// dropOwnFromForgotten lets an address that a pod of the set has again be forgotten when that pod is gone.
+func (h *healer) dropOwnFromForgotten(rs *rsvb2.RedisSentinel, pods []corev1.Pod) {
+	h.forgotten.Range(func(key, _ any) bool {
+		parts := strings.SplitN(key.(string), "/", 3)
+		if parts[0] == rs.Namespace && podWithHost(pods, parts[2]) != nil {
+			h.forgotten.Delete(key)
+		}
+		return true
+	})
 }
 
 // settledSentinels reads every Sentinel. It returns a reason unless all of them run, name the same

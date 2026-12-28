@@ -94,6 +94,10 @@ type Service interface {
 	SentinelReplicaStates(ctx context.Context, masterGroupName string) ([]SentinelReplicaState, error)
 	// SentinelPeerStates (FORK) returns each other Sentinel known in the group with its state.
 	SentinelPeerStates(ctx context.Context, masterGroupName string) ([]SentinelReplicaState, error)
+	// SentinelInfoPeriod (FORK) returns how often the Sentinel sends INFO to a master and its replicas.
+	SentinelInfoPeriod(ctx context.Context) (time.Duration, error)
+	// SetSentinelInfoPeriod (FORK) changes that until the Sentinel restarts; it is not saved.
+	SetSentinelInfoPeriod(ctx context.Context, period time.Duration) error
 	GetClusterInfo(ctx context.Context) (*ClusterStatus, error)
 }
 

@@ -42,7 +42,13 @@ type goneFixture struct {
 	lookups   int
 	// clock is moved by the tests.
 	clock time.Time
-	ctx   context.Context //nolint:containedctx // replaced by a test that reads the log
+	// periods is how often each Sentinel sends INFO; events holds the changes and the resets in order.
+	periods   map[string]time.Duration
+	periodErr map[string]error
+	events    []string
+	paused    time.Duration
+	onPause   func()
+	ctx       context.Context //nolint:containedctx // replaced by a test that reads the log
 }
 
 func (f *goneFixture) Connect(info *redisservice.ConnectionInfo) redisservice.Service {
@@ -67,7 +73,21 @@ func (s *goneSentinel) SentinelReplicaStates(context.Context, string) ([]redisse
 	return s.f.states[s.host], nil
 }
 
+func (s *goneSentinel) SentinelInfoPeriod(context.Context) (time.Duration, error) {
+	return s.f.periods[s.host], s.f.periodErr[s.host]
+}
+
+func (s *goneSentinel) SetSentinelInfoPeriod(ctx context.Context, period time.Duration) error {
+	if err := cmp.Or(ctx.Err(), s.f.periodErr[s.host]); err != nil {
+		return err
+	}
+	s.f.events = append(s.f.events, s.host+" "+period.String())
+	s.f.periods[s.host] = period
+	return nil
+}
+
 func (s *goneSentinel) SentinelReset(context.Context, string) error {
+	s.f.events = append(s.f.events, s.host+" reset")
 	s.f.resets = append(s.f.resets, s.host)
 	if s.f.onReset != nil {
 		return s.f.onReset(s.host)
@@ -101,6 +121,7 @@ func newGoneFixture(t *testing.T, extra redisservice.SentinelReplicaState) *gone
 	f := &goneFixture{
 		masters: map[string]map[string]string{}, peers: map[string][]redisservice.SentinelReplicaState{},
 		states: map[string][]redisservice.SentinelReplicaState{}, readErr: map[string]error{},
+		periods: map[string]time.Duration{}, periodErr: map[string]error{},
 	}
 	for i, ip := range []string{"10.0.0.10", "10.0.0.11", "10.0.0.12"} {
 		pod := newLabeledRedisPod(rr.Name+"-"+string(rune('0'+i)), labels, ip, corev1.PodRunning, true)
@@ -111,11 +132,17 @@ func newGoneFixture(t *testing.T, extra redisservice.SentinelReplicaState) *gone
 		f.masters[host] = map[string]string{"ip": "10.0.0.10", "flags": "master", "num-other-sentinels": "2"}
 		f.peers[host] = peersOf(host)
 		f.states[host] = liveReplicas(extra)
+		f.periods[host] = 10 * time.Second
 	}
 	f.attached = []string{"10.0.0.11", "10.0.0.12"}
 	f.k8s = k8sfake.NewSimpleClientset(objects...)
 	f.clock, f.ctx = time.Now(), t.Context()
-	f.h = &healer{redis: f, k8s: f.k8s, now: func() time.Time { return f.clock }}
+	f.h = &healer{redis: f, k8s: f.k8s, now: func() time.Time { return f.clock }, pause: func(d time.Duration) {
+		f.paused += d
+		if f.onPause != nil {
+			f.onPause()
+		}
+	}}
 	f.k8s.PrependReactor("list", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		if a.GetNamespace() != "" {
 			return false, nil, nil

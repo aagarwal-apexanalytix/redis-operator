@@ -54,6 +54,10 @@ type healer struct {
 	// foreign (FORK) holds the foreignRecord of each address of another set.
 	foreign sync.Map
 	now     func() time.Time // time.Now when nil
+	// infoPeriods (FORK) holds what a Sentinel had before a round, infoPeriodsKept the sets in which every
+	// Sentinel has its own value.
+	infoPeriods, infoPeriodsKept sync.Map
+	pause                        func(time.Duration) // time.Sleep when nil
 }
 
 func NewHealer(clientset kubernetes.Interface) Healer {
