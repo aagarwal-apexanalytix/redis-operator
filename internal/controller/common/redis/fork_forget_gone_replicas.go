@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
@@ -52,7 +53,7 @@ func (h *healer) SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.Redis
 	if err != nil {
 		return nil, false, fmt.Errorf("pods of %s: %w", rr.RedisStatefulSet(), err)
 	}
-	h.dropOwnFromForgotten(rs, pods)
+	h.dropRecords(rs, func(host string) bool { return podWithHost(pods, host) != nil })
 	if !allReady(pods, int(rr.Spec.GetReplicationCounts("replication"))) {
 		logger.Info("Not checking the entries of the Sentinels: a pod of the set is missing or not ready", "statefulset", rr.RedisStatefulSet())
 		return nil, h.mustRepeat(rs), nil
@@ -175,7 +176,7 @@ func forgetKey(rs *rsvb2.RedisSentinel, entry staleEntry) string {
 
 // mayForget records the reset and refuses the same entry on the same Sentinel for forgetAgainAfter.
 func (h *healer) mayForget(rs *rsvb2.RedisSentinel, entry staleEntry) bool {
-	now := time.Now()
+	now := h.clock()
 	h.forgotten.Range(func(key, at any) bool {
 		if now.Sub(at.(time.Time)) >= forgetAgainAfter {
 			h.forgotten.Delete(key)
@@ -186,12 +187,22 @@ func (h *healer) mayForget(rs *rsvb2.RedisSentinel, entry staleEntry) bool {
 	return !recent
 }
 
-// dropOwnFromForgotten lets an address that a pod of the set has again be forgotten when that pod is gone.
-func (h *healer) dropOwnFromForgotten(rs *rsvb2.RedisSentinel, pods []corev1.Pod) {
-	h.forgotten.Range(func(key, _ any) bool {
-		parts := strings.SplitN(key.(string), "/", 3)
-		if parts[0] == rs.Namespace && podWithHost(pods, parts[2]) != nil {
-			h.forgotten.Delete(key)
+// dropRecords drops all records of a host: a pod of the set has it again, so the entry that this pod leaves
+// behind later is a new one.
+func (h *healer) dropRecords(rs *rsvb2.RedisSentinel, drop func(host string) bool) {
+	dropKeys(&h.foreign, foreignKey(rs, ""), drop)
+	h.dropForgotten(rs, drop)
+}
+
+func (h *healer) dropForgotten(rs *rsvb2.RedisSentinel, drop func(host string) bool) {
+	dropKeys(&h.forgotten, rs.Namespace+"/"+rs.GetStatefulSetName()+"-", drop)
+}
+
+func dropKeys(records *sync.Map, prefix string, drop func(host string) bool) {
+	records.Range(func(key, _ any) bool {
+		name := key.(string)
+		if strings.HasPrefix(name, prefix) && drop(name[strings.LastIndex(name, "/")+1:]) {
+			records.Delete(key)
 		}
 		return true
 	})

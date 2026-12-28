@@ -11,6 +11,7 @@ import (
 	redisservice "github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -152,20 +153,66 @@ func TestForgetAnAddressThatTheSetHadTwice(t *testing.T) {
 	require.NoError(t, f.check())
 	require.Len(t, f.resets, 3, "once per hour while it stays away")
 
-	replica, states := f.pods[2].DeepCopy(), f.states
-	again := replica.DeepCopy()
-	again.Status.PodIP, again.Status.PodIPs = goneHost, nil
-	pods := f.k8s.CoreV1().Pods(again.Namespace)
-	_, err := pods.UpdateStatus(t.Context(), again, metav1.UpdateOptions{})
-	require.NoError(t, err)
-	require.NoError(t, f.check())
-	_, err = pods.UpdateStatus(t.Context(), replica, metav1.UpdateOptions{})
-	require.NoError(t, err)
-	f.states = states
+	f.masters[goneSentinels[0]]["flags"] = "s_down,master"
+	f.ownForOneCheck(t)
+	f.masters[goneSentinels[0]]["flags"] = "master"
 	for range 3 {
 		require.NoError(t, f.check())
 	}
-	require.Len(t, f.resets, 6)
+	require.Len(t, f.resets, 6, "also when the set was not settled while it had the address")
+
+	f.clock = f.clock.Add(forgetAgainAfter)
+	require.NoError(t, f.check())
+	require.Len(t, f.resets, 7, "the time is up")
+}
+
+// ownForOneCheck gives the third pod of the set the address goneHost during one check.
+func (f *goneFixture) ownForOneCheck(t *testing.T) {
+	t.Helper()
+	own := f.pods[2].DeepCopy()
+	own.Status.PodIP, own.Status.PodIPs = goneHost, nil
+	for i, pod := range []*corev1.Pod{own, f.pods[2]} {
+		_, err := f.k8s.CoreV1().Pods(pod.Namespace).UpdateStatus(t.Context(), pod, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		if i == 0 {
+			require.NoError(t, f.check())
+		}
+	}
+}
+
+func TestForgetAnAddressThatAnotherSetHadInBetween(t *testing.T) {
+	m := newMixUp(t)
+	mixed, round := m.states, m.onReset
+	gone := func() {
+		m.onReset = nil
+		m.states = map[string][]redisservice.SentinelReplicaState{}
+		for _, host := range goneSentinels {
+			m.states[host] = liveReplicas(down(2 * time.Minute))
+		}
+		for range 4 {
+			require.NoError(t, m.check())
+		}
+	}
+	gone()
+	require.Len(t, m.resets, 3)
+	m.states, m.onReset = mixed, round
+	require.NoError(t, m.check())
+	require.Len(t, m.resets, 6)
+	gone()
+	require.Len(t, m.resets, 9)
+}
+
+func TestCountTheRoundsAnewForAnAddressThatTheSetHadItself(t *testing.T) {
+	m := newMixUp(t)
+	m.onReset = nil
+	for range foreignRounds + 1 {
+		require.NoError(t, m.check())
+		m.clock = m.clock.Add(foreignRoundWait)
+	}
+	require.Len(t, m.resets, 3*foreignRounds)
+	m.ownForOneCheck(t)
+	require.NoError(t, m.check())
+	require.Len(t, m.resets, 3*foreignRounds+3)
 }
 
 // The address left while a repetition was due and comes back later: that is a new mix-up.

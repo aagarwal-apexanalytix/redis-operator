@@ -21,7 +21,7 @@ const (
 	roundInfoPeriod   = 1001 * time.Millisecond
 	infoPeriodTimeout = 2 * time.Second
 	// learnWait is how long a round waits for the replicas at most, learnPoll how often it looks.
-	learnWait = 3 * time.Second
+	learnWait = 5 * time.Second
 	learnPoll = 200 * time.Millisecond
 )
 

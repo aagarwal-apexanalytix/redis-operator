@@ -172,6 +172,7 @@ func (h *healer) forgetForeign(ctx context.Context, rs *rsvb2.RedisSentinel, pod
 			views, names = append(views, entry.view), append(names, entry.view.pod)
 		}
 	}
+	h.dropForgotten(rs, func(host string) bool { return slices.Contains(due, host) })
 	h.countRound(ctx, rs, due, names)
 	defer h.restoreInfoPeriod(ctx, rs)
 	short, group := h.shortenInfoPeriod(ctx, rs, views), rs.Spec.RedisSentinelConfig.MasterGroupName
