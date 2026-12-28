@@ -1394,7 +1394,7 @@ func (f *fakeStatefulSetService) GetStatefulSetReplicas(context.Context, string,
 }
 
 type fakeHealer struct {
-	empty        *redischecker.EmptyMaster
+	empty        *redischecker.EmptyMasterError
 	updateCalled bool
 	master       string
 }
@@ -1419,7 +1419,7 @@ func (f *fakeHealer) WatchMaster(context.Context, *rrvb2.RedisReplication, *redi
 	return 0, false, nil
 }
 
-func (f *fakeHealer) RefuseEmptyMaster(context.Context, *rrvb2.RedisReplication, string) (*redischecker.EmptyMaster, error) {
+func (f *fakeHealer) RefuseEmptyMaster(context.Context, *rrvb2.RedisReplication, string) (*redischecker.EmptyMasterError, error) {
 	return f.empty, nil
 }
 

@@ -32,70 +32,74 @@ func (s *goneSentinel) DataState(context.Context) (redisservice.DataState, error
 	return state, nil
 }
 
+const lostMaster = "10.0.0.10"
+
+func replicasOfTheOthers(f *goneFixture, entries ...redisservice.SentinelReplicaState) {
+	f.states[goneSentinels[1]], f.states[goneSentinels[2]] = entries, entries
+}
+
+var lostAfterReset = []struct {
+	name  string
+	setup func(f *goneFixture)
+	want  []string
+}{
+	{name: "the others list the pod twice too", want: []string{goneSentinels[1]}},
+	{name: "one lists it once", want: []string{goneSentinels[2]}, setup: func(f *goneFixture) { f.states[goneSentinels[2]] = liveReplicas() }},
+	{name: "a majority sees the master down, not agreed yet", want: []string{goneSentinels[1]}, setup: func(f *goneFixture) {
+		f.masters[goneSentinels[1]]["flags"], f.masters[goneSentinels[2]]["flags"] = "s_down,master", "s_down,master"
+	}},
+	{name: "only one sees the master down", setup: func(f *goneFixture) {
+		f.masters[goneSentinels[1]]["flags"], f.masters[goneSentinels[2]]["flags"] = "s_down,master", "master"
+	}},
+	{name: "the master is up", setup: func(f *goneFixture) {
+		f.masters[goneSentinels[1]]["flags"], f.masters[goneSentinels[2]]["flags"] = "master", "master"
+	}},
+	{name: "the master answers with data", setup: func(f *goneFixture) {
+		f.data[lostMaster] = redisservice.DataState{Master: true, Keys: 500}
+	}},
+	{name: "the master came back empty", want: []string{goneSentinels[1]}, setup: func(f *goneFixture) {
+		f.data[lostMaster] = redisservice.DataState{Master: true}
+	}},
+	{name: "a failover is running", setup: func(f *goneFixture) {
+		f.masters[goneSentinels[2]]["flags"] = "s_down,o_down,master,failover_in_progress"
+	}},
+	{name: "a failover started meanwhile", want: []string{goneSentinels[1]}, setup: func(f *goneFixture) {
+		f.failoverErr[goneSentinels[1]] = refusal("INPROG Failover already in progress")
+	}},
+	{name: "one has no good replica", want: []string{goneSentinels[1], goneSentinels[2]}, setup: func(f *goneFixture) {
+		f.failoverErr[goneSentinels[1]] = refusal("NOGOODSLAVE No suitable replica to promote")
+	}},
+	{name: "no answer, the command may have arrived", want: []string{goneSentinels[1]}, setup: func(f *goneFixture) {
+		f.failoverErr[goneSentinels[1]] = errors.New("i/o timeout")
+	}},
+	{name: "the replicas are down", setup: func(f *goneFixture) {
+		replicasOfTheOthers(f, redisservice.SentinelReplicaState{Host: "10.0.0.11", Down: true}, redisservice.SentinelReplicaState{Host: "10.0.0.12", Down: true})
+	}},
+	{name: "a cache of another set could be chosen", setup: func(f *goneFixture) {
+		replicasOfTheOthers(f, liveReplicas(redisservice.SentinelReplicaState{Host: "10.0.0.50"})...)
+	}},
+	{name: "an empty replica could be chosen", setup: func(f *goneFixture) {
+		f.data["10.0.0.12"] = redisservice.DataState{Upstream: lostMaster}
+	}},
+	{name: "a replica that still loads could be chosen", setup: func(f *goneFixture) {
+		f.data["10.0.0.12"] = redisservice.DataState{Keys: 500, Busy: true}
+	}},
+	{name: "a replica that follows another set could be chosen", setup: func(f *goneFixture) {
+		f.data["10.0.0.12"] = redisservice.DataState{Keys: 500, Upstream: "10.0.0.50"}
+	}},
+}
+
 // The master is lost right after a Sentinel was reset. That Sentinel knows no replica, can win the vote and
 // give up, and then nobody starts a failover for twice the failover timeout.
 func TestFailoverWhenTheMasterIsLostRightAfterAReset(t *testing.T) {
-	const master, foreign = "10.0.0.10", "10.0.0.50"
 	first, second, third := goneSentinels[0], goneSentinels[1], goneSentinels[2]
 	twice := redisservice.SentinelReplicaState{Host: "10.0.0.11"}
-	both := func(f *goneFixture, entries ...redisservice.SentinelReplicaState) {
-		f.states[second], f.states[third] = entries, entries
-	}
-	for _, tc := range []struct {
-		name  string
-		setup func(f *goneFixture)
-		want  []string
-	}{
-		{name: "the others list the pod twice too", want: []string{second}},
-		{name: "one lists it once", want: []string{third}, setup: func(f *goneFixture) { f.states[third] = liveReplicas() }},
-		{name: "a majority sees the master down, not agreed yet", want: []string{second}, setup: func(f *goneFixture) {
-			f.masters[second]["flags"], f.masters[third]["flags"] = "s_down,master", "s_down,master"
-		}},
-		{name: "only one sees the master down", setup: func(f *goneFixture) {
-			f.masters[second]["flags"], f.masters[third]["flags"] = "s_down,master", "master"
-		}},
-		{name: "the master is up", setup: func(f *goneFixture) {
-			f.masters[second]["flags"], f.masters[third]["flags"] = "master", "master"
-		}},
-		{name: "the master answers with data", setup: func(f *goneFixture) {
-			f.data[master] = redisservice.DataState{Master: true, Keys: 500}
-		}},
-		{name: "the master came back empty", want: []string{second}, setup: func(f *goneFixture) {
-			f.data[master] = redisservice.DataState{Master: true}
-		}},
-		{name: "a failover is running", setup: func(f *goneFixture) {
-			f.masters[third]["flags"] = "s_down,o_down,master,failover_in_progress"
-		}},
-		{name: "a failover started meanwhile", want: []string{second}, setup: func(f *goneFixture) {
-			f.failoverErr[second] = refusal("INPROG Failover already in progress")
-		}},
-		{name: "one has no good replica", want: []string{second, third}, setup: func(f *goneFixture) {
-			f.failoverErr[second] = refusal("NOGOODSLAVE No suitable replica to promote")
-		}},
-		{name: "no answer, the command may have arrived", want: []string{second}, setup: func(f *goneFixture) {
-			f.failoverErr[second] = errors.New("i/o timeout")
-		}},
-		{name: "the replicas are down", setup: func(f *goneFixture) {
-			both(f, redisservice.SentinelReplicaState{Host: "10.0.0.11", Down: true}, redisservice.SentinelReplicaState{Host: "10.0.0.12", Down: true})
-		}},
-		{name: "a cache of another set could be chosen", setup: func(f *goneFixture) {
-			both(f, liveReplicas(redisservice.SentinelReplicaState{Host: foreign})...)
-		}},
-		{name: "an empty replica could be chosen", setup: func(f *goneFixture) {
-			f.data["10.0.0.12"] = redisservice.DataState{Upstream: master}
-		}},
-		{name: "a replica that still loads could be chosen", setup: func(f *goneFixture) {
-			f.data["10.0.0.12"] = redisservice.DataState{Keys: 500, Busy: true}
-		}},
-		{name: "a replica that follows another set could be chosen", setup: func(f *goneFixture) {
-			f.data["10.0.0.12"] = redisservice.DataState{Keys: 500, Upstream: foreign}
-		}},
-	} {
+	for _, tc := range lostAfterReset {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newGoneFixture(t, twice)
 			f.onReset = func(host string) error {
 				f.states[host] = nil
-				delete(f.data, master)
+				delete(f.data, lostMaster)
 				f.masters[second]["flags"], f.masters[third]["flags"] = "s_down,o_down,master", "s_down,o_down,master"
 				if tc.setup != nil {
 					tc.setup(f)
@@ -134,42 +138,42 @@ func TestOneFailoverPerSetAtATime(t *testing.T) {
 	require.Equal(t, "sentinel-1", last, "the same Sentinel first")
 }
 
+func flagAll(f *goneFixture, flags string) {
+	for _, host := range goneSentinels {
+		f.masters[host]["flags"] = flags
+	}
+}
+
+func startWatch(t *testing.T) (*goneFixture, func() (time.Duration, bool)) {
+	t.Helper()
+	f := newGoneFixture(t, redisservice.SentinelReplicaState{Host: "10.0.0.11"})
+	rr, _ := newReplicationFixture(lostMaster, "10.0.0.11", "10.0.0.12")
+	voters, err := StandaloneSentinelVoters(t.Context(), f.k8s, f.rs)
+	require.NoError(t, err)
+	return f, func() (time.Duration, bool) {
+		again, skip, err := f.h.WatchMaster(t.Context(), rr, voters)
+		require.NoError(t, err)
+		return again, skip
+	}
+}
+
 // Another failover was given up: nobody was reset. The replicas are asked for while the master is gone.
 func TestFailoverWhileTheMasterIsGone(t *testing.T) {
-	const master = "10.0.0.10"
-	lose := func(f *goneFixture) { delete(f.data, master) }
-	flag := func(f *goneFixture, flags string) {
-		for _, host := range goneSentinels {
-			f.masters[host]["flags"] = flags
-		}
-	}
-	start := func(t *testing.T) (*goneFixture, func() (time.Duration, bool)) {
-		t.Helper()
-		f := newGoneFixture(t, redisservice.SentinelReplicaState{Host: "10.0.0.11"})
-		rr, _ := newReplicationFixture(master, "10.0.0.11", "10.0.0.12")
-		voters, err := StandaloneSentinelVoters(t.Context(), f.k8s, f.rs)
-		require.NoError(t, err)
-		return f, func() (time.Duration, bool) {
-			again, skip, err := f.h.WatchMaster(t.Context(), rr, voters)
-			require.NoError(t, err)
-			return again, skip
-		}
-	}
 	t.Run("healthy", func(t *testing.T) {
-		f, look := start(t)
+		f, look := startWatch(t)
 		again, skip := look()
 		require.Zero(t, again)
 		require.False(t, skip)
 		require.Empty(t, f.failovers)
 	})
 	t.Run("the Sentinels see it later than the operator", func(t *testing.T) {
-		f, look := start(t)
-		lose(f)
+		f, look := startWatch(t)
+		delete(f.data, lostMaster)
 		again, skip := look()
 		require.Equal(t, quickLook, again, "no flag yet")
 		require.True(t, skip)
 		f.clock = f.clock.Add(quickLook)
-		flag(f, "s_down,o_down,master")
+		flagAll(f, "s_down,o_down,master")
 		look()
 		require.Empty(t, f.failovers, "Sentinel can start one by itself")
 		f.clock = f.clock.Add(quickLook)
@@ -180,42 +184,43 @@ func TestFailoverWhileTheMasterIsGone(t *testing.T) {
 		require.Len(t, f.failovers, 1, "the pause")
 	})
 	t.Run("Sentinel starts one between the looks", func(t *testing.T) {
-		f, look := start(t)
-		lose(f)
-		flag(f, "s_down,o_down,master")
+		f, look := startWatch(t)
+		delete(f.data, lostMaster)
+		flagAll(f, "s_down,o_down,master")
 		look()
 		f.masters[goneSentinels[1]]["flags"] = "s_down,o_down,master,failover_in_progress"
 		f.clock = f.clock.Add(quickLook)
 		look()
-		flag(f, "s_down,o_down,master")
+		flagAll(f, "s_down,o_down,master")
 		f.clock = f.clock.Add(quickLook)
 		look()
 		require.Empty(t, f.failovers, "two looks without one are needed again")
 	})
-	t.Run("it never comes back", func(t *testing.T) {
-		f, look := start(t)
-		lose(f)
-		flag(f, "s_down,o_down,master")
-		full, begin := 0, f.clock
-		for f.clock.Sub(begin) < slowLooks {
-			again, skip := look()
-			want := quickLook
-			if f.clock.Sub(begin) >= quickLooks {
-				want = slowLook
-			}
-			require.Equal(t, want, again)
-			if !skip {
-				full++
-			}
-			f.clock = f.clock.Add(again)
-		}
-		require.Len(t, f.failovers, failoverTries)
-		require.LessOrEqual(t, full, int(slowLooks/slowLook), "the other steps run at most every 10 s")
-		require.Greater(t, full, 30, "but they do run")
+}
+
+func TestWatchOfAMasterThatNeverComesBack(t *testing.T) {
+	f, look := startWatch(t)
+	delete(f.data, lostMaster)
+	flagAll(f, "s_down,o_down,master")
+	full, begin := 0, f.clock
+	for f.clock.Sub(begin) < slowLooks {
 		again, skip := look()
-		require.Zero(t, again, "the normal period")
-		require.False(t, skip)
-	})
+		want := quickLook
+		if f.clock.Sub(begin) >= quickLooks {
+			want = slowLook
+		}
+		require.Equal(t, want, again)
+		if !skip {
+			full++
+		}
+		f.clock = f.clock.Add(again)
+	}
+	require.Len(t, f.failovers, failoverTries)
+	require.LessOrEqual(t, full, int(slowLooks/slowLook), "the other steps run at most every 10 s")
+	require.Greater(t, full, 30, "but they do run")
+	again, skip := look()
+	require.Zero(t, again, "the normal period")
+	require.False(t, skip)
 }
 
 // The former master comes back empty and says role:master while two pods still have the data.
@@ -274,87 +279,94 @@ func TestGetMasterFromReplicationRefusesAnEmptyMaster(t *testing.T) {
 	}
 }
 
+const (
+	backIP, holderIP, otherIP    = "10.0.0.10", "10.0.0.11", "10.0.0.12"
+	backPod, holderPod, otherPod = "example-replication-0", "example-replication-1", "example-replication-2"
+)
+
+func infoOfReplica(id string, offset int, more string) string {
+	return fmt.Sprintf("master_replid:%s\r\nmaster_repl_offset:%d\r\n%s", id, offset, more)
+}
+
+func infoOfMaster(host, state string) string {
+	return "connected_slaves:1\r\nslave0:ip=" + host + ",port=6379,state=" + state + "\r\n"
+}
+
+var emptyMasterCases = []struct {
+	name            string
+	setup           func(c *fakeRedisClient, rr *rrvb2.RedisReplication, pods []*corev1.Pod)
+	named           string
+	promote         string
+	others, holders []string
+	unread          []string
+	accepted, label bool // label: the pod keeps the master label
+}{
+	{name: "the highest offset", promote: otherPod, others: []string{holderPod}, holders: []string{holderPod, otherPod}},
+	{name: "the recorded name does not matter", promote: otherPod, others: []string{holderPod}, holders: []string{holderPod, otherPod}, setup: func(_ *fakeRedisClient, rr *rrvb2.RedisReplication, _ []*corev1.Pod) {
+		rr.Status.MasterNode = backPod
+	}},
+	{name: "several masters, the Sentinels name the empty one", named: backIP, promote: otherPod, others: []string{holderPod}, holders: []string{holderPod, otherPod}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
+		c.isMasterByHost[holderIP] = true
+	}},
+	{name: "the Sentinels name another pod with data", named: holderIP, accepted: true, label: true},
+	{name: "all are empty", accepted: true, label: true, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
+		c.keyCountByHost = nil
+	}},
+	{name: "different histories", holders: []string{holderPod, otherPod}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
+		c.infoByHost[otherIP] = infoOfReplica("b", 20, "")
+	}},
+	{name: "the older history is known", promote: otherPod, others: []string{holderPod}, holders: []string{holderPod, otherPod}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
+		c.infoByHost[otherIP] = infoOfReplica("b", 20, "master_replid2:a\r\n")
+	}},
+	{name: "one was emptied by it, the other holds the last copy", holders: []string{otherPod}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
+		c.keyCountByHost[holderIP] = 0
+		c.infoByHost[backIP] = infoOfMaster(holderIP, "online")
+	}},
+	{name: "a replica waits for its copy of nothing", holders: []string{holderPod, otherPod}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
+		c.infoByHost[backIP] = infoOfMaster(holderIP, "wait_bgsave")
+	}},
+	{name: "one follows another set", holders: []string{otherPod}, unread: []string{holderPod}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
+		c.infoByHost[holderIP] = infoOfReplica("a", 99, "master_host:10.0.9.9\r\nmaster_link_status:up\r\n")
+	}},
+	{name: "one pod cannot be read", holders: []string{otherPod}, unread: []string{holderPod}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
+		c.errByHost = map[string]error{holderIP: errors.New("i/o timeout")}
+	}},
+	{name: "the same, and the Sentinels name the empty pod", named: backIP, promote: otherPod, holders: []string{otherPod}, unread: []string{holderPod}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
+		c.errByHost = map[string]error{holderIP: errors.New("i/o timeout")}
+	}},
+	{name: "no pod with data can be read, a new master", unread: []string{holderPod}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, pods []*corev1.Pod) {
+		c.keyCountByHost, c.errByHost = nil, map[string]error{holderIP: errors.New("i/o timeout")}
+		pods[0].Labels = map[string]string{"app": "example-replication"}
+	}},
+	{name: "the same, the master that the set had", accepted: true, label: true, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
+		c.keyCountByHost, c.errByHost = nil, map[string]error{holderIP: errors.New("i/o timeout")}
+	}},
+	{name: "really empty, the node of the master is lost and Sentinel promoted a replica", named: backIP, accepted: true, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, pods []*corev1.Pod) {
+		c.keyCountByHost, c.errByHost = nil, map[string]error{holderIP: errors.New("i/o timeout")}
+		c.infoByHost[backIP] = infoOfReplica("b", 5, "master_replid2:a\r\n")
+		pods[0].Labels = map[string]string{"app": "example-replication"}
+	}},
+	{name: "promoted without keys, a pod that can be read has data", named: backIP, promote: otherPod, others: []string{holderPod}, holders: []string{holderPod, otherPod}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
+		c.infoByHost[backIP] = infoOfReplica("b", 5, "master_replid2:a\r\n")
+	}},
+	{name: "a pod of a lost node was created again and waits for a node", accepted: true, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, pods []*corev1.Pod) {
+		c.keyCountByHost = nil
+		pods[0].Labels = map[string]string{"app": "example-replication"}
+		pods[1].Status = corev1.PodStatus{Phase: corev1.PodPending}
+	}},
+	{name: "the same with a volume", unread: []string{holderPod}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, pods []*corev1.Pod) {
+		c.keyCountByHost = nil
+		pods[0].Labels = map[string]string{"app": "example-replication"}
+		pods[1].Status = corev1.PodStatus{Phase: corev1.PodPending}
+		pods[1].Spec.Volumes = []corev1.Volume{{VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{}}}}
+	}},
+}
+
 // The former master is back without data and the replication controller asks what to do.
 func TestRefuseEmptyMaster(t *testing.T) {
-	const empty, holder, other = "10.0.0.10", "10.0.0.11", "10.0.0.12"
-	const e, h, o = "example-replication-0", "example-replication-1", "example-replication-2"
-	replica := func(id string, offset int, more string) string {
-		return fmt.Sprintf("master_replid:%s\r\nmaster_repl_offset:%d\r\n%s", id, offset, more)
-	}
-	attached := func(host, state string) string {
-		return "connected_slaves:1\r\nslave0:ip=" + host + ",port=6379,state=" + state + "\r\n"
-	}
-	for _, tc := range []struct {
-		name            string
-		setup           func(c *fakeRedisClient, rr *rrvb2.RedisReplication, pods []*corev1.Pod)
-		named           string
-		promote         string
-		others, holders []string
-		unread          []string
-		accepted, label bool // label: the pod keeps the master label
-	}{
-		{name: "the highest offset", promote: o, others: []string{h}, holders: []string{h, o}},
-		{name: "the recorded name does not matter", promote: o, others: []string{h}, holders: []string{h, o}, setup: func(_ *fakeRedisClient, rr *rrvb2.RedisReplication, _ []*corev1.Pod) {
-			rr.Status.MasterNode = e
-		}},
-		{name: "several masters, the Sentinels name the empty one", named: empty, promote: o, others: []string{h}, holders: []string{h, o}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
-			c.isMasterByHost[holder] = true
-		}},
-		{name: "the Sentinels name another pod with data", named: holder, accepted: true, label: true},
-		{name: "all are empty", accepted: true, label: true, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
-			c.keyCountByHost = nil
-		}},
-		{name: "different histories", holders: []string{h, o}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
-			c.infoByHost[other] = replica("b", 20, "")
-		}},
-		{name: "the older history is known", promote: o, others: []string{h}, holders: []string{h, o}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
-			c.infoByHost[other] = replica("b", 20, "master_replid2:a\r\n")
-		}},
-		{name: "one was emptied by it, the other holds the last copy", holders: []string{o}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
-			c.keyCountByHost[holder] = 0
-			c.infoByHost[empty] = attached(holder, "online")
-		}},
-		{name: "a replica waits for its copy of nothing", holders: []string{h, o}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
-			c.infoByHost[empty] = attached(holder, "wait_bgsave")
-		}},
-		{name: "one follows another set", holders: []string{o}, unread: []string{h}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
-			c.infoByHost[holder] = replica("a", 99, "master_host:10.0.9.9\r\nmaster_link_status:up\r\n")
-		}},
-		{name: "one pod cannot be read", holders: []string{o}, unread: []string{h}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
-			c.errByHost = map[string]error{holder: errors.New("i/o timeout")}
-		}},
-		{name: "the same, and the Sentinels name the empty pod", named: empty, promote: o, holders: []string{o}, unread: []string{h}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
-			c.errByHost = map[string]error{holder: errors.New("i/o timeout")}
-		}},
-		{name: "no pod with data can be read, a new master", unread: []string{h}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, pods []*corev1.Pod) {
-			c.keyCountByHost, c.errByHost = nil, map[string]error{holder: errors.New("i/o timeout")}
-			pods[0].Labels = map[string]string{"app": "example-replication"}
-		}},
-		{name: "the same, the master that the set had", accepted: true, label: true, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
-			c.keyCountByHost, c.errByHost = nil, map[string]error{holder: errors.New("i/o timeout")}
-		}},
-		{name: "really empty, the node of the master is lost and Sentinel promoted a replica", named: empty, accepted: true, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, pods []*corev1.Pod) {
-			c.keyCountByHost, c.errByHost = nil, map[string]error{holder: errors.New("i/o timeout")}
-			c.infoByHost[empty] = replica("b", 5, "master_replid2:a\r\n")
-			pods[0].Labels = map[string]string{"app": "example-replication"}
-		}},
-		{name: "promoted without keys, a pod that can be read has data", named: empty, promote: o, others: []string{h}, holders: []string{h, o}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
-			c.infoByHost[empty] = replica("b", 5, "master_replid2:a\r\n")
-		}},
-		{name: "a pod of a lost node was created again and waits for a node", accepted: true, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, pods []*corev1.Pod) {
-			c.keyCountByHost = nil
-			pods[0].Labels = map[string]string{"app": "example-replication"}
-			pods[1].Status = corev1.PodStatus{Phase: corev1.PodPending}
-		}},
-		{name: "the same with a volume", unread: []string{h}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, pods []*corev1.Pod) {
-			c.keyCountByHost = nil
-			pods[0].Labels = map[string]string{"app": "example-replication"}
-			pods[1].Status = corev1.PodStatus{Phase: corev1.PodPending}
-			pods[1].Spec.Volumes = []corev1.Volume{{VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{}}}}
-		}},
-	} {
+	for _, tc := range emptyMasterCases {
 		t.Run(tc.name, func(t *testing.T) {
-			rr, objects := newReplicationFixture(empty, holder, other)
+			rr, objects := newReplicationFixture(backIP, holderIP, otherIP)
 			var pods []*corev1.Pod
 			for _, object := range objects {
 				if pod, ok := object.(*corev1.Pod); ok {
@@ -364,9 +376,9 @@ func TestRefuseEmptyMaster(t *testing.T) {
 			}
 			metav1.SetMetaDataLabel(&pods[0].ObjectMeta, common.RedisRoleLabelKey, common.RedisRoleLabelMaster)
 			client := &fakeRedisClient{
-				isMasterByHost: map[string]bool{empty: true},
-				keyCountByHost: map[string]int64{holder: 500, other: 500},
-				infoByHost:     map[string]string{holder: replica("a", 10, ""), other: replica("a", 20, "")},
+				isMasterByHost: map[string]bool{backIP: true},
+				keyCountByHost: map[string]int64{holderIP: 500, otherIP: 500},
+				infoByHost:     map[string]string{holderIP: infoOfReplica("a", 10, ""), otherIP: infoOfReplica("a", 20, "")},
 			}
 			if tc.setup != nil {
 				tc.setup(client, rr, pods)
@@ -374,7 +386,7 @@ func TestRefuseEmptyMaster(t *testing.T) {
 			k8s := k8sfake.NewSimpleClientset(objects...)
 			got, err := (&healer{redis: client, k8s: k8s}).RefuseEmptyMaster(t.Context(), rr, tc.named)
 			require.NoError(t, err)
-			pod, err := k8s.CoreV1().Pods("default").Get(t.Context(), e, metav1.GetOptions{})
+			pod, err := k8s.CoreV1().Pods("default").Get(t.Context(), backPod, metav1.GetOptions{})
 			require.NoError(t, err)
 			require.Equal(t, tc.label, pod.Labels[common.RedisRoleLabelKey] == common.RedisRoleLabelMaster)
 			if tc.accepted {
@@ -382,7 +394,7 @@ func TestRefuseEmptyMaster(t *testing.T) {
 				return
 			}
 			require.NotNil(t, got)
-			require.Equal(t, []any{e, tc.promote, tc.others, tc.holders, tc.unread}, []any{got.Master, got.Promote, got.Others, got.Holders, got.Unread})
+			require.Equal(t, []any{backPod, tc.promote, tc.others, tc.holders, tc.unread}, []any{got.Master, got.Promote, got.Others, got.Holders, got.Unread})
 			require.Contains(t, got.Error(), "write one key")
 		})
 	}

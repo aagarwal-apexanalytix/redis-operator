@@ -46,12 +46,7 @@ func ParseDataState(info string) (DataState, error) {
 	if err != nil {
 		return DataState{}, err
 	}
-	fields := map[string]string{}
-	for _, line := range strings.Split(before, "\r\n") {
-		if name, value, ok := strings.Cut(line, ":"); ok {
-			fields[name] = value
-		}
-	}
+	fields := infoFields(before)
 	if fields["role"] == "" {
 		return DataState{}, errors.New("INFO has no role")
 	}
@@ -70,16 +65,31 @@ func ParseDataState(info string) (DataState, error) {
 		}
 	}
 	state.Offset, _ = strconv.ParseInt(fields["master_repl_offset"], 10, 64)
+	state.Online = onlineReplicas(fields)
+	return state, nil
+}
+
+func infoFields(info string) map[string]string {
+	fields := map[string]string{}
+	for _, line := range strings.Split(info, "\r\n") {
+		if name, value, ok := strings.Cut(line, ":"); ok {
+			fields[name] = value
+		}
+	}
+	return fields
+}
+
+func onlineReplicas(fields map[string]string) (hosts []string) {
 	for name, value := range fields {
 		index, isReplica := strings.CutPrefix(name, "slave")
 		if _, err := strconv.Atoi(index); !isReplica || err != nil {
 			continue
 		}
 		if replica := parseCommaFields(value); replica["state"] == "online" {
-			state.Online = append(state.Online, replica["ip"])
+			hosts = append(hosts, replica["ip"])
 		}
 	}
-	return state, nil
+	return hosts
 }
 
 func (c *service) SentinelFailover(ctx context.Context, group string) error {

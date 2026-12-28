@@ -30,26 +30,27 @@ type emptyMasterRecord struct {
 	found          time.Time // when it did
 }
 
+// sameAsBefore is true when a look long enough ago found the same pods.
+func (r *emptyMasterRecord) sameAsBefore(key string, now time.Time) bool {
+	if r.key != key {
+		r.key, r.found = key, now
+	}
+	return now.Sub(r.found) >= emptyMasterLook
+}
+
 // replaceEmptyMaster (FORK) comes before the links are repaired. A pod that is back without data must not become
 // the master while another one can hold the data: replicas are linked to its name, or Sentinel links them, and copy
 // that. So refusing is not enough where the data can be read: that pod is promoted.
 func (r *Reconciler) replaceEmptyMaster(ctx context.Context, instance *rrvb2.RedisReplication, round *replicationRound) (ctrl.Result, error) {
-	set := client.ObjectKeyFromObject(instance)
-	gauge := monitoring.RedisReplicationEmptyMasterRefused.WithLabelValues(instance.Namespace, instance.Name)
 	empty, err := r.Healer.RefuseEmptyMaster(ctx, instance, namedHost(round.observation))
 	if empty == nil {
-		if err != nil {
-			return intctrlutil.RequeueE(ctx, err, "could not check whether the master holds data")
-		}
-		r.emptyMasters.Delete(set)
-		gauge.Set(0)
-		return intctrlutil.Reconciled()
+		return r.keepMaster(ctx, instance, err)
 	}
-	gauge.Set(1)
+	monitoring.RedisReplicationEmptyMasterRefused.WithLabelValues(instance.Namespace, instance.Name).Set(1)
 	if err != nil {
 		log.FromContext(ctx).Error(err, "Could not take the master label from the empty pod", "pod", empty.Master)
 	}
-	now := r.clock()
+	now, set := r.clock(), client.ObjectKeyFromObject(instance)
 	value, _ := r.emptyMasters.LoadOrStore(set, emptyMasterRecord{since: now})
 	record := value.(emptyMasterRecord)
 	defer func() { r.emptyMasters.Store(set, record) }()
@@ -59,10 +60,7 @@ func (r *Reconciler) replaceEmptyMaster(ctx context.Context, instance *rrvb2.Red
 		record.key = ""
 		return intctrlutil.RequeueAfter(ctx, emptyMasterRetry, "refusing an empty master", "reason", empty.Error())
 	}
-	if record.key != empty.Key {
-		record.key, record.found = empty.Key, now
-	}
-	if now.Sub(record.found) < emptyMasterLook {
+	if !record.sameAsBefore(empty.Key, now) {
 		return intctrlutil.RequeueAfter(ctx, emptyMasterLook, "looking at the empty master again")
 	}
 	if err := round.recheckElection(false); err != nil {
@@ -75,9 +73,18 @@ func (r *Reconciler) replaceEmptyMaster(ctx context.Context, instance *rrvb2.Red
 	return r.promoteHolder(ctx, instance, empty, round.observation)
 }
 
+func (r *Reconciler) keepMaster(ctx context.Context, instance *rrvb2.RedisReplication, err error) (ctrl.Result, error) {
+	if err != nil {
+		return intctrlutil.RequeueE(ctx, err, "could not check whether the master holds data")
+	}
+	r.emptyMasters.Delete(client.ObjectKeyFromObject(instance))
+	monitoring.RedisReplicationEmptyMasterRefused.WithLabelValues(instance.Namespace, instance.Name).Set(0)
+	return intctrlutil.Reconciled()
+}
+
 // promoteHolder makes the pod with data the master and the empty one its replica right after that: a Sentinel that
 // sees the empty pod as a healthy master would demote the other one again.
-func (r *Reconciler) promoteHolder(ctx context.Context, instance *rrvb2.RedisReplication, empty *redishealer.EmptyMaster, obs *redishealer.SentinelObservation) (ctrl.Result, error) {
+func (r *Reconciler) promoteHolder(ctx context.Context, instance *rrvb2.RedisReplication, empty *redishealer.EmptyMasterError, obs *redishealer.SentinelObservation) (ctrl.Result, error) {
 	logger := log.FromContext(ctx).WithValues("empty", empty.Master, "master", empty.Promote, "unread", empty.Unread)
 	logger.Info("WARNING: the master holds no keys, promoting a pod that holds data")
 	targets := append([]string{empty.Promote, empty.Master}, empty.Others...)
@@ -101,7 +108,7 @@ func (r *Reconciler) promoteHolder(ctx context.Context, instance *rrvb2.RedisRep
 	return intctrlutil.RequeueAfter(ctx, emptyMasterRetry, "a pod that holds data was promoted")
 }
 
-func (r *Reconciler) alarmEmptyMaster(ctx context.Context, instance *rrvb2.RedisReplication, empty *redishealer.EmptyMaster, record *emptyMasterRecord, now time.Time) {
+func (r *Reconciler) alarmEmptyMaster(ctx context.Context, instance *rrvb2.RedisReplication, empty *redishealer.EmptyMasterError, record *emptyMasterRecord, now time.Time) {
 	if now.Sub(record.since) < emptyMasterAlarm || (!record.alarmed.IsZero() && now.Sub(record.alarmed) < emptyMasterRepeat) {
 		return
 	}

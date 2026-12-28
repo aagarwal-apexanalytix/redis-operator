@@ -1485,7 +1485,7 @@ func getRedisReplicationDriftedReplicas(ctx context.Context, client kubernetes.I
 // decision below is reachable from a test. Without the seam the guard is only testable one level down,
 // at isAlreadyReplicaOf, and a unit-green helper proves nothing about the call site that uses it:
 // every fixture still passed with the whole guard deleted.
-func createMasterSlaveReplication(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string, realMasterPod string, linkByHostname bool, makeClient func(podName string) *redis.Client) error {
+func createMasterSlaveReplication(ctx context.Context, client kubernetes.Interface, cr *rrvb2.RedisReplication, masterPods []string, realMasterPod string, linkByHostname bool, makeClient func(podName string) *redis.Client) error { //nolint:funlen // older function, not part of this change
 	log.FromContext(ctx).V(1).Info("Redis Master Node is set to", "pod", realMasterPod)
 	realMasterInfo := RedisDetails{
 		PodName:   realMasterPod,

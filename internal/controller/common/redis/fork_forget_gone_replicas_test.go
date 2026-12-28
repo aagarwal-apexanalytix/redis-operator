@@ -164,33 +164,36 @@ func newGoneFixture(t *testing.T, extra redisservice.SentinelReplicaState) *gone
 			f.onPause()
 		}
 	}}
-	f.k8s.PrependReactor("list", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
-		if a.GetNamespace() != "" {
-			return false, nil, nil
-		}
-		f.lookups++
-		// The fake client ignores field selectors.
-		ip, byIP := a.(k8stesting.ListAction).GetListRestrictions().Fields.RequiresExactMatch("status.podIP")
-		if !byIP {
-			return false, nil, nil
-		}
-		all, err := f.k8s.Tracker().List(schema.GroupVersionResource{Version: "v1", Resource: "pods"}, schema.GroupVersionKind{Version: "v1", Kind: "Pod"}, "")
-		if err != nil {
-			return true, nil, err
-		}
-		selected := &corev1.PodList{}
-		for _, pod := range all.(*corev1.PodList).Items {
-			if pod.Status.PodIP == ip {
-				selected.Items = append(selected.Items, pod)
-			}
-		}
-		return true, selected, nil
-	})
+	f.k8s.PrependReactor("list", "pods", f.podsByIP)
 	f.check = func() (err error) {
 		f.connected, f.soon, err = f.h.SentinelForgetGoneReplicas(f.ctx, rs, rr)
 		return err
 	}
 	return f
+}
+
+// podsByIP answers a lookup in all namespaces.
+func (f *goneFixture) podsByIP(a k8stesting.Action) (bool, runtime.Object, error) {
+	if a.GetNamespace() != "" {
+		return false, nil, nil
+	}
+	f.lookups++
+	// The fake client ignores field selectors.
+	ip, byIP := a.(k8stesting.ListAction).GetListRestrictions().Fields.RequiresExactMatch("status.podIP")
+	if !byIP {
+		return false, nil, nil
+	}
+	all, err := f.k8s.Tracker().List(schema.GroupVersionResource{Version: "v1", Resource: "pods"}, schema.GroupVersionKind{Version: "v1", Kind: "Pod"}, "")
+	if err != nil {
+		return true, nil, err
+	}
+	selected := &corev1.PodList{}
+	for _, pod := range all.(*corev1.PodList).Items {
+		if pod.Status.PodIP == ip {
+			selected.Items = append(selected.Items, pod)
+		}
+	}
+	return true, selected, nil
 }
 
 func peersOf(host string) (peers []redisservice.SentinelReplicaState) {

@@ -383,7 +383,7 @@ func namedHost(obs *redishealer.SentinelObservation) string {
 	return obs.InitializingHost()
 }
 
-func (r *Reconciler) resolveMultiMaster(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, obs *redishealer.SentinelObservation) (string, bool, error) {
+func (r *Reconciler) resolveMultiMaster(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, obs *redishealer.SentinelObservation) (string, bool, error) { //nolint:cyclop // older function, not part of this change
 	quorumElected := !instance.EnableSentinel() && obs != nil && obs.ElectedHost != "" // FORK: one Sentinel may be down
 	if obs != nil && obs.Incomplete && !quorumElected && !initialStandaloneBootstrap(instance, topology, obs) {
 		return "", false, redishealer.ErrSentinelUnconverged
@@ -701,7 +701,7 @@ func (r *Reconciler) unreadyStatefulSet(ctx context.Context, instance *rrvb2.Red
 	return ""
 }
 
-func (r *Reconciler) reconcileReplicationTopology(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, round *replicationRound) (ctrl.Result, error) {
+func (r *Reconciler) reconcileReplicationTopology(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, round *replicationRound) (ctrl.Result, error) { //nolint:cyclop // older function, not part of this change
 	repair, partial := r.needsLinkRepair(ctx, instance, topology)
 	if repair {
 		if err := round.recheckElection(len(topology.Masters) > 1); err != nil {
@@ -794,7 +794,7 @@ func retryMasterObservation(ctx context.Context, err error) (ctrl.Result, error)
 	return intctrlutil.RequeueE(ctx, err, "could not verify replication master")
 }
 
-func (r *Reconciler) reconcileMultipleMasters(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string, round *replicationRound) (string, error) {
+func (r *Reconciler) reconcileMultipleMasters(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string, round *replicationRound) (string, error) { //nolint:cyclop // older function, not part of this change
 	// FORK: not gated on len(topology.Slaves) == 0 alone. A pod that reports role:slave is not
 	// evidence of a live link: after a master reschedule a replica can sit on
 	// replicaof <recycled-IP> with master_link_status:down, a slave in name only. Upstream's gate

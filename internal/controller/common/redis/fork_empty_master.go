@@ -11,8 +11,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// EmptyMaster (FORK) says why a pod that holds no keys must not be the master.
-type EmptyMaster struct {
+// EmptyMasterError (FORK) says why a pod that holds no keys must not be the master.
+type EmptyMasterError struct {
 	Master string
 	// Holders have data and do not follow the pod, Unread cannot be read and may have data.
 	Holders, Unread []string
@@ -23,7 +23,7 @@ type EmptyMaster struct {
 	Key string
 }
 
-func (e *EmptyMaster) Error() string {
+func (e *EmptyMasterError) Error() string {
 	return fmt.Sprintf("master %s holds no keys, but pods %v hold data and pods %v cannot be read; "+
 		"when that data is given up, write one key to %s and it is taken", e.Master, e.Holders, e.Unread, e.Master)
 }
@@ -35,30 +35,40 @@ func (e *EmptyMaster) Error() string {
 // When no pod that can be read has data, only a pod that is not the published master is refused: a set that is
 // really empty must not lose its master because the node of a replica is gone. Nor one that was promoted because
 // the node of the master is gone: it has a second replication id, a pod that is back without data has one.
-func JudgeMaster(name string, states []PodState) *EmptyMaster {
+func JudgeMaster(name string, states []PodState) *EmptyMasterError {
 	at := slices.IndexFunc(states, func(state PodState) bool { return state.Pod.Name == name })
 	if at < 0 || !states[at].Read || states[at].Keys > 0 {
 		return nil
 	}
-	master, refused := states[at], &EmptyMaster{Master: name}
-	for _, state := range states {
-		follows := slices.ContainsFunc(master.Online, func(host string) bool {
-			return podWithHost([]corev1.Pod{state.Pod}, addressHost(host)) != nil
-		})
-		switch {
-		case state.Pod.Name == name || follows:
-		case !state.Read && neverStarted(&state.Pod):
-		case !state.Read:
-			refused.Unread = append(refused.Unread, state.Pod.Name)
-		case state.Keys > 0:
-			refused.Holders = append(refused.Holders, state.Pod.Name)
-		}
-	}
+	master, refused := states[at], &EmptyMasterError{Master: name}
+	refused.Holders, refused.Unread = dataElsewhere(&master, states)
 	published := master.Pod.Labels[common.RedisRoleLabelKey] == common.RedisRoleLabelMaster
 	if len(refused.Holders) == 0 && (published || len(master.IDs) > 1 || len(refused.Unread) == 0) {
 		return nil
 	}
 	return refused
+}
+
+// dataElsewhere returns the pods that have data of their own, and those that may have.
+func dataElsewhere(master *PodState, states []PodState) (holders, unread []string) {
+	for _, state := range states {
+		if state.Pod.Name == master.Pod.Name || lists(master.Online, &state.Pod) {
+			continue
+		}
+		if state.Read && state.Keys > 0 {
+			holders = append(holders, state.Pod.Name)
+		}
+		if !state.Read && !neverStarted(&state.Pod) {
+			unread = append(unread, state.Pod.Name)
+		}
+	}
+	return holders, unread
+}
+
+func lists(hosts []string, pod *corev1.Pod) bool {
+	return slices.ContainsFunc(hosts, func(host string) bool {
+		return podWithHost([]corev1.Pod{*pod}, addressHost(host)) != nil
+	})
 }
 
 // neverStarted reports whether the pod cannot hold data: nothing ran in it yet and it has no volume from before.
@@ -71,7 +81,7 @@ func neverStarted(pod *corev1.Pod) bool {
 // RefuseEmptyMaster (FORK) returns the empty pod that is about to be the master of the set although another one
 // can hold the data, nil when there is none. That pod loses the label that sends clients to it. named is the
 // address that the Sentinels name.
-func (h *healer) RefuseEmptyMaster(ctx context.Context, rr *rrvb2.RedisReplication, named string) (*EmptyMaster, error) {
+func (h *healer) RefuseEmptyMaster(ctx context.Context, rr *rrvb2.RedisReplication, named string) (*EmptyMasterError, error) {
 	size := int(rr.Spec.GetReplicationCounts("replication"))
 	if size < 2 {
 		return nil, nil
@@ -102,63 +112,66 @@ func (h *healer) RefuseEmptyMaster(ctx context.Context, rr *rrvb2.RedisReplicati
 // emptyCandidate returns the pod that would be taken when it holds no keys: the one that the Sentinels name, else
 // the recorded one, else any master. The second result tells whether the Sentinels name it.
 func emptyCandidate(states []PodState, named, recorded string) (*PodState, bool) {
-	empty := func(state *PodState) *PodState {
-		if state.Read && state.Master && state.Keys == 0 {
-			return state
-		}
-		return nil
-	}
 	if state := stateOf(states, named); named != "" && state != nil {
-		return empty(state), true
+		return state.ifEmptyMaster(), true
 	}
-	for i := range states {
-		if states[i].Pod.Name == recorded && states[i].Read && states[i].Master {
-			return empty(&states[i]), false
-		}
+	at := slices.IndexFunc(states, func(state PodState) bool {
+		return state.Pod.Name == recorded && state.Read && state.Master
+	})
+	if at < 0 {
+		at = slices.IndexFunc(states, func(state PodState) bool { return state.ifEmptyMaster() != nil })
 	}
-	for i := range states {
-		if state := empty(&states[i]); state != nil {
-			return state, false
-		}
+	if at < 0 {
+		return nil, false
 	}
-	return nil, false
+	return states[at].ifEmptyMaster(), false
+}
+
+func (s *PodState) ifEmptyMaster() *PodState {
+	if s.Read && s.Master && s.Keys == 0 {
+		return s
+	}
+	return nil
 }
 
 // choose looks for the pod to promote. All pods must be read, except when the Sentinels name the empty pod: they
 // link the pods that have data to it, so waiting would lose that. Nobody may follow the empty pod, and the pods
 // with data must have the same history: offsets of different ones say nothing.
-func (e *EmptyMaster) choose(master *PodState, states []PodState, size int, byName bool) {
-	var best *PodState
-	read := 0
+func (e *EmptyMasterError) choose(master *PodState, states []PodState, size int, byName bool) {
+	var read []string
+	for _, state := range states {
+		if state.Read {
+			read = append(read, state.Pod.Name)
+		}
+	}
+	best := newestOf(e.Holders, states)
+	followed := slices.ContainsFunc(states, func(state PodState) bool { return lists(master.Attached, &state.Pod) })
+	if best == nil || followed || (len(read) < size && !byName) {
+		return
+	}
+	e.Promote, e.Key = best.Pod.Name, string(master.Pod.UID)+"/"+string(best.Pod.UID)
+	for _, name := range read {
+		if name != e.Master && name != e.Promote {
+			e.Others = append(e.Others, name)
+		}
+	}
+}
+
+// newestOf returns the pod with the highest offset, nil when the histories differ.
+func newestOf(names []string, states []PodState) (best *PodState) {
 	for i := range states {
 		state := &states[i]
-		if state.Read {
-			read++
-		}
-		if !slices.Contains(e.Holders, state.Pod.Name) {
+		if !slices.Contains(names, state.Pod.Name) {
 			continue
 		}
 		if best != nil && !shareHistory(state.IDs, best.IDs) {
-			return
+			return nil
 		}
 		if best == nil || state.Offset > best.Offset {
 			best = state
 		}
 	}
-	followed := slices.ContainsFunc(states, func(state PodState) bool {
-		return slices.ContainsFunc(master.Attached, func(host string) bool {
-			return podWithHost([]corev1.Pod{state.Pod}, addressHost(host)) != nil
-		})
-	})
-	if best == nil || followed || (read < size && !byName) {
-		return
-	}
-	e.Promote, e.Key = best.Pod.Name, string(master.Pod.UID)+"/"+string(best.Pod.UID)
-	for _, state := range states {
-		if state.Read && state.Pod.Name != e.Master && state.Pod.Name != e.Promote {
-			e.Others = append(e.Others, state.Pod.Name)
-		}
-	}
+	return best
 }
 
 // HoldFailovers (FORK) keeps both controllers from asking for a failover while a pod is promoted directly. It

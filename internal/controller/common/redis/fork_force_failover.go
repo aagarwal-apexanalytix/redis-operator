@@ -1,7 +1,6 @@
 package redis
 
 import (
-	"cmp"
 	"context"
 	"slices"
 	"strconv"
@@ -51,13 +50,7 @@ func ReadSet(ctx context.Context, k8s kubernetes.Interface, client redis.Client,
 	if err != nil {
 		return nil, err
 	}
-	var missing []corev1.Pod
-	for i := range int(rr.Spec.GetReplicationCounts("replication")) {
-		name := rr.GetStatefulSetName() + "-" + strconv.Itoa(i)
-		if !slices.ContainsFunc(pods, func(pod corev1.Pod) bool { return pod.Name == name }) {
-			missing = append(missing, corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: rr.Namespace}})
-		}
-	}
+	missing := missingPods(rr, pods)
 	// A replica can still follow the name of a pod that does not exist at the moment.
 	members := k8sutils.RedisReplicationMembersOf(rr, slices.Concat(pods, missing))
 	states := make([]PodState, len(pods))
@@ -83,16 +76,35 @@ func ReadSet(ctx context.Context, k8s kubernetes.Interface, client redis.Client,
 		}
 		data := answer.value
 		states[i].DataState = data
-		states[i].Foreign = data.Upstream != "" && members.PodOf(data.Upstream) == "" && !slices.Contains(own, data.Upstream)
+		states[i].Foreign = isForeign(data.Upstream, members, own)
 		states[i].Read = !data.Busy && !states[i].Foreign
 	}
-	// The volume of a pod that does not exist now can hold data.
-	if rr.Spec.Storage != nil {
-		for _, pod := range missing {
-			states = append(states, PodState{Pod: pod})
+	return append(states, unseenVolumes(rr, missing)...), nil
+}
+
+func missingPods(rr *rrvb2.RedisReplication, pods []corev1.Pod) (missing []corev1.Pod) {
+	for i := range int(rr.Spec.GetReplicationCounts("replication")) {
+		name := rr.GetStatefulSetName() + "-" + strconv.Itoa(i)
+		if !slices.ContainsFunc(pods, func(pod corev1.Pod) bool { return pod.Name == name }) {
+			missing = append(missing, corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: rr.Namespace}})
 		}
 	}
-	return states, nil
+	return missing
+}
+
+// unseenVolumes returns the missing pods whose volume can hold data.
+func unseenVolumes(rr *rrvb2.RedisReplication, missing []corev1.Pod) (states []PodState) {
+	if rr.Spec.Storage == nil {
+		return nil
+	}
+	for _, pod := range missing {
+		states = append(states, PodState{Pod: pod})
+	}
+	return states
+}
+
+func isForeign(upstream string, members k8sutils.RedisReplicationMembers, own []string) bool {
+	return upstream != "" && members.PodOf(upstream) == "" && !slices.Contains(own, upstream)
 }
 
 // readSet is ReadSet that also knows a replica whose link to the address of the lost master looks up for a while:
@@ -253,33 +265,37 @@ func (h *healer) forceFailover(ctx context.Context, req failoverRequest) (runnin
 		logger.Info("The Sentinels do not reach the master, but it answers with data, no failover", "master", state.Pod.Name)
 		return false, nil
 	}
-	for _, ref := range fitForFailover(ctx, req, states, last) {
+	asked, started, running, err = req.ask(ctx, fitForFailover(ctx, req, states, last))
+	return running, err
+}
+
+// ask goes on with the next Sentinel only when one refused. started counts as a try.
+func (req *failoverRequest) ask(ctx context.Context, sentinels []SentinelRef) (asked string, started, running bool, err error) {
+	logger := log.FromContext(ctx).WithValues("redisReplication", req.rr.Name)
+	for _, ref := range sentinels {
 		asked = ref.Pod
 		limited, cancel := context.WithTimeout(ctx, lookLimit)
 		err := askAll(limited, []func(context.Context) (struct{}, error){func(ctx context.Context) (struct{}, error) {
 			return struct{}{}, ref.Service.SentinelFailover(ctx, req.group)
 		}})[0].err
 		cancel()
-		answer := ""
-		if err != nil {
-			answer = strings.TrimPrefix(err.Error(), "-")
+		if err == nil {
+			logger.Info("WARNING: the master is lost and no failover is running, asked a Sentinel for one", "sentinel", asked)
+			return asked, true, true, nil
 		}
+		answer := strings.TrimPrefix(err.Error(), "-")
 		switch {
-		case err == nil:
-			started = true
-			logger.Info("WARNING: the master is lost and no failover is running, asked a Sentinel for one", "sentinel", ref.Pod, "master", master)
-			return true, nil
 		case strings.HasPrefix(answer, "INPROG"):
-			return true, nil
+			return asked, started, true, nil
 		case !redis.IsRefused(err):
 			// The command may have arrived.
-			return true, err
+			return asked, started, true, err
 		}
 		// A Sentinel that does not know the command or may not run it will not do so later.
 		started = started || !strings.HasPrefix(answer, "NOGOODSLAVE")
-		logger.Info("WARNING: a Sentinel refused to start a failover", "sentinel", ref.Pod, "error", answer)
+		logger.Info("WARNING: a Sentinel refused to start a failover", "sentinel", asked, "error", answer)
 	}
-	return false, nil
+	return asked, started, false, nil
 }
 
 // masterView is what the Sentinels say about the master.
@@ -290,7 +306,33 @@ type masterView struct {
 	lost bool
 }
 
+func (v masterView) quiet() bool { return !v.lost && !v.running }
+
 func viewMaster(ctx context.Context, req failoverRequest) masterView {
+	named, down, agreed := "", []string{}, false
+	for _, fields := range req.masters(ctx) {
+		if redis.SentinelFailoverInProgress(fields) {
+			return masterView{host: addressHost(fields["ip"]), running: true}
+		}
+		if isPlaceholderAddress(fields["ip"]) {
+			continue
+		}
+		named = addressHost(fields["ip"])
+		flags := strings.Split(fields["flags"], ",")
+		if slices.Contains(flags, "s_down") || slices.Contains(flags, "o_down") {
+			down = append(down, named)
+		}
+		agreed = agreed || slices.Contains(flags, "o_down")
+	}
+	if len(down) == 0 {
+		return masterView{host: named}
+	}
+	enough, same := agreed || len(down) >= req.size/2+1, len(slices.Compact(slices.Clone(down))) == 1
+	return masterView{host: down[len(down)-1], lost: enough && same}
+}
+
+// masters returns what the Sentinels that answer say about the master.
+func (req *failoverRequest) masters(ctx context.Context) (masters []map[string]string) {
 	ctx, cancel := context.WithTimeout(ctx, lookLimit)
 	defer cancel()
 	asks := make([]func(context.Context) (map[string]string, error), len(req.sentinels))
@@ -299,29 +341,12 @@ func viewMaster(ctx context.Context, req failoverRequest) masterView {
 			return ref.Service.SentinelMaster(ctx, req.group)
 		}
 	}
-	named, downHost, down, agreed, same := "", "", 0, false, true
 	for _, answer := range askAll(ctx, asks) {
-		fields := answer.value
-		if answer.err != nil {
-			continue
+		if answer.err == nil && answer.value != nil {
+			masters = append(masters, answer.value)
 		}
-		if redis.SentinelFailoverInProgress(fields) {
-			return masterView{host: addressHost(fields["ip"]), running: true}
-		}
-		if fields == nil || isPlaceholderAddress(fields["ip"]) {
-			continue
-		}
-		named = addressHost(fields["ip"])
-		flags := strings.Split(fields["flags"], ",")
-		if !slices.Contains(flags, "s_down") && !slices.Contains(flags, "o_down") {
-			continue
-		}
-		same = same && (downHost == "" || downHost == named)
-		downHost = named
-		down++
-		agreed = agreed || slices.Contains(flags, "o_down")
 	}
-	return masterView{host: cmp.Or(downHost, named), lost: down > 0 && same && (agreed || down >= req.size/2+1)}
+	return masters
 }
 
 // WatchMaster (FORK) looks at the master before the rest of a pass, and asks for a failover when it is lost and
@@ -346,43 +371,55 @@ func (h *healer) WatchMaster(ctx context.Context, rr *rrvb2.RedisReplication, vo
 	if err != nil {
 		return 0, false, err
 	}
-	state, now, act := stateOf(states, view.host), h.clock(), false
+	state, act := stateOf(states, view.host), false
+	healthy := state != nil && state.Read && view.quiet()
+	ready := len(slices.DeleteFunc(slices.Clone(pods), func(pod corev1.Pod) bool { return !k8sutils.IsRedisPodProbeable(&pod) }))
 	h.masters.change(rr.Namespace+"/"+rr.Name, func(record *masterRecord) {
-		if state != nil && state.Read && !view.lost && !view.running {
+		if healthy {
 			*record = masterRecord{asked: record.asked, sentinel: record.sentinel, ids: record.ids}
 			return
 		}
-		ready := len(pods) - len(slices.DeleteFunc(slices.Clone(pods), func(pod corev1.Pod) bool { return k8sutils.IsRedisPodProbeable(&pod) }))
-		if record.unread.IsZero() {
-			// A full pass can take long now: the next looks come first.
-			record.full = now
-		}
-		if record.unread.IsZero() || record.ready != ready {
-			record.unread, record.ready = now, ready
-		}
-		switch {
-		case !view.lost:
-			record.lost = time.Time{}
-		case record.lost.IsZero():
-			record.lost = now
-		default:
-			act = now.Sub(record.lost) >= quickLook
-		}
-		switch age := now.Sub(record.unread); {
-		case age < quickLooks:
-			again = quickLook
-		case age < slowLooks:
-			again = slowLook
-		}
-		skip = again > 0 && now.Sub(record.full) < slowLook
-		if !skip {
-			record.full = now
-		}
+		again, skip, act = record.look(h.clock(), view.lost, ready)
 	})
 	if act {
 		_, err = h.forceFailover(ctx, req)
 	}
 	return again, skip, err
+}
+
+// look notes one look at a master that is not healthy. act is set when it is lost since the look before.
+func (r *masterRecord) look(now time.Time, lost bool, ready int) (again time.Duration, skip, act bool) {
+	if r.unread.IsZero() {
+		// A full pass can take long now: the next looks come first.
+		r.full = now
+	}
+	if r.unread.IsZero() || r.ready != ready {
+		r.unread, r.ready = now, ready
+	}
+	switch {
+	case !lost:
+		r.lost = time.Time{}
+	case r.lost.IsZero():
+		r.lost = now
+	default:
+		act = now.Sub(r.lost) >= quickLook
+	}
+	again = lookAgain(now.Sub(r.unread))
+	skip = again > 0 && now.Sub(r.full) < slowLook
+	if !skip {
+		r.full = now
+	}
+	return again, skip, act
+}
+
+func lookAgain(unread time.Duration) time.Duration {
+	switch {
+	case unread < quickLooks:
+		return quickLook
+	case unread < slowLooks:
+		return slowLook
+	}
+	return 0
 }
 
 func stateOf(states []PodState, host string) *PodState {

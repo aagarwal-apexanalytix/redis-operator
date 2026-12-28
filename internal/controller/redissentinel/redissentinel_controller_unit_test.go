@@ -202,7 +202,7 @@ func (f *fakeHealer) WatchMaster(context.Context, *rrvb2.RedisReplication, *redi
 	return 0, false, nil
 }
 
-func (f *fakeHealer) RefuseEmptyMaster(context.Context, *rrvb2.RedisReplication, string) (*redischecker.EmptyMaster, error) {
+func (f *fakeHealer) RefuseEmptyMaster(context.Context, *rrvb2.RedisReplication, string) (*redischecker.EmptyMasterError, error) {
 	return nil, nil
 }
 
