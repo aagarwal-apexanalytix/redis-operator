@@ -272,10 +272,7 @@ func (h *healer) settledSentinels(ctx context.Context, rs *rsvb2.RedisSentinel, 
 	if err != nil {
 		return nil, "", fmt.Errorf("pods of %s: %w", rs.GetStatefulSetName(), err)
 	}
-	h.dropForgotten(rs, func(host string) bool {
-		peer, isPeer := strings.CutPrefix(host, peerKeyPrefix)
-		return isPeer && podWithHost(sentinels, peer) != nil
-	})
+	h.dropLivePeers(rs, sentinels)
 	if !allReady(sentinels, want) {
 		return nil, "a Sentinel pod is missing or not ready", nil
 	}
@@ -286,42 +283,77 @@ func (h *healer) settledSentinels(ctx context.Context, rs *rsvb2.RedisSentinel, 
 		if err != nil {
 			return err
 		}
-		master := podWithHost(pods, addressHost(fields["ip"]))
-		if master == nil || fields["flags"] != "master" ||
-			(masterPod != "" && masterPod != master.Name) {
+		master := healthyMaster(fields, pods, masterPod)
+		if master == nil {
 			unsettled = "the Sentinels do not agree on a healthy master"
 			return nil
 		}
 		masterPod = master.Name
-		peers, err := sentinel.SentinelPeerStates(ctx, group)
+		view := sentinelView{service: sentinel, pod: pod.Name, master: master.Name}
+		reason, err := view.read(ctx, group, sentinels, pods)
 		if err != nil {
 			return err
 		}
-		for i := range sentinels {
-			if sentinels[i].Name != pod.Name && !tracksPod(peers, &sentinels[i]) {
-				unsettled = "a Sentinel does not know every other Sentinel"
-			}
+		if reason != "" {
+			unsettled = reason
 		}
-		replicas, err := sentinel.SentinelReplicaStates(ctx, group)
-		if err != nil {
-			return err
-		}
-		for i := range pods {
-			if pods[i].Name != master.Name && !tracksPod(replicas, &pods[i]) {
-				unsettled = "a Sentinel does not track every pod of the set"
-			}
-		}
-		old, talking := otherPeers(sentinels, peers)
-		views = append(views, sentinelView{
-			service: sentinel, pod: pod.Name, master: master.Name, replicas: replicas,
-			oldPeers: old, talking: talking,
-		})
+		views = append(views, view)
 		return nil
 	})
 	if err == nil && unsettled == "" && len(views) != want {
 		unsettled = "a Sentinel was not read"
 	}
 	return views, unsettled, err
+}
+
+// healthyMaster returns the pod that the Sentinel names as master, or nil when it is no pod of the set, has
+// any other flag, or is not the one that another Sentinel named.
+func healthyMaster(fields map[string]string, pods []corev1.Pod, named string) *corev1.Pod {
+	master := podWithHost(pods, addressHost(fields["ip"]))
+	if master == nil || fields["flags"] != "master" || (named != "" && named != master.Name) {
+		return nil
+	}
+	return master
+}
+
+// read fills in what the Sentinel knows besides its master. It returns a reason unless that is every other
+// Sentinel and every other pod of the set.
+func (view *sentinelView) read(ctx context.Context, group string, sentinels, pods []corev1.Pod) (string, error) {
+	reason := ""
+	peers, err := view.service.SentinelPeerStates(ctx, group)
+	if err != nil {
+		return "", err
+	}
+	if !tracksOthers(peers, sentinels, view.pod) {
+		reason = "a Sentinel does not know every other Sentinel"
+	}
+	view.replicas, err = view.service.SentinelReplicaStates(ctx, group)
+	if err != nil {
+		return "", err
+	}
+	if !tracksOthers(view.replicas, pods, view.master) {
+		reason = "a Sentinel does not track every pod of the set"
+	}
+	view.oldPeers, view.talking = otherPeers(sentinels, peers)
+	return reason, nil
+}
+
+// tracksOthers reports whether the list has every pod except the one named self.
+func tracksOthers(states []redis.SentinelReplicaState, pods []corev1.Pod, self string) bool {
+	for i := range pods {
+		if pods[i].Name != self && !tracksPod(states, &pods[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// dropLivePeers drops the records of old Sentinels whose address is one of a Sentinel of the set now.
+func (h *healer) dropLivePeers(rs *rsvb2.RedisSentinel, sentinels []corev1.Pod) {
+	h.dropForgotten(rs, func(host string) bool {
+		peer, isPeer := strings.CutPrefix(host, peerKeyPrefix)
+		return isPeer && podWithHost(sentinels, peer) != nil
+	})
 }
 
 // otherPeers returns the other Sentinels that are no pod of the set: those that sent no hello for
