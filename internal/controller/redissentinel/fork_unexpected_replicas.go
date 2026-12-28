@@ -10,8 +10,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// reportUnexpectedReplicas (FORK) reports replicas that are connected to the master of this set but do
-// not belong to it. The operator does not change them: a person decides what is right. Without a check
+// reportUnexpectedReplicas (FORK) reports replicas that do not belong to this set but are connected to its
+// master, or that the resets of the Sentinels did not remove. A person has to look when that stays. Without a check
 // (nil) the last value stays, so that an alert does not clear by itself.
 func (r *RedisSentinelReconciler) reportUnexpectedReplicas(ctx context.Context, instance *rsvb2.RedisSentinel, hosts []string) {
 	if hosts == nil {
@@ -21,7 +21,7 @@ func (r *RedisSentinelReconciler) reportUnexpectedReplicas(ctx context.Context, 
 	if len(hosts) == 0 {
 		return
 	}
-	message := "Connected replicas that do not belong to this set: " + strings.Join(hosts, ", ")
+	message := "Replicas that do not belong to this set: " + strings.Join(hosts, ", ")
 	log.FromContext(ctx).Error(nil, message)
 	if r.Recorder != nil {
 		r.Recorder.Event(instance, corev1.EventTypeWarning, "UnexpectedReplica", message)

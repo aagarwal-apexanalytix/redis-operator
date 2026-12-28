@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"time"
 
 	commonapi "github.com/OT-CONTAINER-KIT/redis-operator/api/common/v1beta2"
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
@@ -34,9 +35,10 @@ type Healer interface {
 	// See: https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/#reconfiguring-sentinel-at-runtime
 	SentinelSet(ctx context.Context, rs *rsvb2.RedisSentinel, master string) error
 	SentinelReset(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) error
-	// SentinelForgetGoneReplicas (FORK) resets at most one Sentinel that lists an entry that no longer
-	// belongs to the set, and returns the entries that a reset cannot remove, or nil when it did not check.
-	SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) ([]string, error)
+	// SentinelForgetGoneReplicas (FORK) removes entries that no longer belong to the set from the
+	// Sentinels. It returns the entries that need a person, nil when it did not check, and whether to call
+	// it again soon.
+	SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) ([]string, bool, error)
 
 	// UpdateRedisRoleLabel publishes a confirmed masterPod exclusively and labels observed replicas.
 	// With no identified master it publishes each pod's observed role and clears unreachable
@@ -49,6 +51,9 @@ type healer struct {
 	k8s   kubernetes.Interface
 	// forgotten (FORK) holds when a Sentinel was reset for an entry.
 	forgotten sync.Map
+	// foreign (FORK) holds the foreignRecord of each address of another set.
+	foreign sync.Map
+	now     func() time.Time // time.Now when nil
 }
 
 func NewHealer(clientset kubernetes.Interface) Healer {

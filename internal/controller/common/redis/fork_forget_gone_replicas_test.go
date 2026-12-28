@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -29,10 +30,17 @@ type goneFixture struct {
 	readErr map[string]error
 	resets  []string
 	pods    []*corev1.Pod
-	check   func() error
+	// onReset, when set, changes the state of a Sentinel after its reset.
+	onReset  func(host string) error
+	attached []string // the replicas that the master itself lists
+	check    func() error
 	// connected is what the last check returned.
 	connected []string
+	soon      bool
 	lookups   int
+	// clock is moved by the tests.
+	clock time.Time
+	ctx   context.Context //nolint:containedctx // replaced by a test that reads the log
 }
 
 func (f *goneFixture) Connect(info *redisservice.ConnectionInfo) redisservice.Service {
@@ -59,7 +67,18 @@ func (s *goneSentinel) SentinelReplicaStates(context.Context, string) ([]redisse
 
 func (s *goneSentinel) SentinelReset(context.Context, string) error {
 	s.f.resets = append(s.f.resets, s.host)
+	if s.f.onReset != nil {
+		return s.f.onReset(s.host)
+	}
 	return nil
+}
+
+func (s *goneSentinel) ReplicationInfo(context.Context) (string, error) {
+	info := "# Replication\r\nrole:master\r\n"
+	for i, host := range s.f.attached {
+		info += fmt.Sprintf("slave%d:ip=%s,port=6379,state=online,offset=1,lag=0\r\n", i, host)
+	}
+	return info, s.f.readErr[s.host]
 }
 
 var goneSentinels = []string{"10.0.1.10", "10.0.1.11", "10.0.1.12"}
@@ -92,7 +111,8 @@ func newGoneFixture(t *testing.T, extra redisservice.SentinelReplicaState) *gone
 		f.states[host] = liveReplicas(extra)
 	}
 	f.k8s = k8sfake.NewSimpleClientset(objects...)
-	f.h = &healer{redis: f, k8s: f.k8s}
+	f.clock, f.ctx = time.Now(), t.Context()
+	f.h = &healer{redis: f, k8s: f.k8s, now: func() time.Time { return f.clock }}
 	f.k8s.PrependReactor("list", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
 		if a.GetNamespace() != "" {
 			return false, nil, nil
@@ -116,7 +136,7 @@ func newGoneFixture(t *testing.T, extra redisservice.SentinelReplicaState) *gone
 		return true, selected, nil
 	})
 	f.check = func() (err error) {
-		f.connected, err = f.h.SentinelForgetGoneReplicas(t.Context(), rs, rr)
+		f.connected, f.soon, err = f.h.SentinelForgetGoneReplicas(f.ctx, rs, rr)
 		return err
 	}
 	return f
@@ -170,7 +190,7 @@ func TestForgetGoneReplicasOneSentinelAtATime(t *testing.T) {
 func TestForgetEntryThatNoLongerBelongsToThisSet(t *testing.T) {
 	f := newGoneFixture(t, redisservice.SentinelReplicaState{Host: goneHost, MasterHost: "10.0.9.9"})
 	f.addPod(t, "other", map[string]string{"redis_setup_type": "replication"})
-	// The entry stays listed: every Sentinel is reset once and no more, with one lookup per pass.
+	// The entry stays listed: every Sentinel is reset once and no more in this time, with one lookup per pass.
 	for range 6 {
 		require.NoError(t, f.check())
 	}
@@ -218,13 +238,18 @@ func TestForgetGoneReplicasTellsNoCheckFromNoFinding(t *testing.T) {
 	require.Nil(t, f.connected)
 }
 
-func TestForgetEntriesThatAreDownFirst(t *testing.T) {
-	f := newGoneFixture(t, redisservice.SentinelReplicaState{Host: goneHost})
-	f.addPod(t, "other", map[string]string{"redis_setup_type": "replication"})
-	last := goneSentinels[2]
-	f.states[last] = append(f.states[last], redisservice.SentinelReplicaState{Host: "10.0.0.98", Down: true, DownFor: time.Hour})
+// A running cache of another set can lose its data, an entry that is down cannot do harm at once.
+func TestForgetRunningCacheOfAnotherSetFirst(t *testing.T) {
+	f := newGoneFixture(t, down(time.Hour))
+	f.states[goneSentinels[2]] = liveReplicas(redisservice.SentinelReplicaState{Host: "10.0.0.98"})
+	pod := newLabeledRedisPod("other-0", map[string]string{"redis_setup_type": "replication"}, "10.0.0.98", corev1.PodRunning, true)
+	pod.Namespace = "other"
+	require.NoError(t, f.k8s.Tracker().Add(pod))
 	require.NoError(t, f.check())
-	require.Equal(t, []string{last}, f.resets)
+	require.Equal(t, goneSentinels[2:], f.resets, "only the Sentinel that lists it")
+	f.states[goneSentinels[2]] = liveReplicas()
+	require.NoError(t, f.check())
+	require.Equal(t, []string{goneSentinels[2], goneSentinels[0]}, f.resets)
 }
 
 func TestForgetEntryFoundByTheSecondAddressOfAPod(t *testing.T) {
@@ -233,7 +258,7 @@ func TestForgetEntryFoundByTheSecondAddressOfAPod(t *testing.T) {
 	pod.Namespace, pod.Status.PodIPs = "other", []corev1.PodIP{{IP: "10.0.7.7"}, {IP: "fd00::99"}}
 	require.NoError(t, f.k8s.Tracker().Add(pod))
 	require.NoError(t, f.check())
-	require.Equal(t, goneSentinels[:1], f.resets)
+	require.Equal(t, goneSentinels, f.resets)
 }
 
 func TestForgetReplicaWhoseAddressBelongsToAnotherWorkload(t *testing.T) {

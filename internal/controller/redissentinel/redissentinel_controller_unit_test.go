@@ -172,6 +172,7 @@ type fakeHealer struct {
 	forgets                      int
 	forgetErr                    error
 	connected                    []string
+	soon                         bool
 	sets, resets                 int
 	monitorErr, setErr, resetErr error
 	monitoredMasters             []string
@@ -192,9 +193,9 @@ func (f *fakeHealer) SentinelReset(context.Context, *rsvb2.RedisSentinel, *rrvb2
 	return f.resetErr
 }
 
-func (f *fakeHealer) SentinelForgetGoneReplicas(context.Context, *rsvb2.RedisSentinel, *rrvb2.RedisReplication) ([]string, error) {
+func (f *fakeHealer) SentinelForgetGoneReplicas(context.Context, *rsvb2.RedisSentinel, *rrvb2.RedisReplication) ([]string, bool, error) {
 	f.forgets++
-	return f.connected, f.forgetErr
+	return f.connected, f.soon, f.forgetErr
 }
 
 func (f *fakeHealer) UpdateRedisRoleLabel(context.Context, string, map[string]string, *commonapi.ExistingPasswordSecret, *commonapi.TLSConfig, string) error {

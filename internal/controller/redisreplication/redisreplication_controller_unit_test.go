@@ -1388,8 +1388,8 @@ func (f *fakeHealer) SentinelReset(context.Context, *rsvb2.RedisSentinel, *rrvb2
 	return nil
 }
 
-func (f *fakeHealer) SentinelForgetGoneReplicas(context.Context, *rsvb2.RedisSentinel, *rrvb2.RedisReplication) ([]string, error) {
-	return nil, nil
+func (f *fakeHealer) SentinelForgetGoneReplicas(context.Context, *rsvb2.RedisSentinel, *rrvb2.RedisReplication) ([]string, bool, error) {
+	return nil, false, nil
 }
 
 func (f *fakeHealer) UpdateRedisRoleLabel(_ context.Context, _ string, _ map[string]string, _ *commonapi.ExistingPasswordSecret, _ *commonapi.TLSConfig, masterPod string) error {
