@@ -333,6 +333,14 @@ func TestRefuseEmptyMaster(t *testing.T) {
 		{name: "the same, the master that the set had", accepted: true, label: true, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
 			c.keyCountByHost, c.errByHost = nil, map[string]error{holder: errors.New("i/o timeout")}
 		}},
+		{name: "really empty, the node of the master is lost and Sentinel promoted a replica", named: empty, accepted: true, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, pods []*corev1.Pod) {
+			c.keyCountByHost, c.errByHost = nil, map[string]error{holder: errors.New("i/o timeout")}
+			c.infoByHost[empty] = replica("b", 5, "master_replid2:a\r\n")
+			pods[0].Labels = map[string]string{"app": "example-replication"}
+		}},
+		{name: "promoted without keys, a pod that can be read has data", named: empty, promote: o, others: []string{h}, holders: []string{h, o}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
+			c.infoByHost[empty] = replica("b", 5, "master_replid2:a\r\n")
+		}},
 		{name: "a pod of a lost node was created again and waits for a node", accepted: true, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, pods []*corev1.Pod) {
 			c.keyCountByHost = nil
 			pods[0].Labels = map[string]string{"app": "example-replication"}
@@ -391,4 +399,86 @@ func TestMissingPodWithStorageCanHoldData(t *testing.T) {
 	got, err = h.RefuseEmptyMaster(t.Context(), rr, "")
 	require.NoError(t, err)
 	require.Equal(t, []string{"example-replication-2"}, got.Unread)
+}
+
+// The link of a replica to the old address of the lost master looks up for a while.
+func TestReplicaWithTheHistoryOfTheLostMaster(t *testing.T) {
+	const master, holder = "10.0.0.10", "10.0.0.11"
+	for id, promote := range map[string]string{"a": "example-replication-1", "c": ""} {
+		t.Run("follows with history "+id, func(t *testing.T) {
+			rr, objects := newReplicationFixture(master, holder)
+			rr.Spec.Size = ptr.To(int32(2))
+			client := &fakeRedisClient{
+				isMasterByHost: map[string]bool{master: true},
+				keyCountByHost: map[string]int64{master: 500, holder: 500},
+				infoByHost:     map[string]string{master: "master_replid:a\r\n", holder: "master_replid:a\r\n"},
+			}
+			h := &healer{redis: client, k8s: k8sfake.NewSimpleClientset(objects...)}
+			got, err := h.RefuseEmptyMaster(t.Context(), rr, master)
+			require.NoError(t, err)
+			require.Nil(t, got)
+			// Back without data at a new address; another set can have the old one.
+			client.keyCountByHost[master] = 0
+			client.infoByHost[master] = "master_replid:b\r\n"
+			client.infoByHost[holder] = "master_replid:" + id + "\r\nmaster_host:10.0.9.9\r\nmaster_link_status:up\r\n"
+			for range 2 {
+				got, err = h.RefuseEmptyMaster(t.Context(), rr, master)
+				require.NoError(t, err)
+				require.NotNil(t, got)
+				require.Equal(t, promote, got.Promote)
+			}
+		})
+	}
+}
+
+// A replica that follows the name of a pod whose object is gone follows no other set.
+func TestReplicaOfAPodThatDoesNotExistNow(t *testing.T) {
+	rr, objects := newReplicationFixture("10.0.0.10", "10.0.0.11")
+	rr.Spec.Size = ptr.To(int32(3))
+	client := &fakeRedisClient{infoByHost: map[string]string{
+		"10.0.0.11": "master_host:" + podHostname("default", "example-replication-2") + "\r\nmaster_link_status:up\r\n",
+	}}
+	states, err := ReadSet(t.Context(), k8sfake.NewSimpleClientset(objects...), client, rr, []corev1.Pod{*objects[1].(*corev1.Pod), *objects[2].(*corev1.Pod)})
+	require.NoError(t, err)
+	require.Len(t, states, 2)
+	require.True(t, states[1].Read)
+}
+
+// The Sentinels name the pod that is back without data.
+func TestNamedEmptyMasterIsRefused(t *testing.T) {
+	for keys, want := range map[int64]string{0: "", 1: "example-replication-0"} {
+		t.Run(fmt.Sprintf("%d keys", keys), func(t *testing.T) {
+			rs, rr, objects := newSentinelFixture("10.0.1.10", "10.0.1.11", "10.0.1.12")
+			_, pods := newReplicationFixture("10.0.0.10", "10.0.0.11", "10.0.0.12")
+			named := sentinelMonitoringAddress(podHostname("default", "example-replication-0"))
+			client := &fakeRedisClient{
+				isMasterByHost:       map[string]bool{"10.0.0.10": true},
+				keyCountByHost:       map[string]int64{"10.0.0.10": keys, "10.0.0.11": 500, "10.0.0.12": 500},
+				sentinelMasterByHost: map[string]map[string]string{"10.0.1.10": named, "10.0.1.11": named, "10.0.1.12": named},
+			}
+			c := &checker{redis: client, k8s: k8sfake.NewSimpleClientset(append(objects, pods...)...)}
+			master, err := c.GetSentinelElectedMaster(t.Context(), rs, rr)
+			require.NoError(t, err)
+			require.Equal(t, want, master.Name)
+		})
+	}
+}
+
+// go-redis does not end a TLS dial or a read with the context.
+func TestAskAllDoesNotWaitForASilentServer(t *testing.T) {
+	silent := make(chan struct{})
+	defer close(silent)
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	begin := time.Now()
+	answers := askAll(ctx, []func(context.Context) (int, error){
+		func(context.Context) (int, error) { <-silent; return 1, nil },
+		func(context.Context) (int, error) { return 2, nil },
+		nil,
+	})
+	require.Less(t, time.Since(begin), 2*time.Second)
+	require.ErrorIs(t, answers[0].err, context.DeadlineExceeded)
+	require.NoError(t, answers[1].err)
+	require.Equal(t, 2, answers[1].value)
+	require.Error(t, answers[2].err)
 }

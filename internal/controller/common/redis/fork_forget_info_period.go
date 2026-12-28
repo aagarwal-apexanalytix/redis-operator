@@ -60,7 +60,8 @@ func (h *healer) shortenOne(ctx context.Context, key string, sentinel redis.Serv
 	return sentinel.SetSentinelInfoPeriod(ctx, roundInfoPeriod)
 }
 
-// awaitReplicas waits until the Sentinels track every pod of the set again. It returns false when it gave up.
+// awaitReplicas waits until the Sentinels track every pod of the set again. It returns false when it gave up. A
+// Sentinel that refused the short INFO period is not in views: WatchMaster covers a loss of the master there.
 func (h *healer) awaitReplicas(ctx context.Context, group string, pods []corev1.Pod, views []sentinelView) bool {
 	pause := h.pause
 	if pause == nil {

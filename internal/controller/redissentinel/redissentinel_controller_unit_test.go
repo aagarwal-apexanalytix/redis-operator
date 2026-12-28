@@ -270,6 +270,10 @@ func (s *electionService) IsMaster(context.Context) (bool, error) {
 	return s.host == s.client.redisIP, nil
 }
 
+func (s *electionService) DataState(context.Context) (redis.DataState, error) {
+	return redis.DataState{Master: s.host == s.client.redisIP, Keys: 1}, nil
+}
+
 func (s *electionService) GetAttachedReplicaCount(context.Context) (int, error) {
 	s.client.fallbackProbes++
 	return 0, nil

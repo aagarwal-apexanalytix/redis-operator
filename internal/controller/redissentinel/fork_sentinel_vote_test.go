@@ -39,6 +39,10 @@ func (s voteRedisService) IsMaster(context.Context) (bool, error) {
 	return s.host == "10.0.0.10" || s.host == "10.0.0.12", nil
 }
 
+func (s voteRedisService) DataState(context.Context) (redis.DataState, error) {
+	return redis.DataState{Master: s.host != "10.0.0.11", Keys: 1}, nil
+}
+
 func (s voteRedisService) ReplicationInfo(context.Context) (string, error) {
 	if s.host == "10.0.0.10" {
 		return "connected_slaves:2\r\nslave0:ip=10.0.9.175,port=65536,state=online\r\nslave1:ip=10.0.0.11,port=6379,state=online\r\n", nil

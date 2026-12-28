@@ -65,6 +65,22 @@ func TestReplaceEmptyMaster(t *testing.T) {
 		require.Zero(t, look(t, r, instance, nil))
 		require.Zero(t, gauge(instance))
 	})
+	// The whole round, for a set with and without several masters: nothing links a pod to the empty one before.
+	for name, masters := range map[string][]string{"one master": {e}, "several masters": {e, h}} {
+		t.Run("without Sentinel, "+name, func(t *testing.T) {
+			r, instance, linked, now := start(t, promotable("1"))
+			r.RedisReplicationTopology = topologyOf(masters, []string{o}, nil)
+			r.AttachedReplicasKnown = knownAttached(true)
+			for range 2 {
+				result, err := r.reconcileReplication(t.Context(), instance)
+				require.NoError(t, err)
+				require.True(t, result.Requeue)
+				*now = now.Add(emptyMasterLook)
+			}
+			require.Equal(t, []string{"master " + h, h, e, o}, *linked)
+			require.Equal(t, h, instance.Status.MasterNode)
+		})
+	}
 	t.Run("another pod between the looks", func(t *testing.T) {
 		r, instance, linked, now := start(t, promotable("1"))
 		look(t, r, instance, nil)

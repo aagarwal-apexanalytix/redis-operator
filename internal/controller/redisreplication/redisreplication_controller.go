@@ -68,6 +68,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	if k8sutils.IsDeleted(instance) {
+		// FORK: no alarm for a set that is gone.
+		r.emptyMasters.Delete(req.NamespacedName)
+		monitoring.RedisReplicationEmptyMasterRefused.DeleteLabelValues(req.Namespace, req.Name)
 		if err := k8sutils.HandleRedisReplicationFinalizer(ctx, r.Client, instance, RedisReplicationFinalizer); err != nil {
 			return intctrlutil.RequeueE(ctx, err, "")
 		}

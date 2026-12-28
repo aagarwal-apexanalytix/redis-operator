@@ -33,7 +33,8 @@ func (e *EmptyMaster) Error() string {
 // copy has its own.
 //
 // When no pod that can be read has data, only a pod that is not the published master is refused: a set that is
-// really empty must not lose its master because the node of a replica is gone.
+// really empty must not lose its master because the node of a replica is gone. Nor one that was promoted because
+// the node of the master is gone: it has a second replication id, a pod that is back without data has one.
 func JudgeMaster(name string, states []PodState) *EmptyMaster {
 	at := slices.IndexFunc(states, func(state PodState) bool { return state.Pod.Name == name })
 	if at < 0 || !states[at].Read || states[at].Keys > 0 {
@@ -54,7 +55,7 @@ func JudgeMaster(name string, states []PodState) *EmptyMaster {
 		}
 	}
 	published := master.Pod.Labels[common.RedisRoleLabelKey] == common.RedisRoleLabelMaster
-	if len(refused.Holders) == 0 && (published || len(refused.Unread) == 0) {
+	if len(refused.Holders) == 0 && (published || len(master.IDs) > 1 || len(refused.Unread) == 0) {
 		return nil
 	}
 	return refused
@@ -79,7 +80,7 @@ func (h *healer) RefuseEmptyMaster(ctx context.Context, rr *rrvb2.RedisReplicati
 	if err != nil {
 		return nil, err
 	}
-	states, err := ReadSet(ctx, h.k8s, h.redis, rr, pods, named)
+	states, err := h.readSet(ctx, rr, pods, named)
 	if err != nil {
 		return nil, err
 	}
@@ -137,7 +138,7 @@ func (e *EmptyMaster) choose(master *PodState, states []PodState, size int, byNa
 		if !slices.Contains(e.Holders, state.Pod.Name) {
 			continue
 		}
-		if best != nil && !slices.ContainsFunc(state.IDs, func(id string) bool { return slices.Contains(best.IDs, id) }) {
+		if best != nil && !shareHistory(state.IDs, best.IDs) {
 			return
 		}
 		if best == nil || state.Offset > best.Offset {
@@ -180,7 +181,7 @@ func (c *checker) unlessRefused(ctx context.Context, rr *rrvb2.RedisReplication,
 		return corev1.Pod{}, err
 	}
 	if refused := JudgeMaster(pod.Name, states); refused != nil {
-		log.FromContext(ctx).Error(refused, "Not pointing the Sentinels at an empty master")
+		log.FromContext(ctx).Info("Not pointing the Sentinels at an empty master", "reason", refused.Error())
 		return corev1.Pod{}, nil
 	}
 	return pod, nil
