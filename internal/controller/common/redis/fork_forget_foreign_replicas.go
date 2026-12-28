@@ -23,7 +23,9 @@ const (
 	foreignSetWait = time.Minute
 	// foreignHunt is how long the check runs more often for an address that is connected.
 	foreignHunt = 30 * time.Minute
-	// foreignForgetAfter allows new rounds after the last one, and a new hunt after the address was gone.
+	// foreignGoneAfter without the address makes the next time a new mix-up with its own hunt.
+	foreignGoneAfter = 5 * time.Minute
+	// foreignForgetAfter allows new rounds, and a new hunt, after the last round.
 	foreignForgetAfter = time.Hour
 )
 
@@ -53,14 +55,18 @@ func (h *healer) foreignRecordOf(rs *rsvb2.RedisSentinel, host string) foreignRe
 		}
 		return true
 	})
-	record := foreignRecord{first: now}
+	record := foreignRecord{first: now, last: now}
 	if value, ok := h.foreign.Load(foreignKey(rs, host)); ok {
 		record = value.(foreignRecord)
 	}
-	record.last = now
-	if now.Sub(record.round) >= foreignForgetAfter {
+	newRounds := record.rounds > 0 && now.Sub(record.round) >= foreignForgetAfter
+	if newRounds {
 		record.rounds = 0
 	}
+	if newRounds || now.Sub(record.last) >= foreignGoneAfter {
+		record.first = now
+	}
+	record.last = now
 	h.foreign.Store(foreignKey(rs, host), record)
 	return record
 }
@@ -69,7 +75,13 @@ func (h *healer) foreignRecordOf(rs *rsvb2.RedisSentinel, host string) foreignRe
 // back at its own master.
 func (h *healer) huntForeign(rs *rsvb2.RedisSentinel, host string) bool {
 	record, now := h.foreignRecordOf(rs, host), h.clock()
-	return record.rounds < foreignRounds && now.Sub(record.round) >= foreignRoundWait && now.Sub(record.first) < foreignHunt
+	if record.rounds >= foreignRounds {
+		return false
+	}
+	if record.repeat {
+		return now.Sub(record.round) < foreignHunt
+	}
+	return now.Sub(record.round) >= foreignRoundWait && now.Sub(record.first) < foreignHunt
 }
 
 // mustRepeat reports whether a reset of the last round of this set failed some seconds ago.
@@ -143,7 +155,8 @@ func detachedReplica(pods []corev1.Pod, master string, attached []string) string
 // master dies before that, no Sentinel knows a replica and there is no failover, also not later: the set
 // waits until the pod of the master is back. Replicas that reach it again on their own copy it, and when it
 // came back without data, theirs is gone too. Those that do not are attached by the RedisReplication
-// controller, which refuses an empty master while a replica holds data: that needs a person. That is why
+// controller, which refuses an empty master while a replica holds data: that needs a person. Replicas
+// linked by the name of the master's pod reach it on their own, so there the loss is what to expect. That is why
 // there are few rounds, and none while something else is wrong with the set.
 //
 // It returns the hosts for which the limit is reached, and whether Sentinels were reset.

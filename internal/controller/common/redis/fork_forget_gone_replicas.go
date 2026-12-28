@@ -56,7 +56,7 @@ func (h *healer) SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.Redis
 	}
 	views, unsettled, err := h.settledSentinels(ctx, rs, pods)
 	if err != nil {
-		return nil, false, err
+		return nil, h.mustRepeat(rs), err
 	}
 	if unsettled != "" {
 		logger.Info("Not checking the entries of the Sentinels: they are not settled", "reason", unsettled)
@@ -65,13 +65,13 @@ func (h *healer) SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.Redis
 
 	stale, err := h.staleEntries(ctx, pods, views)
 	if err != nil {
-		return nil, false, err
+		return nil, h.mustRepeat(rs), err
 	}
 	if err := h.dropAttached(ctx, rr, pods, views[0].master, &stale); err != nil {
 		if len(stale.held) == 0 {
-			return nil, false, err
+			return nil, h.mustRepeat(rs), err
 		}
-		return stale.held, false, err
+		return stale.held, h.mustRepeat(rs), err
 	}
 	gaveUp, reset, err := h.forgetForeign(ctx, rs, stale.foreign)
 	report := append(stale.held, gaveUp...)

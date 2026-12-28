@@ -312,3 +312,80 @@ func TestKeepTheRoundsForTwoAddressesApart(t *testing.T) {
 	require.NoError(t, m.check())
 	require.Len(t, m.resets, 6)
 }
+
+func TestLookSoonAfterAFailedRound(t *testing.T) {
+	failed := func(t *testing.T) *mixUp {
+		t.Helper()
+		m := newMixUp(t)
+		good := m.onReset
+		m.onReset = func(host string) error {
+			if host == goneSentinels[1] {
+				return errors.New("i/o timeout")
+			}
+			return good(host)
+		}
+		require.Error(t, m.check())
+		return m
+	}
+	t.Run("the Sentinel still cannot be read", func(t *testing.T) {
+		m := failed(t)
+		m.readErr[goneSentinels[1]] = errors.New("i/o timeout")
+		require.Error(t, m.check())
+		require.True(t, m.soon)
+		m.clock = m.clock.Add(foreignSetWait)
+		require.Error(t, m.check())
+		require.False(t, m.soon, "not for long")
+	})
+	t.Run("the cache is connected again", func(t *testing.T) {
+		m := failed(t)
+		m.takeOver()
+		m.clock = m.clock.Add(foreignSetWait)
+		require.NoError(t, m.check())
+		require.True(t, m.soon)
+		m.clock = m.clock.Add(foreignHunt)
+		require.NoError(t, m.check())
+		require.False(t, m.soon, "not for hours")
+	})
+}
+
+func TestLookOftenAgainForTheNextMixUp(t *testing.T) {
+	t.Run("the address was gone for some minutes", func(t *testing.T) {
+		m := newMixUp(t)
+		require.NoError(t, m.check())
+		require.Empty(t, m.listedBy())
+		m.clock = m.clock.Add(40 * time.Minute)
+		for _, host := range goneSentinels {
+			m.states[host] = append(m.states[host], redisservice.SentinelReplicaState{Host: goneHost})
+		}
+		m.takeOver()
+		require.NoError(t, m.check())
+		require.True(t, m.soon)
+	})
+	t.Run("new rounds are allowed after the limit", func(t *testing.T) {
+		m := newMixUp(t)
+		m.onReset = func(string) error { return nil }
+		for range foreignRounds {
+			require.NoError(t, m.check())
+			m.clock = m.clock.Add(foreignRoundWait)
+		}
+		require.Len(t, m.resets, 9)
+		m.takeOver()
+		// Never unseen for long enough to count as gone.
+		for range 12 {
+			require.NoError(t, m.check())
+			require.False(t, m.soon)
+			m.clock = m.clock.Add(foreignGoneAfter - time.Second)
+		}
+		require.NoError(t, m.check())
+		require.True(t, m.soon)
+	})
+}
+
+func TestDropOldRecordsOfOtherAddresses(t *testing.T) {
+	m := newMixUp(t)
+	const old = "ns/set/10.0.0.50"
+	m.h.foreign.Store(old, foreignRecord{last: m.clock.Add(-foreignForgetAfter)})
+	require.NoError(t, m.check())
+	_, found := m.h.foreign.Load(old)
+	require.False(t, found)
+}
