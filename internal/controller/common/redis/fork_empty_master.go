@@ -16,6 +16,11 @@ type EmptyMaster struct {
 	Master string
 	// Holders have data and do not follow the pod, Unread cannot be read and may have data.
 	Holders, Unread []string
+	// Promote is the pod to use instead, "" when that is not safe. Others are the remaining pods that answer.
+	Promote string
+	Others  []string
+	// Key changes when one of the two pods is replaced.
+	Key string
 }
 
 func (e *EmptyMaster) Error() string {
@@ -41,6 +46,7 @@ func JudgeMaster(name string, states []PodState) *EmptyMaster {
 		})
 		switch {
 		case state.Pod.Name == name || follows:
+		case !state.Read && neverStarted(&state.Pod):
 		case !state.Read:
 			refused.Unread = append(refused.Unread, state.Pod.Name)
 		case state.Keys > 0:
@@ -52,6 +58,118 @@ func JudgeMaster(name string, states []PodState) *EmptyMaster {
 		return nil
 	}
 	return refused
+}
+
+// neverStarted reports whether the pod cannot hold data: nothing ran in it yet and it has no volume from before.
+func neverStarted(pod *corev1.Pod) bool {
+	return pod.Status.Phase == corev1.PodPending && !slices.ContainsFunc(pod.Spec.Volumes, func(volume corev1.Volume) bool {
+		return volume.PersistentVolumeClaim != nil
+	})
+}
+
+// RefuseEmptyMaster (FORK) returns the empty pod that is about to be the master of the set although another one
+// can hold the data, nil when there is none. That pod loses the label that sends clients to it. named is the
+// address that the Sentinels name.
+func (h *healer) RefuseEmptyMaster(ctx context.Context, rr *rrvb2.RedisReplication, named string) (*EmptyMaster, error) {
+	size := int(rr.Spec.GetReplicationCounts("replication"))
+	if size < 2 {
+		return nil, nil
+	}
+	pods, err := PodsOfStatefulSet(ctx, h.k8s, rr.Namespace, rr.GetStatefulSetName())
+	if err != nil {
+		return nil, err
+	}
+	states, err := ReadSet(ctx, h.k8s, h.redis, rr, pods, named)
+	if err != nil {
+		return nil, err
+	}
+	master, byName := emptyCandidate(states, named, rr.Status.MasterNode)
+	if master == nil {
+		return nil, nil
+	}
+	refused := JudgeMaster(master.Pod.Name, states)
+	if refused == nil {
+		return nil, nil
+	}
+	refused.choose(master, states, size, byName)
+	if master.Pod.Labels[common.RedisRoleLabelKey] == common.RedisRoleLabelMaster {
+		return refused, h.removeRoleLabel(ctx, rr.Namespace, master.Pod.Name)
+	}
+	return refused, nil
+}
+
+// emptyCandidate returns the pod that would be taken when it holds no keys: the one that the Sentinels name, else
+// the recorded one, else any master. The second result tells whether the Sentinels name it.
+func emptyCandidate(states []PodState, named, recorded string) (*PodState, bool) {
+	empty := func(state *PodState) *PodState {
+		if state.Read && state.Master && state.Keys == 0 {
+			return state
+		}
+		return nil
+	}
+	if state := stateOf(states, named); named != "" && state != nil {
+		return empty(state), true
+	}
+	for i := range states {
+		if states[i].Pod.Name == recorded && states[i].Read && states[i].Master {
+			return empty(&states[i]), false
+		}
+	}
+	for i := range states {
+		if state := empty(&states[i]); state != nil {
+			return state, false
+		}
+	}
+	return nil, false
+}
+
+// choose looks for the pod to promote. All pods must be read, except when the Sentinels name the empty pod: they
+// link the pods that have data to it, so waiting would lose that. Nobody may follow the empty pod, and the pods
+// with data must have the same history: offsets of different ones say nothing.
+func (e *EmptyMaster) choose(master *PodState, states []PodState, size int, byName bool) {
+	var best *PodState
+	read := 0
+	for i := range states {
+		state := &states[i]
+		if state.Read {
+			read++
+		}
+		if !slices.Contains(e.Holders, state.Pod.Name) {
+			continue
+		}
+		if best != nil && !slices.ContainsFunc(state.IDs, func(id string) bool { return slices.Contains(best.IDs, id) }) {
+			return
+		}
+		if best == nil || state.Offset > best.Offset {
+			best = state
+		}
+	}
+	followed := slices.ContainsFunc(states, func(state PodState) bool {
+		return slices.ContainsFunc(master.Attached, func(host string) bool {
+			return podWithHost([]corev1.Pod{state.Pod}, addressHost(host)) != nil
+		})
+	})
+	if best == nil || followed || (read < size && !byName) {
+		return
+	}
+	e.Promote, e.Key = best.Pod.Name, string(master.Pod.UID)+"/"+string(best.Pod.UID)
+	for _, state := range states {
+		if state.Read && state.Pod.Name != e.Master && state.Pod.Name != e.Promote {
+			e.Others = append(e.Others, state.Pod.Name)
+		}
+	}
+}
+
+// HoldFailovers (FORK) keeps both controllers from asking for a failover while a pod is promoted directly. It
+// returns false when one can be running.
+func (h *healer) HoldFailovers(rr *rrvb2.RedisReplication) (free bool) {
+	h.masters.change(rr.Namespace+"/"+rr.Name, func(record *masterRecord) {
+		free = record.asked.IsZero() || h.clock().Sub(record.asked) >= failoverPause
+		if free {
+			record.asked = h.clock()
+		}
+	})
+	return free
 }
 
 // unlessRefused returns the pod, or none when it is empty and another one can hold the data. The Sentinels

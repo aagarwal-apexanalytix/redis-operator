@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -73,6 +75,13 @@ func ReadSet(ctx context.Context, k8s kubernetes.Interface, client redis.Client,
 		}(&states[i], client.Connect(conn))
 	}
 	wait.Wait()
+	// The volume of a pod that does not exist now can hold data.
+	for i := 0; rr.Spec.Storage != nil && i < int(rr.Spec.GetReplicationCounts("replication")); i++ {
+		name := rr.GetStatefulSetName() + "-" + strconv.Itoa(i)
+		if !slices.ContainsFunc(pods, func(pod corev1.Pod) bool { return pod.Name == name }) {
+			states = append(states, PodState{Pod: corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: rr.Namespace}}})
+		}
+	}
 	return states, nil
 }
 
@@ -192,6 +201,8 @@ func (h *healer) forceFailover(ctx context.Context, req failoverRequest) (runnin
 			// The command may have arrived.
 			return true, err
 		}
+		// A Sentinel that does not know the command or may not run it will not do so later.
+		started = started || !strings.HasPrefix(answer, "NOGOODSLAVE")
 		logger.Info("WARNING: a Sentinel refused to start a failover", "sentinel", ref.Pod, "error", answer)
 	}
 	return false, nil

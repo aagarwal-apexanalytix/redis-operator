@@ -1394,6 +1394,7 @@ func (f *fakeStatefulSetService) GetStatefulSetReplicas(context.Context, string,
 }
 
 type fakeHealer struct {
+	empty        *redischecker.EmptyMaster
 	updateCalled bool
 	master       string
 }
@@ -1417,6 +1418,12 @@ func (f *fakeHealer) SentinelForgetGoneReplicas(context.Context, *rsvb2.RedisSen
 func (f *fakeHealer) WatchMaster(context.Context, *rrvb2.RedisReplication, *redischecker.SentinelVoters) (time.Duration, bool, error) {
 	return 0, false, nil
 }
+
+func (f *fakeHealer) RefuseEmptyMaster(context.Context, *rrvb2.RedisReplication, string) (*redischecker.EmptyMaster, error) {
+	return f.empty, nil
+}
+
+func (f *fakeHealer) HoldFailovers(*rrvb2.RedisReplication) bool { return true }
 
 func (f *fakeHealer) UpdateRedisRoleLabel(_ context.Context, _ string, _ map[string]string, _ *commonapi.ExistingPasswordSecret, _ *commonapi.TLSConfig, masterPod string) error {
 	f.updateCalled = true

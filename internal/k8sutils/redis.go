@@ -1512,6 +1512,7 @@ func createMasterSlaveReplication(ctx context.Context, client kubernetes.Interfa
 		return err
 	}
 
+	var errs []error
 	for i := 0; i < len(masterPods); i++ {
 		if masterPods[i] != realMasterPod {
 			redisClient := makeClient(masterPods[i])
@@ -1558,12 +1559,13 @@ func createMasterSlaveReplication(ctx context.Context, client kubernetes.Interfa
 			err := redisClient.SlaveOf(ctx, realMasterAddr, redisReplicationPort).Err()
 			if err != nil {
 				log.FromContext(ctx).Error(err, "Failed to set", "pod", masterPods[i], "to slave of", realMasterPod, "masterAddr", realMasterAddr)
-				return err
+				// FORK: the others must not stay masters because one does not answer.
+				errs = append(errs, fmt.Errorf("link %s to %s: %w", masterPods[i], realMasterPod, err))
 			}
 		}
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 // GetRedisReplicationAttachedSlaves returns how many pods of the set replicate from the pod, or -1 on error.

@@ -42,6 +42,10 @@ type Healer interface {
 
 	// WatchMaster (FORK) asks for a failover when the master is lost and nobody starts one.
 	WatchMaster(ctx context.Context, rr *rrvb2.RedisReplication, voters *SentinelVoters) (again time.Duration, skip bool, err error)
+	// RefuseEmptyMaster (FORK) finds an empty pod that must not be the master and takes its master label away.
+	RefuseEmptyMaster(ctx context.Context, rr *rrvb2.RedisReplication, named string) (*EmptyMaster, error)
+	// HoldFailovers (FORK) must return true before a pod is promoted without Sentinel.
+	HoldFailovers(rr *rrvb2.RedisReplication) bool
 
 	// UpdateRedisRoleLabel publishes a confirmed masterPod exclusively and labels observed replicas.
 	// With no identified master it publishes each pod's observed role and clears unreachable

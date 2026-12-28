@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
@@ -23,6 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -52,6 +54,9 @@ type Reconciler struct {
 	DriftedReplicas                func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, string, []string, bool) ([]string, error)
 	ConfigureSentinel              func(context.Context, *rrvb2.RedisReplication, string) error
 	sentinelClient                 redis.Client
+	Recorder                       record.EventRecorder // FORK
+	emptyMasters                   sync.Map             // FORK: the emptyMasterRecord of each set
+	now                            func() time.Time     // FORK: time.Now when nil
 }
 
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -113,6 +118,9 @@ func (r *Reconciler) reconcileReplication(ctx context.Context, instance *rrvb2.R
 	round := replicationRound{observation: obs, recheck: func(readReplicas bool) (*redishealer.SentinelObservation, error) {
 		return r.observeSentinels(ctx, instance, readReplicas)
 	}}
+	if result, err := r.replaceEmptyMaster(ctx, instance, &round); err != nil || result.Requeue {
+		return result, err
+	}
 	result, err := r.reconcileRedisLinks(ctx, instance, &round)
 	if err != nil || result.Requeue {
 		return result, err

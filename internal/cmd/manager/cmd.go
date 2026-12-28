@@ -265,6 +265,7 @@ func setupControllers(mgr ctrl.Manager, k8sClient kubernetes.Interface, maxConcu
 		return err
 	}
 	if err := (&redisreplicationcontroller.Reconciler{
+		Recorder:    mgr.GetEventRecorderFor("redisreplication-controller"),
 		Client:      mgr.GetClient(),
 		K8sClient:   k8sClient,
 		Healer:      healer,

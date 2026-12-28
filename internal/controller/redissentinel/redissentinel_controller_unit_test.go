@@ -202,6 +202,12 @@ func (f *fakeHealer) WatchMaster(context.Context, *rrvb2.RedisReplication, *redi
 	return 0, false, nil
 }
 
+func (f *fakeHealer) RefuseEmptyMaster(context.Context, *rrvb2.RedisReplication, string) (*redischecker.EmptyMaster, error) {
+	return nil, nil
+}
+
+func (f *fakeHealer) HoldFailovers(*rrvb2.RedisReplication) bool { return true }
+
 func (f *fakeHealer) UpdateRedisRoleLabel(context.Context, string, map[string]string, *commonapi.ExistingPasswordSecret, *commonapi.TLSConfig, string) error {
 	return nil
 }
