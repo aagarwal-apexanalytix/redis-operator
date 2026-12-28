@@ -78,7 +78,7 @@ func (r *masterRecords) readSet(ctx context.Context, k8s kubernetes.Interface, c
 	for i := range states {
 		states[i].Read = states[i].Read && hasOwnData(states[i].DataState, members, known)
 	}
-	return append(states, unseenVolumes(rr, missing)...), nil
+	return slices.Concat(states, unseenVolumes(rr, missing)), nil
 }
 
 func missingPods(rr *rrvb2.RedisReplication, pods []corev1.Pod) (missing []corev1.Pod) {
