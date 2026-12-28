@@ -397,12 +397,8 @@ func TestReconcileAbortsRepairWhenSentinelRecheckFails(t *testing.T) {
 				return k8sutils.RedisReplicationTopology{Masters: []string{pod0, pod1, pod2}}, nil
 			}
 			result, err := f.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.inst)})
-			if failure == "replica lookup" {
-				require.ErrorIs(t, err, lookupErr)
-			} else {
-				require.NoError(t, err)
-				require.Equal(t, 5*time.Second, result.RequeueAfter)
-			}
+			require.NoError(t, err)
+			require.Equal(t, 5*time.Second, result.RequeueAfter)
 			require.Empty(t, f.writes)
 			require.Empty(t, f.configured)
 		})

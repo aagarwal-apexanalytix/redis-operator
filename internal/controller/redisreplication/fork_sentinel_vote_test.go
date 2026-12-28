@@ -25,6 +25,7 @@ import (
 type sentinelAnswers struct {
 	masters  map[string]map[string]string
 	replicas []string
+	refusing map[string]bool // those that do not give their replicas
 }
 
 func (a sentinelAnswers) Connect(info *redis.ConnectionInfo) redis.Service {
@@ -46,6 +47,9 @@ func (s *sentinelAnswer) SentinelMaster(context.Context, string) (map[string]str
 }
 
 func (s *sentinelAnswer) SentinelReplicas(context.Context, string) ([]string, error) {
+	if s.all.refusing[s.host] {
+		return nil, errors.New("NOPERM")
+	}
 	return s.all.replicas, nil
 }
 
@@ -66,6 +70,7 @@ type voteCase struct {
 	masters, slaves []string
 	sentinels       []map[string]string // nil: no RedisSentinel resource; fewer than 3: the others have no pod
 	unreachable     int                 // sentinels at the end of the list that run but do not answer
+	refusing        int                 // sentinels at the start of the list that refuse SENTINEL REPLICAS
 	tracked         []string            // pods Sentinel knows as replicas
 	drifted         []string
 	noCopies        bool     // no master has a pod of the set attached
@@ -91,7 +96,7 @@ func reconcileVote(t *testing.T, tt voteCase) voteResult {
 		objs = append(objs, newRunningPodForTest("default", pod, voteIPs[pod], labels, true))
 	}
 	crs := []client.Object{instance}
-	answers := sentinelAnswers{masters: map[string]map[string]string{}}
+	answers := sentinelAnswers{masters: map[string]map[string]string{}, refusing: map[string]bool{}}
 	for _, pod := range tt.tracked {
 		answers.replicas = append(answers.replicas, voteIPs[pod]+":6379")
 	}
@@ -106,6 +111,7 @@ func reconcileVote(t *testing.T, tt voteCase) voteResult {
 		for i, fields := range tt.sentinels {
 			ip := fmt.Sprintf("10.0.1.1%d", i)
 			objs = append(objs, newRunningPodForTest("default", fmt.Sprintf("%s-%d", rs.GetStatefulSetName(), i), ip, sentinelLabels, false))
+			answers.refusing[ip] = i < tt.refusing
 			if i < len(tt.sentinels)-tt.unreachable {
 				answers.masters[ip] = fields
 			}
@@ -320,6 +326,24 @@ func TestReconcileRedisFollowsStandaloneSentinels(t *testing.T) {
 			got := reconcileVote(t, tt.voteCase)
 			assert.Equal(t, tt.wantLinkTo, got.linkedTo, "linked to")
 			assert.Equal(t, tt.wantStatus, got.status, "recorded master")
+		})
+	}
+}
+
+// A replaced pod comes back as a master. One Sentinel that does not answer must not keep it out.
+func TestReconcileAttachesANewPodWithAQuorumOfTheSentinels(t *testing.T) {
+	for _, tt := range []struct {
+		refusing, unreachable int
+		want                  string
+	}{{0, 0, voteOld}, {1, 0, voteOld}, {0, 1, voteOld}, {2, 0, ""}, {3, 0, ""}, {1, 1, ""}, {0, 2, ""}} {
+		t.Run(fmt.Sprintf("%d refuse, %d are down", tt.refusing, tt.unreachable), func(t *testing.T) {
+			got := reconcileVote(t, voteCase{
+				masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
+				sentinels: []map[string]string{names(voteOld, "7"), names(voteOld, "7"), names(voteOld, "7")},
+				refusing:  tt.refusing, unreachable: tt.unreachable,
+			})
+			assert.Equal(t, tt.want, got.linkedTo)
+			assert.Equal(t, voteOld, got.status)
 		})
 	}
 }

@@ -11,7 +11,7 @@ import (
 	"k8s.io/client-go/tools/record"
 )
 
-// The reset runs once per version. An entry that turns stale later needs a check on every pass.
+// An entry can turn stale at any time, so it needs a check on every pass.
 func TestReconcileSentinelChecksForGoneReplicasOnEveryPass(t *testing.T) {
 	healer := &fakeHealer{}
 	r, instance := failoverInProgressSentinelReconciler(t, &fakeChecker{}, healer)
@@ -22,7 +22,7 @@ func TestReconcileSentinelChecksForGoneReplicasOnEveryPass(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, sentinelResyncInterval, result.RequeueAfter)
 	}
-	require.Equal(t, 1, healer.resets)
+	require.Zero(t, healer.resets)
 	require.Equal(t, 3, healer.forgets)
 
 	healer.soon = true
@@ -38,7 +38,7 @@ func TestReconcileSentinelChecksForGoneReplicasOnEveryPass(t *testing.T) {
 	result, err = r.configureSentinels(t.Context(), instance, rr, master)
 	require.NoError(t, err)
 	require.Equal(t, sentinelResyncInterval, result.RequeueAfter)
-	require.Equal(t, 1, healer.resets)
+	require.Zero(t, healer.resets)
 }
 
 func TestReconcileSentinelReportsUnexpectedReplicas(t *testing.T) {

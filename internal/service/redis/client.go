@@ -108,6 +108,8 @@ type SentinelReplicaState struct {
 	Down       bool
 	DownFor    time.Duration
 	MasterHost string
+	// Silent is the time since the last hello of another Sentinel, negative when unknown; 0 for a replica.
+	Silent time.Duration
 }
 
 type InfoSentinelResult struct {
@@ -499,6 +501,12 @@ func (c *service) sentinelStates(ctx context.Context, list, group string) ([]Sen
 		// A server that now answers as a master keeps the link fields of the replica that was there before.
 		if replica["role-reported"] == "slave" && replica["master-link-status"] == "ok" {
 			state.MasterHost = NormalizeHost(replica["master-host"])
+		}
+		if list == "SENTINELS" {
+			state.Silent = -1
+			if ms, err := strconv.ParseInt(replica["last-hello-message"], 10, 64); err == nil && ms >= 0 {
+				state.Silent = time.Duration(ms) * time.Millisecond
+			}
 		}
 		for _, flag := range strings.Split(replica["flags"], ",") {
 			state.Down = state.Down || flag == "s_down"

@@ -340,14 +340,15 @@ func TestConfigureSentinelsPeriodicResyncAndResetInputs(t *testing.T) {
 		require.Equal(t, 30*time.Second, result.RequeueAfter)
 		require.Equal(t, wantResets, healer.resets)
 	}
-	reconcile(1)
-	reconcile(1)
+	// FORK: never through SentinelReset, see SentinelForgetGoneReplicas.
+	reconcile(0)
+	reconcile(0)
 	rs.Generation++
-	reconcile(2)
+	reconcile(0)
 	rr.ResourceVersion = "2"
-	reconcile(3)
+	reconcile(0)
 	master.Status.PodIP = "10.0.0.11"
-	reconcile(4)
+	reconcile(0)
 	require.Len(t, healer.monitoredMasters, 5)
 	require.Equal(t, 5, healer.sets)
 }
@@ -366,11 +367,11 @@ func TestConfigureSentinelsRetriesUntilConverged(t *testing.T) {
 			r, rs := failoverInProgressSentinelReconciler(t, checker, healer)
 			rr := &rrvb2.RedisReplication{}
 			master := podWithIP("redis-0", "10.0.0.10")
-			for _, wantResets := range []int{1, 2, 2} {
+			for range 3 {
 				result, err := r.configureSentinels(context.Background(), rs, rr, master)
 				require.NoError(t, err)
 				assert.Equal(t, 30*time.Second, result.RequeueAfter)
-				assert.Equal(t, wantResets, healer.resets)
+				assert.Zero(t, healer.resets)
 				checker.configured, checker.monitoringErr = 3, nil
 			}
 		})
@@ -378,19 +379,18 @@ func TestConfigureSentinelsRetriesUntilConverged(t *testing.T) {
 }
 
 func TestConfigureSentinelsAttemptsAllOperationsAfterErrors(t *testing.T) {
-	healer := &fakeHealer{monitorErr: errors.New("pod-0 monitor failed"), setErr: errors.New("pod-0 set failed"), resetErr: errors.New("pod-0 reset failed")}
+	healer := &fakeHealer{monitorErr: errors.New("pod-0 monitor failed"), setErr: errors.New("pod-0 set failed")}
 	r, rs := failoverInProgressSentinelReconciler(t, &fakeChecker{configured: 3, expected: 3}, healer)
 	rr := &rrvb2.RedisReplication{}
 	master := podWithIP("redis-0", "10.0.0.10")
 	_, err := r.configureSentinels(context.Background(), rs, rr, master)
 	require.ErrorIs(t, err, healer.monitorErr)
 	require.ErrorIs(t, err, healer.setErr)
-	require.ErrorIs(t, err, healer.resetErr)
 	assert.Equal(t, 1, healer.sets)
-	assert.Equal(t, 1, healer.resets)
-	healer.monitorErr, healer.setErr, healer.resetErr = nil, nil, nil
+	assert.Zero(t, healer.resets)
+	healer.monitorErr, healer.setErr = nil, nil
 	result, err := r.configureSentinels(context.Background(), rs, rr, master)
 	require.NoError(t, err)
 	assert.Equal(t, 30*time.Second, result.RequeueAfter)
-	assert.Equal(t, 2, healer.resets)
+	assert.Zero(t, healer.resets)
 }

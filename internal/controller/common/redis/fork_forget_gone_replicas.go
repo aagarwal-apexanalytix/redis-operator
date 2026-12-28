@@ -25,6 +25,8 @@ const (
 	goneReplicaGrace = 60 * time.Second
 	// forgetAgainAfter keeps a Sentinel that lists the same entry again from being reset on every pass.
 	forgetAgainAfter = time.Hour
+	// peerKeyPrefix keeps the record of a Sentinel address apart from that of a replica with the same one.
+	peerKeyPrefix = "peer/"
 )
 
 type sentinelView struct {
@@ -32,6 +34,7 @@ type sentinelView struct {
 	pod      string
 	master   string // the name of the master pod
 	replicas []redis.SentinelReplicaState
+	oldPeers []string // the hosts of other Sentinels that it lists and that are gone, see oldPeersOf
 }
 
 // SentinelForgetGoneReplicas (FORK) removes entries that no longer belong to the set. Sentinel never
@@ -42,6 +45,9 @@ type sentinelView struct {
 // An address that is down, such as the one of a replaced pod, is forgotten by one Sentinel per call; the
 // next call checks again, which is the check between two Sentinels. An address that now belongs to a
 // running cache of another set needs all Sentinels at once, see forgetForeign.
+//
+// The same goes for the address of a Sentinel that is gone: it still counts for the majority that a failover
+// needs. While a pod of either set is missing, such an address stays.
 //
 // It returns the entries that need a person: they answer, do not belong to the set and cannot be removed
 // now, or the resets did not remove them. The result is nil when the entries were not checked, and empty
@@ -84,17 +90,17 @@ func (h *healer) SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.Redis
 		return report, err != nil, err
 	}
 	soon := slices.ContainsFunc(stale.held, func(host string) bool { return h.huntForeign(rs, host) })
-	return report, soon, h.forgetDown(ctx, rs, stale)
+	return report, soon, h.forgetDown(ctx, rs, pods, stale)
 }
 
 // forgetDown resets at most one Sentinel that lists an address that is down.
-func (h *healer) forgetDown(ctx context.Context, rs *rsvb2.RedisSentinel, stale staleSet) error {
+func (h *healer) forgetDown(ctx context.Context, rs *rsvb2.RedisSentinel, pods []corev1.Pod, stale staleSet) error {
 	for _, entry := range stale.down {
 		if slices.Contains(stale.held, entry.host) || !h.mayForget(rs, entry) {
 			continue
 		}
-		log.FromContext(ctx).Info("WARNING: resetting a Sentinel that lists an entry that no longer belongs to this set", "sentinel", entry.view.pod, "entry", entry.host)
-		if err := entry.view.service.SentinelReset(ctx, rs.Spec.RedisSentinelConfig.MasterGroupName); err != nil {
+		log.FromContext(ctx).Info("WARNING: resetting a Sentinel that lists an entry that no longer belongs to this set", "sentinel", entry.view.pod, "entry", entry.host, "isSentinel", entry.peer)
+		if err := h.resetOne(ctx, rs, pods, entry.view); err != nil {
 			h.forgotten.Delete(forgetKey(rs, entry))
 			return err
 		}
@@ -103,9 +109,25 @@ func (h *healer) forgetDown(ctx context.Context, rs *rsvb2.RedisSentinel, stale 
 	return nil
 }
 
+// resetOne resets one Sentinel, which then learns the replicas again within about a second.
+func (h *healer) resetOne(ctx context.Context, rs *rsvb2.RedisSentinel, pods []corev1.Pod, view sentinelView) error {
+	group := rs.Spec.RedisSentinelConfig.MasterGroupName
+	defer h.restoreInfoPeriod(ctx, rs)
+	short, err := h.shortenInfoPeriod(ctx, rs, []sentinelView{view})
+	if err != nil {
+		return err
+	}
+	if err := resetInTime(ctx, view.service, group); err != nil {
+		return err
+	}
+	h.awaitReplicas(ctx, group, pods, short)
+	return nil
+}
+
 type staleEntry struct {
 	view sentinelView
 	host string
+	peer bool // another Sentinel, not a replica
 }
 
 type staleSet struct {
@@ -117,19 +139,10 @@ type staleSet struct {
 }
 
 func (h *healer) staleEntries(ctx context.Context, pods []corev1.Pod, views []sentinelView) (staleSet, error) {
-	stale, foreign := staleSet{held: []string{}}, map[string]bool{}
-	// What one Sentinel sees running counts for all: another one may not see yet that it came up.
-	for _, view := range views {
-		for _, replica := range view.replicas {
-			if _, known := foreign[replica.Host]; known || replica.Down || podWithHost(pods, replica.Host) != nil {
-				continue
-			}
-			isForeign, err := h.managedElsewhere(ctx, replica.Host)
-			if err != nil {
-				return staleSet{}, err
-			}
-			foreign[replica.Host] = isForeign
-		}
+	stale := staleSet{held: []string{}}
+	foreign, err := h.foreignHosts(ctx, pods, views)
+	if err != nil {
+		return staleSet{}, err
 	}
 	for _, view := range views {
 		for _, replica := range view.replicas {
@@ -138,8 +151,30 @@ func (h *healer) staleEntries(ctx context.Context, pods []corev1.Pod, views []se
 			}
 			stale.add(staleEntry{view: view, host: replica.Host}, replica, foreign[replica.Host], pods)
 		}
+		for _, host := range view.oldPeers {
+			stale.down = append(stale.down, staleEntry{view: view, host: host, peer: true})
+		}
 	}
 	return stale, nil
+}
+
+// foreignHosts tells for every running replica that is no pod of the set whether another set has it.
+func (h *healer) foreignHosts(ctx context.Context, pods []corev1.Pod, views []sentinelView) (map[string]bool, error) {
+	foreign := map[string]bool{}
+	// What one Sentinel sees running counts for all: another one may not see yet that it came up.
+	for _, view := range views {
+		for _, replica := range view.replicas {
+			if _, known := foreign[replica.Host]; known || replica.Down || podWithHost(pods, replica.Host) != nil {
+				continue
+			}
+			isForeign, err := h.managedElsewhere(ctx, replica.Host)
+			if err != nil {
+				return nil, err
+			}
+			foreign[replica.Host] = isForeign
+		}
+	}
+	return foreign, nil
 }
 
 func (s *staleSet) add(entry staleEntry, replica redis.SentinelReplicaState, foreign bool, pods []corev1.Pod) {
@@ -172,7 +207,11 @@ func (s *staleSet) holdForeign(match func(host string) bool) {
 }
 
 func forgetKey(rs *rsvb2.RedisSentinel, entry staleEntry) string {
-	return rs.Namespace + "/" + entry.view.pod + "/" + entry.host
+	host := entry.host
+	if entry.peer {
+		host = peerKeyPrefix + host
+	}
+	return rs.Namespace + "/" + entry.view.pod + "/" + host
 }
 
 // mayForget records the reset and refuses the same entry on the same Sentinel for forgetAgainAfter.
@@ -224,6 +263,10 @@ func (h *healer) settledSentinels(ctx context.Context, rs *rsvb2.RedisSentinel, 
 	if err != nil {
 		return nil, "", fmt.Errorf("pods of %s: %w", rs.GetStatefulSetName(), err)
 	}
+	h.dropForgotten(rs, func(host string) bool {
+		peer, isPeer := strings.CutPrefix(host, peerKeyPrefix)
+		return isPeer && podWithHost(sentinels, peer) != nil
+	})
 	if !allReady(sentinels, want) {
 		return nil, "a Sentinel pod is missing or not ready", nil
 	}
@@ -259,13 +302,32 @@ func (h *healer) settledSentinels(ctx context.Context, rs *rsvb2.RedisSentinel, 
 				unsettled = "a Sentinel does not track every pod of the set"
 			}
 		}
-		views = append(views, sentinelView{service: sentinel, pod: pod.Name, master: master.Name, replicas: replicas})
+		views = append(views, sentinelView{
+			service: sentinel, pod: pod.Name, master: master.Name, replicas: replicas,
+			oldPeers: oldPeersOf(ctx, pod.Name, sentinels, peers),
+		})
 		return nil
 	})
 	if err == nil && unsettled == "" && len(views) != want {
 		unsettled = "a Sentinel was not read"
 	}
 	return views, unsettled, err
+}
+
+// oldPeersOf returns the other Sentinels that are no pod of the set and sent no hello for goneReplicaGrace.
+// Down is not enough: a Sentinel of another set that has the address now answers, but it never votes here.
+// One that does say hello would be listed again after a reset, so it is only reported.
+func oldPeersOf(ctx context.Context, pod string, sentinels []corev1.Pod, peers []redis.SentinelReplicaState) (old []string) {
+	for _, peer := range peers {
+		switch {
+		case peer.Silent < 0 || podWithHost(sentinels, peer.Host) != nil:
+		case peer.Silent >= goneReplicaGrace:
+			old = append(old, peer.Host)
+		case !peer.Down:
+			log.FromContext(ctx).Info("WARNING: a Sentinel lists a Sentinel that is not one of this set and still says hello", "sentinel", pod, "entry", peer.Host)
+		}
+	}
+	return old
 }
 
 // managedElsewhere reports whether a Redis pod outside the set has the address. Other replicas that

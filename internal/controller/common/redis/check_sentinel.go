@@ -121,6 +121,7 @@ type SentinelObservation struct {
 	votes        []sentinelVote
 	// TrackedReplicas records membership for each owned Redis pod in a completed replica lookup.
 	TrackedReplicas map[string]bool
+	quorum          int // FORK: the votes that an election needs
 }
 
 // InitializingHost returns the unanimous monitored address when uninitialized voters
@@ -180,16 +181,20 @@ func ObserveSentinels(ctx context.Context, client redis.Client, voters *Sentinel
 	if err != nil || !readReplicas || obs.ElectedHost == "" || obs.Pending() {
 		return obs, err
 	}
+	needed := len(monitors)
 	if voters.standalone {
 		// FORK: a quorum decides, also while one Sentinel is down or still names an older master. Nothing
 		// may ever correct that one while the elected pod is no master.
 		monitors = obs.electingMonitors()
+		// The lists only tell who demotes an extra master, Sentinel or the operator, so after an error a quorum
+		// of them will do.
+		needed = obs.quorum
 	} else if obs.Incomplete {
 		return obs, nil
 	} else if obs.ElectionDisputed() {
 		return obs, ErrSentinelUnconverged
 	}
-	obs.TrackedReplicas, err = trackedReplicaPods(ctx, monitors, voters.Group, candidates)
+	obs.TrackedReplicas, err = trackedReplicaPods(ctx, monitors, needed, voters.Group, candidates)
 	return obs, err
 }
 
@@ -234,6 +239,7 @@ func (voters *SentinelVoters) observeElection(ctx context.Context, client redis.
 	}
 	obs.Incomplete = obs.Incomplete || obs.missingVoters
 	quorum := max(1, voters.ExpectedSize, probeable)/2 + 1
+	obs.quorum = quorum
 	obs.finishElection(votes, quorum)
 	if voters.IgnoreRetiredVotes && allCandidatesAddressed(candidates, voters.ExpectedCandidates) {
 		obs.settleWithoutRetiredVotes(quorum)
@@ -332,12 +338,22 @@ func (obs *SentinelObservation) electingMonitors() []redis.Service {
 	return monitors
 }
 
-func trackedReplicaPods(ctx context.Context, monitors []redis.Service, group string, candidates []corev1.Pod) (map[string]bool, error) {
+// trackedReplicaPods fails when a monitor does not give its list and fewer than needed others are left.
+func trackedReplicaPods(ctx context.Context, monitors []redis.Service, needed int, group string, candidates []corev1.Pod) (map[string]bool, error) {
 	endpoints := make(map[string]bool)
+	failed := 0
 	for _, monitor := range monitors {
 		replicas, err := monitor.SentinelReplicas(ctx, group)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err != nil {
-			return nil, fmt.Errorf("read replicas of Sentinel group %s: %w", group, err)
+			failed++
+			if len(monitors)-failed < needed {
+				return nil, fmt.Errorf("%w: read replicas of Sentinel group %s: %w", ErrSentinelUnconverged, group, err)
+			}
+			log.FromContext(ctx).Info("WARNING: a Sentinel does not give its replicas, going on with the others", "group", group, "error", err.Error())
+			continue
 		}
 		for _, endpoint := range replicas {
 			endpoints[endpoint] = true

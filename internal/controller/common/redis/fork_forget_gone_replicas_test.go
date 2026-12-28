@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	rsvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redissentinel/v1beta2"
 	redisservice "github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
@@ -24,6 +25,7 @@ const goneHost = "10.0.0.99"
 
 type goneFixture struct {
 	h       *healer
+	rs      *rsvb2.RedisSentinel
 	k8s     *k8sfake.Clientset
 	masters map[string]map[string]string
 	peers   map[string][]redisservice.SentinelReplicaState
@@ -128,6 +130,7 @@ func newGoneFixture(t *testing.T, extra redisservice.SentinelReplicaState) *gone
 		Spec:       appsv1.StatefulSetSpec{Selector: &metav1.LabelSelector{MatchLabels: labels}},
 	})
 	f := &goneFixture{
+		rs:      rs,
 		masters: map[string]map[string]string{}, peers: map[string][]redisservice.SentinelReplicaState{},
 		states: map[string][]redisservice.SentinelReplicaState{}, readErr: map[string]error{},
 		periods: map[string]time.Duration{}, periodErr: map[string]error{},

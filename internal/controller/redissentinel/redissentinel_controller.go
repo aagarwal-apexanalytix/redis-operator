@@ -3,8 +3,6 @@ package redissentinel
 import (
 	"context"
 	"errors"
-	"fmt"
-	"sync"
 	"time"
 
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
@@ -40,7 +38,6 @@ type RedisSentinelReconciler struct {
 	K8sClient          kubernetes.Interface
 	ReplicationWatcher *intctrlutil.ResourceWatcher
 	Recorder           record.EventRecorder // FORK
-	lastReset          sync.Map
 }
 
 func (r *RedisSentinelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -52,7 +49,6 @@ func (r *RedisSentinelReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	if k8sutils.IsDeleted(instance) {
-		r.lastReset.Delete(req.NamespacedName)
 		monitoring.RedisSentinelUnexpectedReplicas.DeleteLabelValues(req.Namespace, req.Name)
 		if err := k8sutils.HandleRedisSentinelFinalizer(ctx, r.Client, instance, RedisSentinelFinalizer); err != nil {
 			return intctrlutil.RequeueE(ctx, err, "")
@@ -156,28 +152,20 @@ func (r *RedisSentinelReconciler) reconcileSentinel(ctx context.Context, instanc
 
 func (r *RedisSentinelReconciler) configureSentinels(ctx context.Context, instance *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication, master corev1.Pod) (ctrl.Result, error) {
 	monitorAddr := redis.SentinelMasterConnection(instance.Namespace, &master, instance.Spec.RedisSentinelConfig.ResolveHostnames).Host
-	key := client.ObjectKeyFromObject(instance)
-	version := fmt.Sprintf("%d/%s/%s", instance.Generation, rr.ResourceVersion, monitorAddr)
 	monitorErr := r.Healer.SentinelMonitor(ctx, instance, master)
 	setErr := r.Healer.SentinelSet(ctx, instance, monitorAddr)
-	var resetErr error
-	if cached, _ := r.lastReset.Load(key); cached != version {
-		resetErr = r.Healer.SentinelReset(ctx, instance, rr)
-	}
-	if err := errors.Join(monitorErr, setErr, resetErr); err != nil {
-		r.lastReset.Delete(key)
+	if err := errors.Join(monitorErr, setErr); err != nil {
 		return intctrlutil.RequeueE(ctx, err, "")
 	}
 	if r.Checker != nil {
 		configured, expected, err := r.Checker.SentinelsMonitoring(ctx, instance, master)
 		if err != nil || configured < expected {
-			r.lastReset.Delete(key)
 			return intctrlutil.RequeueAfter(ctx, sentinelResyncInterval, "Waiting for Sentinels to monitor the master",
 				"master", monitorAddr, "configured", configured, "expected", expected, "error", err)
 		}
 	}
-	r.lastReset.Store(key, version)
-	// FORK: the reset above runs once per version, and a replaced pod can leave its old entry after that.
+	// FORK: instead of Healer.SentinelReset, which resets all Sentinels in a row right after a failover, when
+	// the old master is still listed, and leaves them without a replica to promote for up to 10 s.
 	connected, soon, err := r.Healer.SentinelForgetGoneReplicas(ctx, instance, rr)
 	r.reportUnexpectedReplicas(ctx, instance, connected)
 	interval := sentinelResyncInterval

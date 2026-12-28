@@ -46,9 +46,16 @@ func TestSentinelReplicaStatesRefusesAnIncompleteReply(t *testing.T) {
 }
 
 func TestSentinelPeerStatesAsksForTheOtherSentinels(t *testing.T) {
-	svc, srv := testSentinelService(t, "*1\r\n*4\r\n+ip\r\n+10.0.1.11\r\n+flags\r\n+sentinel\r\n")
-	states, err := svc.SentinelPeerStates(t.Context(), "mymaster")
-	require.NoError(t, err)
-	require.Equal(t, []SentinelReplicaState{{Host: "10.0.1.11"}}, states)
-	require.Equal(t, [][]string{{"SENTINEL", "SENTINELS", "mymaster"}}, srv.recordedCommands())
+	for hello, silent := range map[string]time.Duration{
+		"+last-hello-message\r\n+61000\r\n": 61 * time.Second,
+		"+last-hello-message\r\n+?\r\n":     -1,
+		"+last-hello-message\r\n+-5\r\n":    -1,
+		"+runid\r\n+abc\r\n":                -1,
+	} {
+		svc, srv := testSentinelService(t, "*1\r\n*6\r\n+ip\r\n+10.0.1.11\r\n+flags\r\n+sentinel\r\n"+hello)
+		states, err := svc.SentinelPeerStates(t.Context(), "mymaster")
+		require.NoError(t, err)
+		require.Equal(t, []SentinelReplicaState{{Host: "10.0.1.11", Silent: silent}}, states)
+		require.Equal(t, [][]string{{"SENTINEL", "SENTINELS", "mymaster"}}, srv.recordedCommands())
+	}
 }

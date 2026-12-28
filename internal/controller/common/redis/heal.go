@@ -362,6 +362,8 @@ func (h *healer) SentinelSet(ctx context.Context, rs *rsvb2.RedisSentinel, maste
 	})
 }
 
+// SentinelReset is not called in this FORK, see SentinelForgetGoneReplicas. It stays to keep the difference to
+// upstream small.
 func (h *healer) SentinelReset(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) error {
 	slaves := int(rr.Spec.GetReplicationCounts("replication")) - 1
 	sentinels := int(rs.Spec.GetSentinelCounts("sentinel"))
