@@ -349,10 +349,10 @@ func trackedReplicaPods(ctx context.Context, monitors []redis.Service, needed in
 		}
 		if err != nil {
 			failed++
+			log.FromContext(ctx).Info("WARNING: a Sentinel does not give its replicas, a quorum of them is enough", "group", group, "needed", needed, "error", err.Error())
 			if len(monitors)-failed < needed {
 				return nil, fmt.Errorf("%w: read replicas of Sentinel group %s: %w", ErrSentinelUnconverged, group, err)
 			}
-			log.FromContext(ctx).Info("WARNING: a Sentinel does not give its replicas, going on with the others", "group", group, "error", err.Error())
 			continue
 		}
 		for _, endpoint := range replicas {

@@ -3,11 +3,14 @@ package redis
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	redisservice "github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 type listClient struct {
@@ -71,7 +74,14 @@ func TestReadTheReplicaListsOfAQuorum(t *testing.T) {
 					c.listErr[host] = errors.New("NOPERM")
 				}
 			}
-			obs, err := c.observe(t, t.Context())
+			lines := 0
+			ctx := log.IntoContext(t.Context(), funcr.New(func(_, args string) {
+				if strings.Contains(args, "does not give its replicas") {
+					lines++
+				}
+			}, funcr.Options{}))
+			obs, err := c.observe(t, ctx)
+			require.Equal(t, len(c.listErr) > 0, lines > 0, "also logged while it waits")
 			if tc.wait {
 				require.ErrorIs(t, err, ErrSentinelUnconverged, "tried again every 5 s")
 				return
