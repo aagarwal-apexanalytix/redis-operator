@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	rsvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redissentinel/v1beta2"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
 	redischecker "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/redis"
+	opscheme "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/scheme"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 	"github.com/stretchr/testify/assert"
@@ -22,11 +24,29 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
+
+// TestMain registers the types in the global scheme once, before any test runs, as the
+// operator does at its start. The manager of the suite reads that scheme while the
+// other tests run, so no test may register a type in it.
+func TestMain(m *testing.M) {
+	opscheme.SetupV1beta2Scheme()
+	os.Exit(m.Run())
+}
+
+// newSchemeForTest is a scheme of its own, for the fake clients.
+func newSchemeForTest(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	s := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(s))
+	require.NoError(t, rrvb2.AddToScheme(s))
+	return s
+}
 
 func (r *Reconciler) reconcileRedis(ctx context.Context, instance *rrvb2.RedisReplication, obs *redischecker.SentinelObservation) (ctrl.Result, error) {
 	round := replicationRound{observation: obs}

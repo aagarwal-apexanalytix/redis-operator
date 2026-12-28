@@ -30,7 +30,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
-	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -1083,14 +1082,13 @@ func TestUnreadyStatefulSetOnDeleteSentinel(t *testing.T) {
 }
 
 func TestReconcileEmbeddedSentinelLabelChanges(t *testing.T) {
-	require.NoError(t, rrvb2.AddToScheme(scheme.Scheme))
 	rr := newSentinelReplicationInstanceForTest()
 	rr.UID = "owner"
 	rr.Labels = map[string]string{"app": "user", "role": "user", "redis_setup_type": "user", "team": "cache"}
 	stable := map[string]string{"app": rr.SentinelStatefulSet(), "role": "sentinel", "redis_setup_type": "sentinel"}
 	sts := newSentinelStatefulSet(rr, rr.SentinelHLService())
 	require.Equal(t, stable, sts.Spec.Selector.MatchLabels)
-	cl := clientfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(rr.DeepCopy()).WithInterceptorFuncs(testutil.StatefulSetUpdateInterceptor()).Build()
+	cl := clientfake.NewClientBuilder().WithScheme(newSchemeForTest(t)).WithObjects(rr.DeepCopy()).WithInterceptorFuncs(testutil.StatefulSetUpdateInterceptor()).Build()
 	r := &Reconciler{Client: cl, K8sClient: fake.NewSimpleClientset()}
 	for _, env := range []string{"", "prod", "staging", ""} {
 		if env == "" {
