@@ -493,34 +493,48 @@ func (c *service) sentinelStates(ctx context.Context, list, group string) ([]Sen
 		return nil, err
 	}
 	var states []SentinelReplicaState
-	for _, replica := range cmd.Val() {
-		state := SentinelReplicaState{Host: NormalizeHost(replica["ip"])}
-		if state.Host == "" {
-			return nil, fmt.Errorf("invalid Sentinel replica address %q", replica["ip"])
-		}
-		// A server that now answers as a master keeps the link fields of the replica that was there before.
-		if replica["role-reported"] == "slave" && replica["master-link-status"] == "ok" {
-			state.MasterHost = NormalizeHost(replica["master-host"])
+	for _, fields := range cmd.Val() {
+		state, err := parseSentinelState(fields)
+		if err != nil {
+			return nil, err
 		}
 		if list == "SENTINELS" {
-			state.Silent = -1
-			if ms, err := strconv.ParseInt(replica["last-hello-message"], 10, 64); err == nil && ms >= 0 {
-				state.Silent = time.Duration(ms) * time.Millisecond
-			}
-		}
-		for _, flag := range strings.Split(replica["flags"], ",") {
-			state.Down = state.Down || flag == "s_down"
-		}
-		if state.Down {
-			ms, err := strconv.ParseInt(replica["s-down-time"], 10, 64)
-			if err != nil {
-				return nil, fmt.Errorf("invalid s-down-time %q of Sentinel replica %s", replica["s-down-time"], state.Host)
-			}
-			state.DownFor = time.Duration(ms) * time.Millisecond
+			state.Silent = sinceHello(fields)
 		}
 		states = append(states, state)
 	}
 	return states, nil
+}
+
+func parseSentinelState(replica map[string]string) (SentinelReplicaState, error) {
+	state := SentinelReplicaState{Host: NormalizeHost(replica["ip"])}
+	if state.Host == "" {
+		return state, fmt.Errorf("invalid Sentinel replica address %q", replica["ip"])
+	}
+	// A server that now answers as a master keeps the link fields of the replica that was there before.
+	if replica["role-reported"] == "slave" && replica["master-link-status"] == "ok" {
+		state.MasterHost = NormalizeHost(replica["master-host"])
+	}
+	for _, flag := range strings.Split(replica["flags"], ",") {
+		state.Down = state.Down || flag == "s_down"
+	}
+	if state.Down {
+		ms, err := strconv.ParseInt(replica["s-down-time"], 10, 64)
+		if err != nil {
+			return state, fmt.Errorf("invalid s-down-time %q of Sentinel replica %s", replica["s-down-time"], state.Host)
+		}
+		state.DownFor = time.Duration(ms) * time.Millisecond
+	}
+	return state, nil
+}
+
+// sinceHello returns the time since the last hello of a Sentinel, or -1 when it is not known.
+func sinceHello(fields map[string]string) time.Duration {
+	ms, err := strconv.ParseInt(fields["last-hello-message"], 10, 64)
+	if err != nil || ms < 0 {
+		return -1
+	}
+	return time.Duration(ms) * time.Millisecond
 }
 
 // SentinelFailoverInProgress reports whether the fields of SENTINEL MASTER
