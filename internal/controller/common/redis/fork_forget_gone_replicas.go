@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -190,18 +191,25 @@ func (h *healer) mayForget(rs *rsvb2.RedisSentinel, entry staleEntry) bool {
 // dropRecords drops all records of a host: a pod of the set has it again, so the entry that this pod leaves
 // behind later is a new one.
 func (h *healer) dropRecords(rs *rsvb2.RedisSentinel, drop func(host string) bool) {
-	dropKeys(&h.foreign, foreignKey(rs, ""), drop)
+	own := foreignKey(rs, "")
+	dropKeys(&h.foreign, func(key string) bool { return strings.HasPrefix(key, own) && drop(strings.TrimPrefix(key, own)) })
 	h.dropForgotten(rs, drop)
 }
 
 func (h *healer) dropForgotten(rs *rsvb2.RedisSentinel, drop func(host string) bool) {
-	dropKeys(&h.forgotten, rs.Namespace+"/"+rs.GetStatefulSetName()+"-", drop)
+	own := rs.Namespace + "/" + rs.GetStatefulSetName() + "-"
+	dropKeys(&h.forgotten, func(key string) bool {
+		rest, found := strings.CutPrefix(key, own)
+		ordinal, host, _ := strings.Cut(rest, "/")
+		// A set with a longer name can begin like this one, but only its own pods have a number here.
+		_, err := strconv.Atoi(ordinal)
+		return found && err == nil && drop(host)
+	})
 }
 
-func dropKeys(records *sync.Map, prefix string, drop func(host string) bool) {
+func dropKeys(records *sync.Map, drop func(key string) bool) {
 	records.Range(func(key, _ any) bool {
-		name := key.(string)
-		if strings.HasPrefix(name, prefix) && drop(name[strings.LastIndex(name, "/")+1:]) {
+		if drop(key.(string)) {
 			records.Delete(key)
 		}
 		return true

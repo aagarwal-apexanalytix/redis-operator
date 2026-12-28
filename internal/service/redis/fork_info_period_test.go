@@ -28,7 +28,7 @@ func TestSentinelInfoPeriodRefusesAnUnknownReply(t *testing.T) {
 		svc, _ := testSentinelService(t, reply)
 		_, err := svc.SentinelInfoPeriod(t.Context())
 		require.Error(t, err)
-		require.False(t, IsRefused(err))
+		require.True(t, IsRefused(err), "it answers, but does not know this")
 	}
 }
 

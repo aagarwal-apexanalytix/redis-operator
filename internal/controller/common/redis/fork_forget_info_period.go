@@ -3,6 +3,7 @@ package redis
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"slices"
 	"time"
 
@@ -20,29 +21,35 @@ const (
 	// roundInfoPeriod is a value that nobody else sets, so that it is found after a restart of the operator.
 	roundInfoPeriod   = 1001 * time.Millisecond
 	infoPeriodTimeout = 2 * time.Second
+	resetTimeout      = 3 * time.Second
+	restoreTimeout    = 10 * time.Second // for all Sentinels together
 	// learnWait is how long a round waits for the replicas at most, learnPoll how often it looks.
 	learnWait = 5 * time.Second
 	learnPoll = 200 * time.Millisecond
 )
 
 // shortenInfoPeriod returns the Sentinels that ask for their replicas more often now. A round does without
-// it when a Sentinel refuses or does not answer.
-func (h *healer) shortenInfoPeriod(ctx context.Context, rs *rsvb2.RedisSentinel, views []sentinelView) (short []sentinelView) {
+// it when a Sentinel refuses. When one does not answer, there must be no round: its node can be gone,
+// together with the master, and a reset would end the failover that the others start.
+func (h *healer) shortenInfoPeriod(ctx context.Context, rs *rsvb2.RedisSentinel, views []sentinelView) (short []sentinelView, err error) {
+	ctx, cancel := context.WithTimeout(ctx, infoPeriodTimeout)
+	defer cancel()
 	h.infoPeriodsKept.Delete(foreignKey(rs, ""))
 	for _, view := range views {
 		if err := h.shortenOne(ctx, foreignKey(rs, view.pod), view.service); err != nil {
+			if !redis.IsRefused(err) {
+				return nil, fmt.Errorf("no reset, %s does not answer: %w", view.pod, err)
+			}
 			log.FromContext(ctx).Info("WARNING: a Sentinel cannot ask for its replicas more often during the round, going on without that",
-				"sentinel", view.pod, "refused", redis.IsRefused(err), "error", err.Error())
+				"sentinel", view.pod, "refused", true, "error", err.Error())
 			continue
 		}
 		short = append(short, view)
 	}
-	return short
+	return short, nil
 }
 
 func (h *healer) shortenOne(ctx context.Context, key string, sentinel redis.Service) error {
-	ctx, cancel := context.WithTimeout(ctx, infoPeriodTimeout)
-	defer cancel()
 	period, err := sentinel.SentinelInfoPeriod(ctx)
 	if err != nil {
 		return err
@@ -59,9 +66,16 @@ func (h *healer) awaitReplicas(ctx context.Context, group string, pods []corev1.
 	if pause == nil {
 		pause = time.Sleep
 	}
-	for waited := time.Duration(0); waited < learnWait && ctx.Err() == nil; waited += learnPoll {
+	end := h.clock().Add(learnWait)
+	limited, cancel := context.WithTimeout(ctx, learnWait)
+	defer cancel()
+	inTime := func() bool { return limited.Err() == nil && h.clock().Before(end) }
+	for inTime() {
 		views = slices.DeleteFunc(slices.Clone(views), func(view sentinelView) bool {
-			replicas, err := view.service.SentinelReplicaStates(ctx, group)
+			if !inTime() {
+				return false
+			}
+			replicas, err := view.service.SentinelReplicaStates(limited, group)
 			return err == nil && !slices.ContainsFunc(pods, func(pod corev1.Pod) bool {
 				return pod.Name != view.master && !tracksPod(replicas, &pod)
 			})
@@ -82,7 +96,8 @@ func (h *healer) restoreInfoPeriod(ctx context.Context, rs *rsvb2.RedisSentinel)
 	if _, kept := h.infoPeriodsKept.Load(set); kept {
 		return
 	}
-	ctx = context.WithoutCancel(ctx)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
+	defer cancel()
 	read := 0
 	err := forEachSentinelPod(ctx, h.k8s, h.redis, rs, func(pod *corev1.Pod, sentinel redis.Service) error {
 		err := h.restoreOne(ctx, foreignKey(rs, pod.Name), sentinel)

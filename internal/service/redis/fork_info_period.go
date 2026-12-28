@@ -11,11 +11,13 @@ import (
 	rediscli "github.com/redis/go-redis/v9"
 )
 
+var errUnknownPeriod = errors.New("the Sentinel does not report a valid INFO period")
+
 // IsRefused (FORK) reports whether the server answered with an error, for example because it does not know
 // the command or the user may not run it.
 func IsRefused(err error) bool {
 	var answer rediscli.Error
-	return errors.As(err, &answer) && !errors.Is(err, rediscli.Nil)
+	return errors.Is(err, errUnknownPeriod) || errors.As(err, &answer) && !errors.Is(err, rediscli.Nil)
 }
 
 func (c *service) SentinelInfoPeriod(ctx context.Context) (time.Duration, error) {
@@ -33,12 +35,12 @@ func (c *service) SentinelInfoPeriod(ctx context.Context) (time.Duration, error)
 		if strings.EqualFold(name, "info-period") {
 			millis, err := strconv.ParseInt(value, 10, 64)
 			if err != nil || millis <= 0 {
-				return 0, fmt.Errorf("invalid INFO period %q", value)
+				return 0, fmt.Errorf("%w: %q", errUnknownPeriod, value)
 			}
 			return time.Duration(millis) * time.Millisecond, nil
 		}
 	}
-	return 0, errors.New("the Sentinel does not report its INFO period")
+	return 0, errUnknownPeriod
 }
 
 func (c *service) SetSentinelInfoPeriod(ctx context.Context, period time.Duration) error {

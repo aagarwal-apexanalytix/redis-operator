@@ -152,12 +152,13 @@ func detachedReplica(pods []corev1.Pod, master string, attached []string) string
 // it are reset one right after the other, while it is not connected.
 //
 // The price: a Sentinel finds its replicas again only through the master, about 1 s later, or up to 10 s
-// when it refuses the shorter period, see shortenInfoPeriod. When the master dies before that, no Sentinel knows a replica and there is no failover, also not later: the set
-// waits until the pod of the master is back. Replicas that reach it again on their own copy it, and when it
-// came back without data, theirs is gone too. Those that do not are attached by the RedisReplication
-// controller, which refuses an empty master while a replica holds data: that needs a person. Replicas
-// linked by the name of the master's pod reach it on their own, so there the loss is what to expect. That is why
-// there are few rounds, and none while something else is wrong with the set.
+// when it refuses the shorter period, see shortenInfoPeriod. When the master dies before that, no Sentinel
+// knows a replica and there is no failover, also not later: the set waits until the pod of the master is
+// back. Replicas that reach it again on their own copy it, and when it came back without data, theirs is
+// gone too. Those that do not are attached by the RedisReplication controller, which refuses an empty
+// master while a replica holds data: that needs a person. Replicas linked by the name of the master's pod
+// reach it on their own, so there the loss is what to expect. That is why there are few rounds, and none
+// while something else is wrong with the set.
 //
 // It returns the hosts for which the limit is reached, and whether Sentinels were reset.
 func (h *healer) forgetForeign(ctx context.Context, rs *rsvb2.RedisSentinel, pods []corev1.Pod, foreign []staleEntry) ([]string, bool, error) {
@@ -172,13 +173,17 @@ func (h *healer) forgetForeign(ctx context.Context, rs *rsvb2.RedisSentinel, pod
 			views, names = append(views, entry.view), append(names, entry.view.pod)
 		}
 	}
+	defer h.restoreInfoPeriod(ctx, rs)
+	short, err := h.shortenInfoPeriod(ctx, rs, views)
+	if err != nil {
+		return gaveUp, false, err
+	}
 	h.dropForgotten(rs, func(host string) bool { return slices.Contains(due, host) })
 	h.countRound(ctx, rs, due, names)
-	defer h.restoreInfoPeriod(ctx, rs)
-	short, group := h.shortenInfoPeriod(ctx, rs, views), rs.Spec.RedisSentinelConfig.MasterGroupName
+	group := rs.Spec.RedisSentinelConfig.MasterGroupName
 	var errs []error
 	for _, view := range views {
-		if err := view.service.SentinelReset(ctx, group); err != nil {
+		if err := resetInTime(ctx, view.service, group); err != nil {
 			errs = append(errs, fmt.Errorf("reset of %s: %w", view.pod, err))
 		}
 	}
@@ -191,6 +196,12 @@ func (h *healer) forgetForeign(ctx context.Context, rs *rsvb2.RedisSentinel, pod
 	}
 	h.awaitReplicas(ctx, group, pods, short)
 	return gaveUp, true, errors.Join(errs...)
+}
+
+func resetInTime(ctx context.Context, sentinel redis.Service, group string) error {
+	ctx, cancel := context.WithTimeout(ctx, resetTimeout)
+	defer cancel()
+	return sentinel.SentinelReset(ctx, group)
 }
 
 // dueForeign returns the hosts for which a round is due and those for which the limit is reached.

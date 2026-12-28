@@ -48,7 +48,10 @@ type goneFixture struct {
 	events    []string
 	paused    time.Duration
 	onPause   func()
-	ctx       context.Context //nolint:containedctx // replaced by a test that reads the log
+	onRead    func()
+	// resetLimit is the time that the last reset had at most.
+	resetLimit time.Duration
+	ctx        context.Context //nolint:containedctx // replaced by a test that reads the log
 }
 
 func (f *goneFixture) Connect(info *redisservice.ConnectionInfo) redisservice.Service {
@@ -70,6 +73,9 @@ func (s *goneSentinel) SentinelPeerStates(context.Context, string) ([]redisservi
 }
 
 func (s *goneSentinel) SentinelReplicaStates(context.Context, string) ([]redisservice.SentinelReplicaState, error) {
+	if s.f.onRead != nil {
+		s.f.onRead()
+	}
 	return s.f.states[s.host], nil
 }
 
@@ -86,7 +92,10 @@ func (s *goneSentinel) SetSentinelInfoPeriod(ctx context.Context, period time.Du
 	return nil
 }
 
-func (s *goneSentinel) SentinelReset(context.Context, string) error {
+func (s *goneSentinel) SentinelReset(ctx context.Context, _ string) error {
+	if end, ok := ctx.Deadline(); ok {
+		s.f.resetLimit = time.Until(end)
+	}
 	s.f.events = append(s.f.events, s.host+" reset")
 	s.f.resets = append(s.f.resets, s.host)
 	if s.f.onReset != nil {
@@ -139,6 +148,7 @@ func newGoneFixture(t *testing.T, extra redisservice.SentinelReplicaState) *gone
 	f.clock, f.ctx = time.Now(), t.Context()
 	f.h = &healer{redis: f, k8s: f.k8s, now: func() time.Time { return f.clock }, pause: func(d time.Duration) {
 		f.paused += d
+		f.clock = f.clock.Add(d)
 		if f.onPause != nil {
 			f.onPause()
 		}
