@@ -35,7 +35,8 @@ func (e *EmptyMasterError) Error() string {
 // When no pod that can be read has data, only a pod that is not the published master is refused: a set that is
 // really empty must not lose its master because the node of a replica is gone. Nor one that was promoted because
 // the node of the master is gone: it has a second replication id, a pod that is back without data has one. With
-// storage that proves nothing, a master that loads its file has two as well.
+// storage that proves nothing, a master that loads its file has two as well: there the last look must have found the
+// set empty, see OfEmptySet.
 func JudgeMaster(name string, states []PodState, storage bool) *EmptyMasterError {
 	at := slices.IndexFunc(states, func(state PodState) bool { return state.Pod.Name == name })
 	if at < 0 || !states[at].Read || states[at].Keys > 0 {
@@ -45,7 +46,7 @@ func JudgeMaster(name string, states []PodState, storage bool) *EmptyMasterError
 	refused.Holders, refused.Unread = dataElsewhere(&master, states)
 	published := master.Pod.Labels[common.RedisRoleLabelKey] == common.RedisRoleLabelMaster
 	promoted := len(master.IDs) > 1 && !storage
-	if len(refused.Holders) == 0 && (published || promoted || len(refused.Unread) == 0) {
+	if len(refused.Holders) == 0 && (published || promoted || master.OfEmptySet || len(refused.Unread) == 0) {
 		return nil
 	}
 	return refused
@@ -188,7 +189,7 @@ func (s *PodState) newerThan(other *PodState) bool {
 // HoldFailovers (FORK) keeps both controllers from asking for a failover while a pod is promoted directly. It
 // returns false when one can be running.
 func (h *healer) HoldFailovers(rr *rrvb2.RedisReplication) (free bool) {
-	h.masters.change(rr.Namespace+"/"+rr.Name, func(record *masterRecord) {
+	h.masters.change(setKey(rr), func(record *masterRecord) {
 		free = record.asked.IsZero() || h.clock().Sub(record.asked) >= failoverPause
 		if free {
 			record.asked = h.clock()

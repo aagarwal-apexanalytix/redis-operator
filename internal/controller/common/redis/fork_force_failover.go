@@ -37,6 +37,8 @@ type PodState struct {
 	redis.DataState
 	// Read is false when the pod does not answer or its keys do not count.
 	Read bool
+	// OfEmptySet is set when it continues a set that held no keys: nothing is lost with a pod that cannot be read.
+	OfEmptySet bool
 }
 
 // readSet asks all pods at once. The keys of a replica that may hold the data of another set do not count.
@@ -74,11 +76,21 @@ func (r *masterRecords) readSet(ctx context.Context, k8s kubernetes.Interface, c
 		states[i].DataState = answer.value
 		states[i].Read = !answer.value.Busy
 	}
-	known := r.history(rr, states)
+	return r.judge(rr, states, members, missing), nil
+}
+
+// judge decides which answers count for the set.
+func (r *masterRecords) judge(rr *rrvb2.RedisReplication, states []PodState, members k8sutils.RedisReplicationMembers, missing []corev1.Pod) []PodState {
+	known, empty := r.history(rr, states)
 	for i := range states {
 		states[i].Read = states[i].Read && hasOwnData(states[i].DataState, members, known)
 	}
-	return slices.Concat(states, unseenVolumes(rr, missing)), nil
+	states = slices.Concat(states, unseenVolumes(rr, missing))
+	fresh := len(known) == 0 && neverHadMaster(rr, states)
+	for i := range states {
+		states[i].OfEmptySet = fresh || shareHistory(states[i].IDs, empty)
+	}
+	return states
 }
 
 func missingPods(rr *rrvb2.RedisReplication, pods []corev1.Pod) (missing []corev1.Pod) {
@@ -102,24 +114,50 @@ func unseenVolumes(rr *rrvb2.RedisReplication, missing []corev1.Pod) (states []P
 	return states
 }
 
-// history returns the replication ids of the last master of the set that was read with data.
-func (r *masterRecords) history(rr *rrvb2.RedisReplication, states []PodState) (known []string) {
+// history returns the replication ids of the last master of the set that was read with data, and those of the master
+// of a set without keys. That takes a look at all pods, else a pod that is back without data would vouch for itself.
+func (r *masterRecords) history(rr *rrvb2.RedisReplication, states []PodState) (known, empty []string) {
 	if r == nil {
-		return nil
+		return nil, nil
 	}
-	r.change(rr.Namespace+"/"+rr.Name, func(record *masterRecord) {
-		var ids []string
-		for _, state := range states {
-			if state.Read && state.Master && state.Keys > 0 {
-				ids = append(ids, state.IDs...)
-			}
+	withKeys, without := idsOfMasters(states)
+	keys := slices.ContainsFunc(states, func(state PodState) bool { return state.Read && state.Keys > 0 })
+	unread := slices.ContainsFunc(states, func(state PodState) bool { return !state.Read })
+	all := !unread && len(states) >= int(rr.Spec.GetReplicationCounts("replication"))
+	r.change(setKey(rr), func(record *masterRecord) {
+		if len(withKeys) > 0 {
+			record.ids = withKeys
 		}
-		if len(ids) > 0 {
-			record.ids = ids
+		if keys {
+			record.emptyIDs = nil
+		} else if all && len(without) > 0 {
+			record.emptyIDs = without
 		}
-		known = record.ids
+		known, empty = record.ids, record.emptyIDs
 	})
-	return known
+	return known, empty
+}
+
+func idsOfMasters(states []PodState) (withKeys, without []string) {
+	for _, state := range states {
+		switch {
+		case !state.Read || !state.Master:
+		case state.Keys > 0:
+			withKeys = append(withKeys, state.IDs...)
+		default:
+			without = append(without, state.IDs...)
+		}
+	}
+	return withKeys, without
+}
+
+// neverHadMaster reports whether the set is new: no master is recorded, no pod has keys, and each one that cannot be
+// read did not start yet. The status alone is no proof, it is also cleared when all pods are replicas.
+func neverHadMaster(rr *rrvb2.RedisReplication, states []PodState) bool {
+	return rr.Status.MasterNode == "" && !slices.ContainsFunc(states, func(state PodState) bool {
+		started := state.Pod.Status.Phase != "" && state.Pod.Status.Phase != corev1.PodPending
+		return state.Keys > 0 || (!state.Read && started)
+	})
 }
 
 // hasOwnData tells whether the data of a pod is that of the set. A replica that follows an address of no pod of
@@ -190,12 +228,18 @@ type masterRecord struct {
 	ready    int       // the ready pods, a change starts the frequent looks anew
 	full     time.Time // the last full pass meanwhile
 	ids      []string  // the replication ids of the last master that was read with data
+	emptyIDs []string  // those of the master when the last look read all pods and none had keys
 }
 
 // masterRecords is used by both controllers, which can ask for a failover of the same set.
 type masterRecords struct {
 	mu   sync.Mutex
 	sets map[string]*masterRecord
+}
+
+// setKey has the UID: a set that is created again must not get the history of the former one.
+func setKey(rr *rrvb2.RedisReplication) string {
+	return rr.Namespace + "/" + rr.Name + "/" + string(rr.UID)
 }
 
 func (r *masterRecords) change(set string, change func(*masterRecord)) {
@@ -252,7 +296,7 @@ type failoverRequest struct {
 // another one for twice the failover timeout. By then the lost master can be back without data, and the
 // replicas, which are linked to its name, copy that. It returns whether a failover can be running now.
 func (h *healer) forceFailover(ctx context.Context, req failoverRequest) (running bool, err error) {
-	set, asked, started := req.rr.Namespace+"/"+req.rr.Name, "", false
+	set, asked, started := setKey(req.rr), "", false
 	last, free := h.masters.begin(set, h.clock())
 	if !free {
 		return true, nil
@@ -382,9 +426,9 @@ func (h *healer) WatchMaster(ctx context.Context, rr *rrvb2.RedisReplication, vo
 	state, act := stateOf(states, view.host), false
 	healthy := state != nil && state.Read && view.quiet()
 	ready := len(slices.DeleteFunc(slices.Clone(pods), func(pod corev1.Pod) bool { return !k8sutils.IsRedisPodProbeable(&pod) }))
-	h.masters.change(rr.Namespace+"/"+rr.Name, func(record *masterRecord) {
+	h.masters.change(setKey(rr), func(record *masterRecord) {
 		if healthy {
-			*record = masterRecord{asked: record.asked, sentinel: record.sentinel, ids: record.ids}
+			*record = masterRecord{asked: record.asked, sentinel: record.sentinel, ids: record.ids, emptyIDs: record.emptyIDs}
 			return
 		}
 		again, skip, act = record.look(h.clock(), view.lost, ready)

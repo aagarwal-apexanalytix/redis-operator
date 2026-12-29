@@ -367,7 +367,8 @@ var emptyMasterCases = []struct {
 		pods[0].Labels = map[string]string{"app": "example-replication"}
 		pods[1].Status = corev1.PodStatus{Phase: corev1.PodPending}
 	}},
-	{name: "the same with a volume", unread: []string{holderPod}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, pods []*corev1.Pod) {
+	{name: "the same with a volume", unread: []string{holderPod}, setup: func(c *fakeRedisClient, rr *rrvb2.RedisReplication, pods []*corev1.Pod) {
+		rr.Status.MasterNode = holderPod
 		c.keyCountByHost = nil
 		pods[0].Labels = map[string]string{"app": "example-replication"}
 		pods[1].Status = corev1.PodStatus{Phase: corev1.PodPending}
@@ -423,6 +424,11 @@ func TestMissingPodWithStorageCanHoldData(t *testing.T) {
 	rr.Spec.Storage = &commonapi.Storage{}
 	got, err = h.RefuseEmptyMaster(t.Context(), rr, "")
 	require.NoError(t, err)
+	require.Nil(t, got, "a new set: its pods are created one after the other")
+	rr.Status.MasterNode = "example-replication-2"
+	got, err = h.RefuseEmptyMaster(t.Context(), rr, "")
+	require.NoError(t, err)
+	require.NotNil(t, got)
 	require.Equal(t, []string{"example-replication-2"}, got.Unread)
 }
 
@@ -530,4 +536,93 @@ func TestAskAllDoesNotWaitForASilentServer(t *testing.T) {
 	require.NoError(t, answers[1].err)
 	require.Equal(t, 2, answers[1].value)
 	require.Error(t, answers[2].err)
+}
+
+// A set with storage held no keys, the node of its master is lost and Sentinel promoted a replica. Refusing it would
+// leave the set without a master, so that no client can write.
+func TestEmptySetWithStorageGoesOn(t *testing.T) {
+	const promoted = "master_replid:b\r\nmaster_replid2:a\r\n"
+	for _, tc := range []struct {
+		name     string
+		wasEmpty bool                     // one look before the last one found no keys
+		before   func(c *fakeRedisClient) // the last look at the healthy set, nil when the operator restarted
+		now      string
+		accepted bool
+	}{
+		{name: "the last look found no keys", before: func(*fakeRedisClient) {}, now: promoted, accepted: true},
+		{name: "a master with another history", before: func(*fakeRedisClient) {}, now: "master_replid:c\r\n"},
+		{name: "the last look found keys", wasEmpty: true, before: func(c *fakeRedisClient) { c.keyCountByHost = map[string]int64{backIP: 5} }, now: promoted},
+		{name: "one pod was not read then", before: func(c *fakeRedisClient) {
+			c.errByHost = map[string]error{otherIP: errors.New("i/o timeout")}
+		}, now: promoted},
+		{name: "the operator restarted", now: promoted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rr, objects := newReplicationFixture(backIP, holderIP, otherIP)
+			rr.Spec.Storage, rr.Status.MasterNode = &commonapi.Storage{}, backPod
+			client := &fakeRedisClient{isMasterByHost: map[string]bool{backIP: true}, infoByHost: map[string]string{backIP: "master_replid:a\r\n"}}
+			h := &healer{redis: client, k8s: k8sfake.NewSimpleClientset(objects...)}
+			if tc.wasEmpty {
+				_, err := h.RefuseEmptyMaster(t.Context(), rr, "")
+				require.NoError(t, err)
+			}
+			if tc.before != nil {
+				tc.before(client)
+				_, err := h.RefuseEmptyMaster(t.Context(), rr, "")
+				require.NoError(t, err)
+			}
+			client.keyCountByHost, client.errByHost = nil, map[string]error{backIP: errors.New("i/o timeout")}
+			client.isMasterByHost = map[string]bool{holderIP: true}
+			client.infoByHost = map[string]string{holderIP: tc.now}
+			for range 2 {
+				got, err := h.RefuseEmptyMaster(t.Context(), rr, "")
+				require.NoError(t, err)
+				require.Equal(t, tc.accepted, got == nil, "a refused pod must not vouch for itself at the next look")
+			}
+		})
+	}
+}
+
+// One pod of a new set with storage cannot be scheduled. The set must start without it.
+func TestNewSetWithStorageStartsWithoutAPodThatWaits(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		setup    func(c *fakeRedisClient, rr *rrvb2.RedisReplication, waiting *corev1.Pod)
+		accepted bool
+	}{
+		{name: "new", accepted: true, setup: func(*fakeRedisClient, *rrvb2.RedisReplication, *corev1.Pod) {}},
+		{name: "a master was recorded", setup: func(_ *fakeRedisClient, rr *rrvb2.RedisReplication, _ *corev1.Pod) {
+			rr.Status.MasterNode = otherPod
+		}},
+		{name: "a pod that was read has data", setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ *corev1.Pod) {
+			c.keyCountByHost = map[string]int64{holderIP: 5}
+		}},
+		{name: "the pod did start: the record of the master can have been cleared", setup: func(_ *fakeRedisClient, _ *rrvb2.RedisReplication, waiting *corev1.Pod) {
+			waiting.Status.Phase = corev1.PodRunning
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rr, objects := newReplicationFixture(backIP, holderIP, otherIP)
+			rr.Spec.Storage = &commonapi.Storage{}
+			waiting := objects[3].(*corev1.Pod)
+			waiting.Status = corev1.PodStatus{Phase: corev1.PodPending}
+			waiting.Spec.Volumes = []corev1.Volume{{VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{}}}}
+			client := &fakeRedisClient{isMasterByHost: map[string]bool{backIP: true}}
+			tc.setup(client, rr, waiting)
+			got, err := (&healer{redis: client, k8s: k8sfake.NewSimpleClientset(objects...)}).RefuseEmptyMaster(t.Context(), rr, "")
+			require.NoError(t, err)
+			require.Equal(t, tc.accepted, got == nil)
+		})
+	}
+}
+
+// A set that is created again with the same name does not get the history of the former one.
+func TestHistoryBelongsToOneSet(t *testing.T) {
+	rr, _ := newReplicationFixture(backIP)
+	records := &masterRecords{}
+	known, _ := records.history(rr, []PodState{{Read: true, DataState: redisservice.DataState{Master: true, Keys: 1, IDs: []string{"a"}}}})
+	require.Equal(t, []string{"a"}, known)
+	rr.UID = "created again"
+	known, _ = records.history(rr, nil)
+	require.Empty(t, known)
 }
