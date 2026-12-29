@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
@@ -75,27 +76,35 @@ func leavesPod(fields map[string]string, pod *corev1.Pod) bool {
 		(redis.SentinelFailoverInProgress(fields) || slices.Contains(strings.Split(fields["flags"], ","), "o_down"))
 }
 
-// promotedHost is a field of this operator in the answer of a Sentinel, see addPromoted.
-const promotedHost = "promoted-host"
+// promotedHost is a field of this operator in the answer of a Sentinel, see masterOf.
+// promotedLimit is the time to ask for it.
+const (
+	promotedHost  = "promoted-host"
+	promotedLimit = 500 * time.Millisecond
+)
 
-// addPromoted asks each Sentinel that has promoted a pod for the address of that pod. Until its failover ends, with
-// a replica on a lost node only after the failover timeout, SENTINEL MASTER has the new epoch but the former address.
-// No answer changes nothing.
-func (req *failoverRequest) addPromoted(ctx context.Context, answers []answer[map[string]string]) {
-	asks := make([]func(context.Context) (string, error), len(answers))
-	for i, answer := range answers {
-		if state := answer.value["failover-state"]; answer.err == nil && (state == "reconf_slaves" || state == "update_config") {
-			asks[i] = func(ctx context.Context) (string, error) {
-				return req.sentinels[i].Service.SentinelMasterHost(ctx, req.group)
-			}
-		}
+// masterOf returns what one Sentinel says about the master. Until its failover ends, with a replica on a lost node
+// only after the failover timeout, SENTINEL MASTER has the new epoch but the former address. So one that has promoted
+// a pod is asked for the address of that pod as well, at once: another Sentinel can use up the time of the look. The
+// first answer must not be lost when the second one does not come, so that one has a shorter limit.
+func (req *failoverRequest) masterOf(ctx context.Context, sentinel redis.Service) (map[string]string, error) {
+	fields, err := sentinel.SentinelMaster(ctx, req.group)
+	if state := fields["failover-state"]; err != nil || (state != "reconf_slaves" && state != "update_config") {
+		return fields, err
 	}
-	for i, promoted := range askAll(ctx, asks) {
-		if promoted.err == nil {
-			answers[i].value = maps.Clone(answers[i].value)
-			answers[i].value[promotedHost] = promoted.value
-		}
+	if end, ok := ctx.Deadline(); ok && time.Until(end) < 2*promotedLimit {
+		return fields, nil
 	}
+	limited, cancel := context.WithTimeout(ctx, promotedLimit)
+	defer cancel()
+	promoted := askAll(limited, []func(context.Context) (string, error){func(ctx context.Context) (string, error) {
+		return sentinel.SentinelMasterHost(ctx, req.group)
+	}})[0]
+	if promoted.err == nil {
+		fields = maps.Clone(fields)
+		fields[promotedHost] = promoted.value
+	}
+	return fields, nil
 }
 
 // electedPod returns the pod that a majority of all Sentinels names in the newest epoch, by address or by name. One

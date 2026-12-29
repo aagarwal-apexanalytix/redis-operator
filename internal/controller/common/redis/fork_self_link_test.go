@@ -62,34 +62,39 @@ func startSelfLink(t *testing.T) (*goneFixture, func() error) {
 	return f, look
 }
 
+type selfLinkCase struct {
+	name  string
+	setup func(f *goneFixture)
+	stays bool
+}
+
+func runSelfLinks(t *testing.T, cases []selfLinkCase) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, look := startSelfLink(t)
+			if tc.setup != nil {
+				tc.setup(f)
+			}
+			require.NoError(t, look())
+			if tc.stays {
+				require.Empty(t, f.stopped)
+				return
+			}
+			require.Equal(t, []string{promotedPod}, f.stopped, "one look is enough")
+			require.Empty(t, f.failovers)
+		})
+	}
+}
+
 func TestElectedMasterThatFollowsItself(t *testing.T) {
 	name := podHostname("default", "example-replication-1")
-	for _, tc := range []struct {
-		name  string
-		setup func(f *goneFixture)
-		stays bool
-	}{
+	runSelfLinks(t, []selfLinkCase{
 		{name: "its address, the failover of the former address is open"},
 		{name: "its name", setup: func(f *goneFixture) { f.data[promotedPod] = selfLink(name) }},
 		{name: "one Sentinel names it by name", setup: func(f *goneFixture) { f.masters[goneSentinels[1]]["ip"] = name }},
 		{name: "no failover is open any more", setup: func(f *goneFixture) {
 			f.masters[goneSentinels[0]] = vote(promotedPod, "3", "master")
-		}},
-		{name: "one Sentinel is silent", setup: func(f *goneFixture) {
-			f.readErr[goneSentinels[2]] = errors.New("i/o timeout")
-		}},
-		{name: "one Sentinel is silent, the failover is about to end", setup: func(f *goneFixture) {
-			f.readErr[goneSentinels[2]] = errors.New("i/o timeout")
-			f.masters[goneSentinels[0]] = openFailover("update_config", "3")
-		}},
-		{name: "one Sentinel is silent, the leader does not say whom it promoted", stays: true, setup: func(f *goneFixture) {
-			f.readErr[goneSentinels[2]] = errors.New("i/o timeout")
-			f.promoted = nil
-		}},
-		{name: "one Sentinel is silent, the leader promoted another pod", stays: true, setup: func(f *goneFixture) {
-			f.readErr[goneSentinels[2]] = errors.New("i/o timeout")
-			f.masters[goneSentinels[0]] = openFailover("reconf_slaves", "4")
-			f.promoted[goneSentinels[0]] = "10.0.0.12"
 		}},
 		{name: "a failover away from it is open", stays: true, setup: func(f *goneFixture) {
 			f.masters[goneSentinels[2]]["flags"] = "master,failover_in_progress"
@@ -111,21 +116,28 @@ func TestElectedMasterThatFollowsItself(t *testing.T) {
 		{name: "a newer election names another pod", stays: true, setup: func(f *goneFixture) {
 			f.masters[goneSentinels[0]] = vote("10.0.0.12", "4", "master")
 		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			f, look := startSelfLink(t)
-			if tc.setup != nil {
-				tc.setup(f)
-			}
-			require.NoError(t, look())
-			if tc.stays {
-				require.Empty(t, f.stopped)
-				return
-			}
-			require.Equal(t, []string{promotedPod}, f.stopped, "one look is enough")
-			require.Empty(t, f.failovers)
-		})
-	}
+	})
+}
+
+func TestElectedMasterFollowsItselfAndASentinelIsSilent(t *testing.T) {
+	runSelfLinks(t, []selfLinkCase{
+		{name: "one Sentinel is silent", setup: func(f *goneFixture) {
+			f.readErr[goneSentinels[2]] = errors.New("i/o timeout")
+		}},
+		{name: "one Sentinel is silent, the failover is about to end", setup: func(f *goneFixture) {
+			f.readErr[goneSentinels[2]] = errors.New("i/o timeout")
+			f.masters[goneSentinels[0]] = openFailover("update_config", "3")
+		}},
+		{name: "one Sentinel is silent, the leader does not say whom it promoted", stays: true, setup: func(f *goneFixture) {
+			f.readErr[goneSentinels[2]] = errors.New("i/o timeout")
+			f.promoted = nil
+		}},
+		{name: "one Sentinel is silent, the leader promoted another pod", stays: true, setup: func(f *goneFixture) {
+			f.readErr[goneSentinels[2]] = errors.New("i/o timeout")
+			f.masters[goneSentinels[0]] = openFailover("reconf_slaves", "4")
+			f.promoted[goneSentinels[0]] = "10.0.0.12"
+		}},
+	})
 }
 
 // The Sentinel links the pod to itself again when its own failover ends.
@@ -149,6 +161,64 @@ func TestSecondSelfLinkWithoutALookInBetween(t *testing.T) {
 	f.data[promotedPod] = redisservice.DataState{Keys: 500, Upstream: promotedPod, IDs: []string{"new2", "new"}}
 	require.NoError(t, look())
 	require.Len(t, f.stopped, 2)
+}
+
+// hanging is a Sentinel on a lost node: no error comes at once, the client waits longer than the look does.
+type hanging struct {
+	redisservice.Client
+	host string
+	// second is set when only the question for the promoted pod hangs.
+	second bool
+	end    chan struct{}
+}
+
+type hangingSentinel struct {
+	redisservice.Service
+	hanging
+}
+
+func hang(t *testing.T, f *goneFixture, host string, second bool) {
+	t.Helper()
+	end := make(chan struct{})
+	t.Cleanup(func() { close(end) })
+	f.h.redis = hanging{Client: f, host: host, second: second, end: end}
+}
+
+func (c hanging) Connect(info *redisservice.ConnectionInfo) redisservice.Service {
+	service := c.Client.Connect(info)
+	if info.Host != c.host {
+		return service
+	}
+	return hangingSentinel{Service: service, hanging: c}
+}
+
+func (s hangingSentinel) SentinelMaster(ctx context.Context, group string) (map[string]string, error) {
+	if s.second {
+		return s.Service.SentinelMaster(ctx, group)
+	}
+	<-s.end
+	return nil, errors.New("i/o timeout")
+}
+
+func (s hangingSentinel) SentinelMasterHost(context.Context, string) (string, error) {
+	<-s.end
+	return "", errors.New("i/o timeout")
+}
+
+func TestSelfLinkWhileASentinelHangs(t *testing.T) {
+	f, look := startSelfLink(t)
+	hang(t, f, goneSentinels[2], false)
+	require.NoError(t, look())
+	require.Equal(t, []string{promotedPod}, f.stopped)
+}
+
+// The leader promotes another pod now. That it runs a failover must be known also when it does not say whom it promoted.
+func TestSelfLinkWhileTheLeaderHangsAtTheSecondQuestion(t *testing.T) {
+	f, look := startSelfLink(t)
+	f.masters[goneSentinels[0]]["ip"] = promotedPod
+	hang(t, f, goneSentinels[0], true)
+	require.NoError(t, look())
+	require.Empty(t, f.stopped)
 }
 
 // Another failover can start between the look and the command.

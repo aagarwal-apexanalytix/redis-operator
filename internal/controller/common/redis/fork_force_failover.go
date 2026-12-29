@@ -398,12 +398,10 @@ func (req *failoverRequest) masters(ctx context.Context) (masters []map[string]s
 	asks := make([]func(context.Context) (map[string]string, error), len(req.sentinels))
 	for i, ref := range req.sentinels {
 		asks[i] = func(ctx context.Context) (map[string]string, error) {
-			return ref.Service.SentinelMaster(ctx, req.group)
+			return req.masterOf(ctx, ref.Service)
 		}
 	}
-	answers := askAll(ctx, asks)
-	req.addPromoted(ctx, answers)
-	for _, answer := range answers {
+	for _, answer := range askAll(ctx, asks) {
 		if answer.err == nil && answer.value != nil {
 			masters = append(masters, answer.value)
 		}
