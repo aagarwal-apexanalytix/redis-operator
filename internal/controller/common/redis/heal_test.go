@@ -1024,6 +1024,10 @@ func (*fakeRedisService) SentinelFailover(context.Context, string) error {
 
 func (f *fakeRedisService) StopReplication(context.Context) error { return nil }
 
+func (*fakeRedisService) SentinelMasterHost(context.Context, string) (string, error) {
+	return "", errors.New("unexpected question for the master")
+}
+
 func (*fakeRedisService) SentinelInfoPeriod(context.Context) (time.Duration, error) {
 	return 10 * time.Second, nil
 }

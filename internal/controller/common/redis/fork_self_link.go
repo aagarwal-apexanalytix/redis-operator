@@ -1,7 +1,9 @@
 package redis
 
 import (
+	"cmp"
 	"context"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,8 +16,8 @@ import (
 
 // endSelfLink (FORK) makes the elected master a master again when it follows itself. A Sentinel that lists the pod
 // that it promotes twice tells the second entry, so the same pod, to replicate from the first. Then the set has no
-// master with data, until the Sentinels give the pod up after about 23 s. Meanwhile the lost master can be back
-// without data, and a replica that is linked to its name copies that.
+// master with data, until the Sentinels give the pod up: 20 s after downAfterMilliseconds. Meanwhile the lost master
+// can be back without data, and a replica that is linked to its name copies that.
 //
 // The Sentinel does it once more when its failover ends, so there is no limit. One look is enough, but it is
 // repeated right before the command. It returns whether the command was sent.
@@ -73,7 +75,31 @@ func leavesPod(fields map[string]string, pod *corev1.Pod) bool {
 		(redis.SentinelFailoverInProgress(fields) || slices.Contains(strings.Split(fields["flags"], ","), "o_down"))
 }
 
-// electedPod returns the pod that a majority of all Sentinels names in the newest epoch, by address or by name.
+// promotedHost is a field of this operator in the answer of a Sentinel, see addPromoted.
+const promotedHost = "promoted-host"
+
+// addPromoted asks each Sentinel that has promoted a pod for the address of that pod. Until its failover ends, with
+// a replica on a lost node only after the failover timeout, SENTINEL MASTER has the new epoch but the former address.
+// No answer changes nothing.
+func (req *failoverRequest) addPromoted(ctx context.Context, answers []answer[map[string]string]) {
+	asks := make([]func(context.Context) (string, error), len(answers))
+	for i, answer := range answers {
+		if state := answer.value["failover-state"]; answer.err == nil && (state == "reconf_slaves" || state == "update_config") {
+			asks[i] = func(ctx context.Context) (string, error) {
+				return req.sentinels[i].Service.SentinelMasterHost(ctx, req.group)
+			}
+		}
+	}
+	for i, promoted := range askAll(ctx, asks) {
+		if promoted.err == nil {
+			answers[i].value = maps.Clone(answers[i].value)
+			answers[i].value[promotedHost] = promoted.value
+		}
+	}
+}
+
+// electedPod returns the pod that a majority of all Sentinels names in the newest epoch, by address or by name. One
+// that promoted a pod names that pod.
 func electedPod(masters []map[string]string, pods []corev1.Pod, size int) *corev1.Pod {
 	var newest uint64
 	for _, fields := range masters {
@@ -81,7 +107,7 @@ func electedPod(masters []map[string]string, pods []corev1.Pod, size int) *corev
 	}
 	votes := map[string]int{}
 	for _, fields := range masters {
-		pod := podWithHost(pods, addressHost(fields["ip"]))
+		pod := podWithHost(pods, addressHost(cmp.Or(fields[promotedHost], fields["ip"])))
 		if pod == nil || configEpoch(fields) != newest {
 			continue
 		}

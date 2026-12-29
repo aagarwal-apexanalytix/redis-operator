@@ -16,12 +16,26 @@ func (s *goneSentinel) StopReplication(context.Context) error {
 	return s.f.stopErr
 }
 
+func (s *goneSentinel) SentinelMasterHost(context.Context, string) (string, error) {
+	if s.f.promoted[s.host] == "" {
+		return "", errors.New("i/o timeout")
+	}
+	return s.f.promoted[s.host], nil
+}
+
 func selfLink(upstream string) redisservice.DataState {
 	return redisservice.DataState{Keys: 500, Upstream: upstream, IDs: []string{"new", "old"}}
 }
 
 func vote(host, epoch, flags string) map[string]string {
 	return map[string]string{"ip": host, "config-epoch": epoch, "flags": flags}
+}
+
+// openFailover is what the Sentinel that leads says: the former address, with the new epoch from the promotion on.
+func openFailover(state, epoch string) map[string]string {
+	fields := vote(lostMaster, epoch, "s_down,o_down,master,failover_in_progress")
+	fields["failover-state"] = state
+	return fields
 }
 
 // startSelfLink is the state after the first Sentinel, which lists the pod twice, promoted it: its failover from the
@@ -42,7 +56,8 @@ func startSelfLink(t *testing.T) (*goneFixture, func() error) {
 	f.data[lostMaster] = redisservice.DataState{Master: true, IDs: []string{"empty"}}
 	f.data[promotedPod] = selfLink(promotedPod)
 	f.data["10.0.0.12"] = redisservice.DataState{Keys: 500, Upstream: lostMaster, IDs: []string{"old"}}
-	f.masters[goneSentinels[0]] = vote(lostMaster, "2", "s_down,o_down,master,failover_in_progress")
+	f.masters[goneSentinels[0]] = openFailover("reconf_slaves", "3")
+	f.promoted = map[string]string{goneSentinels[0]: promotedPod}
 	f.masters[goneSentinels[1]], f.masters[goneSentinels[2]] = vote(promotedPod, "3", "master"), vote(promotedPod, "3", "master")
 	return f, look
 }
@@ -60,6 +75,22 @@ func TestElectedMasterThatFollowsItself(t *testing.T) {
 		{name: "no failover is open any more", setup: func(f *goneFixture) {
 			f.masters[goneSentinels[0]] = vote(promotedPod, "3", "master")
 		}},
+		{name: "one Sentinel is silent", setup: func(f *goneFixture) {
+			f.readErr[goneSentinels[2]] = errors.New("i/o timeout")
+		}},
+		{name: "one Sentinel is silent, the failover is about to end", setup: func(f *goneFixture) {
+			f.readErr[goneSentinels[2]] = errors.New("i/o timeout")
+			f.masters[goneSentinels[0]] = openFailover("update_config", "3")
+		}},
+		{name: "one Sentinel is silent, the leader does not say whom it promoted", stays: true, setup: func(f *goneFixture) {
+			f.readErr[goneSentinels[2]] = errors.New("i/o timeout")
+			f.promoted = nil
+		}},
+		{name: "one Sentinel is silent, the leader promoted another pod", stays: true, setup: func(f *goneFixture) {
+			f.readErr[goneSentinels[2]] = errors.New("i/o timeout")
+			f.masters[goneSentinels[0]] = openFailover("reconf_slaves", "4")
+			f.promoted[goneSentinels[0]] = "10.0.0.12"
+		}},
 		{name: "a failover away from it is open", stays: true, setup: func(f *goneFixture) {
 			f.masters[goneSentinels[2]]["flags"] = "master,failover_in_progress"
 		}},
@@ -74,6 +105,7 @@ func TestElectedMasterThatFollowsItself(t *testing.T) {
 		}},
 		{name: "it follows another pod", stays: true, setup: func(f *goneFixture) { f.data[promotedPod] = selfLink("10.0.0.12") }},
 		{name: "only one Sentinel names it", stays: true, setup: func(f *goneFixture) {
+			f.masters[goneSentinels[0]] = openFailover("wait_promotion", "2")
 			f.masters[goneSentinels[2]] = vote(lostMaster, "2", "master")
 		}},
 		{name: "a newer election names another pod", stays: true, setup: func(f *goneFixture) {
@@ -104,6 +136,17 @@ func TestSecondSelfLink(t *testing.T) {
 	require.NoError(t, look())
 	require.Len(t, f.stopped, 1, "it is a master")
 	f.data[promotedPod] = selfLink(promotedPod)
+	require.NoError(t, look())
+	require.Len(t, f.stopped, 2)
+}
+
+// The Sentinel can repeat its command before the next look: nobody read the pod as a master in between. The command
+// before gave it a new replication id and dropped the oldest one, so its history is not known.
+func TestSecondSelfLinkWithoutALookInBetween(t *testing.T) {
+	f, look := startSelfLink(t)
+	require.NoError(t, look())
+	require.Len(t, f.stopped, 1)
+	f.data[promotedPod] = redisservice.DataState{Keys: 500, Upstream: promotedPod, IDs: []string{"new2", "new"}}
 	require.NoError(t, look())
 	require.Len(t, f.stopped, 2)
 }

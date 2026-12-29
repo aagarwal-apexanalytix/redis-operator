@@ -103,6 +103,23 @@ func (c *service) SentinelFailover(ctx context.Context, group string) error {
 	return client.Do(ctx, "SENTINEL", "FAILOVER", group).Err()
 }
 
+func (c *service) SentinelMasterHost(ctx context.Context, group string) (string, error) {
+	client := c.createClient()
+	if client == nil {
+		return "", errors.New("cannot ask for the master without a connection")
+	}
+	defer client.Close()
+
+	address, err := client.Do(ctx, "SENTINEL", "GET-MASTER-ADDR-BY-NAME", group).StringSlice()
+	if err != nil {
+		return "", err
+	}
+	if len(address) != 2 {
+		return "", errors.New("the Sentinel gave no address of the master")
+	}
+	return address[0], nil
+}
+
 func (c *service) StopReplication(ctx context.Context) error {
 	client := c.createClient()
 	if client == nil {

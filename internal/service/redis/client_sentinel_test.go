@@ -129,3 +129,21 @@ func TestSentinelReplicasDistinguishesEmptyFromFailedLookup(t *testing.T) {
 		require.Empty(t, replicas)
 	}
 }
+
+func TestSentinelMasterHost(t *testing.T) {
+	svc, srv := testSentinelService(t, "*2\r\n$9\r\n10.0.0.11\r\n$4\r\n6379\r\n")
+
+	host, err := svc.SentinelMasterHost(context.Background(), "mymaster")
+
+	require.NoError(t, err)
+	assert.Equal(t, "10.0.0.11", host)
+	assert.Equal(t, [][]string{{"SENTINEL", "GET-MASTER-ADDR-BY-NAME", "mymaster"}}, srv.recordedCommands())
+}
+
+func TestSentinelMasterHostOfAnUnknownGroup(t *testing.T) {
+	svc, _ := testSentinelService(t, "*-1\r\n")
+
+	_, err := svc.SentinelMasterHost(context.Background(), "mymaster")
+
+	require.Error(t, err)
+}

@@ -83,7 +83,7 @@ func (r *masterRecords) readSet(ctx context.Context, k8s kubernetes.Interface, c
 func (r *masterRecords) judge(rr *rrvb2.RedisReplication, states []PodState, members k8sutils.RedisReplicationMembers, missing []corev1.Pod) []PodState {
 	known, empty := r.history(rr, states)
 	for i := range states {
-		states[i].Read = states[i].Read && hasOwnData(states[i].DataState, members, known)
+		states[i].Read = states[i].Read && hasOwnData(states[i], members, known)
 	}
 	states = slices.Concat(states, unseenVolumes(rr, missing))
 	fresh := len(known) == 0 && neverHadMaster(rr, states)
@@ -164,12 +164,16 @@ func neverHadMaster(rr *rrvb2.RedisReplication, states []PodState) bool {
 // the set must have the history of its master: the address can be that of the lost master, and another set can have
 // it by now. So must one that follows a pod of the set and did not reach it yet: its data can be from before. A full
 // copy leaves only the id of its source. Before a master was read, only a link that is up to another address is
-// refused.
-func hasOwnData(data redis.DataState, members k8sutils.RedisReplicationMembers, known []string) bool {
+// refused. One that follows itself has its own data, like a master.
+func hasOwnData(data PodState, members k8sutils.RedisReplicationMembers, known []string) bool {
 	if data.Upstream == "" || shareHistory(data.IDs, known) {
 		return true
 	}
-	followsPod := members.PodOf(data.Upstream) != ""
+	upstream := members.PodOf(data.Upstream)
+	if upstream == data.Pod.Name {
+		return true
+	}
+	followsPod := upstream != ""
 	if len(known) == 0 {
 		return followsPod || !data.Linked
 	}
@@ -397,7 +401,9 @@ func (req *failoverRequest) masters(ctx context.Context) (masters []map[string]s
 			return ref.Service.SentinelMaster(ctx, req.group)
 		}
 	}
-	for _, answer := range askAll(ctx, asks) {
+	answers := askAll(ctx, asks)
+	req.addPromoted(ctx, answers)
+	for _, answer := range answers {
 		if answer.err == nil && answer.value != nil {
 			masters = append(masters, answer.value)
 		}

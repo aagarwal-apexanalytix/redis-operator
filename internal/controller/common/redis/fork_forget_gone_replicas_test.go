@@ -62,6 +62,8 @@ type goneFixture struct {
 	stopErr  error
 	onMaster func()
 	masterMu sync.Mutex
+	// promoted is the address that a Sentinel gives to clients while its failover is open.
+	promoted map[string]string
 	data     map[string]redisservice.DataState // of a pod that is missing here: no answer
 	ctx      context.Context                   //nolint:containedctx // replaced by a test that reads the log
 }
