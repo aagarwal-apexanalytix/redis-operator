@@ -361,8 +361,12 @@ type masterView struct {
 func (v masterView) quiet() bool { return !v.lost && !v.running }
 
 func viewMaster(ctx context.Context, req failoverRequest) masterView {
+	return req.view(req.masters(ctx))
+}
+
+func (req *failoverRequest) view(masters []map[string]string) masterView {
 	named, down, agreed := "", []string{}, false
-	for _, fields := range req.masters(ctx) {
+	for _, fields := range masters {
 		if redis.SentinelFailoverInProgress(fields) {
 			return masterView{host: addressHost(fields["ip"]), running: true}
 		}
@@ -409,19 +413,19 @@ func (h *healer) WatchMaster(ctx context.Context, rr *rrvb2.RedisReplication, vo
 	if err != nil {
 		return 0, false, err
 	}
-	req := failoverRequest{rr: rr, pods: pods, group: voters.Group, size: voters.ExpectedSize}
-	for _, pod := range voters.Pods {
-		if voters.canQuery(&pod) {
-			req.sentinels = append(req.sentinels, SentinelRef{Pod: pod.Name, Service: voters.connect(h.redis, pod)})
-		}
-	}
-	view := viewMaster(ctx, req)
+	req := failoverRequest{rr: rr, pods: pods, group: voters.Group, sentinels: h.sentinelsOf(voters), size: voters.ExpectedSize}
+	masters := req.masters(ctx)
+	view := req.view(masters)
 	if view.host == "" {
 		return 0, false, nil
 	}
 	states, err := h.masters.readSet(ctx, h.k8s, h.redis, rr, pods)
 	if err != nil {
 		return 0, false, err
+	}
+	// It comes before all else: when it is late, the Sentinels give this pod up as well.
+	if sent, err := h.endSelfLink(ctx, req, masters, states); sent || err != nil {
+		return quickLook, err == nil, err
 	}
 	state, act := stateOf(states, view.host), false
 	healthy := state != nil && state.Read && view.quiet()
@@ -437,6 +441,15 @@ func (h *healer) WatchMaster(ctx context.Context, rr *rrvb2.RedisReplication, vo
 		_, err = h.forceFailover(ctx, req)
 	}
 	return again, canWait(skip, states), err
+}
+
+func (h *healer) sentinelsOf(voters *SentinelVoters) (refs []SentinelRef) {
+	for _, pod := range voters.Pods {
+		if voters.canQuery(&pod) {
+			refs = append(refs, SentinelRef{Pod: pod.Name, Service: voters.connect(h.redis, pod)})
+		}
+	}
+	return refs
 }
 
 // canWait ends the light looks when a pod says it is the master: it can be back empty, and its replicas soon copy that.

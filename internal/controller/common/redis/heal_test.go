@@ -1022,6 +1022,8 @@ func (*fakeRedisService) SentinelFailover(context.Context, string) error {
 	panic("unexpected failover")
 }
 
+func (f *fakeRedisService) StopReplication(context.Context) error { return nil }
+
 func (*fakeRedisService) SentinelInfoPeriod(context.Context) (time.Duration, error) {
 	return 10 * time.Second, nil
 }

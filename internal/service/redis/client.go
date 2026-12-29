@@ -102,6 +102,8 @@ type Service interface {
 	DataState(ctx context.Context) (DataState, error)
 	// SentinelFailover (FORK) starts a failover without a vote and without the wait after an aborted one.
 	SentinelFailover(ctx context.Context, masterGroupName string) error
+	// StopReplication (FORK) sends REPLICAOF NO ONE: the server is a master with the data that it has.
+	StopReplication(ctx context.Context) error
 	GetClusterInfo(ctx context.Context) (*ClusterStatus, error)
 }
 

@@ -61,7 +61,8 @@ type sentinelView struct {
 // It returns the entries that need a person: they answer, do not belong to the set and cannot be removed
 // now, or the resets did not remove them. The result is nil when the entries were not checked, and empty
 // when they were and there is none. The second result asks for the next call soon: a cache of another set
-// is connected now, and only the time after its own operator took it back is of use, or a reset failed.
+// is connected now, and only the time after its own operator took it back is of use, or a reset failed, or another
+// Sentinel still lists a pod twice.
 func (h *healer) SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) ([]string, bool, error) {
 	logger := log.FromContext(ctx)
 	h.restoreInfoPeriod(ctx, rs)
@@ -89,10 +90,8 @@ func (h *healer) SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.Redis
 		return nil, h.mustRepeat(rs), err
 	}
 	if err := h.dropAttached(ctx, rr, pods, views[0].master, &stale); err != nil {
-		if len(stale.held) == 0 {
-			return nil, h.mustRepeat(rs), err
-		}
-		return stale.held, h.mustRepeat(rs), err
+		// nil when none is held: not checked.
+		return append([]string(nil), stale.held...), h.mustRepeat(rs), err
 	}
 	gaveUp, reset, err := h.forgetForeign(ctx, rs, pods, stale.foreign)
 	report := append(stale.held, gaveUp...)
@@ -100,40 +99,55 @@ func (h *healer) SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.Redis
 		return report, err != nil, err
 	}
 	soon := slices.ContainsFunc(stale.held, func(host string) bool { return h.huntForeign(rs, host) })
-	return report, soon, h.forgetDown(ctx, rs, rr, pods, stale)
+	twiceLeft, err := h.forgetDown(ctx, rs, rr, pods, stale)
+	return report, soon || twiceLeft, err
 }
 
-// forgetDown resets at most one Sentinel that lists an address that is down.
-func (h *healer) forgetDown(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication, pods []corev1.Pod, stale staleSet) error {
+// forgetDown resets at most one Sentinel that lists an address that is down, or a pod twice. The second comes first:
+// until every Sentinel is rid of it, a promoted pod can be told to follow itself. So it returns true when the
+// replicas are back after the reset and another Sentinel still lists a pod twice.
+func (h *healer) forgetDown(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication, pods []corev1.Pod, stale staleSet) (twiceLeft bool, err error) {
+	slices.SortStableFunc(stale.down, func(a, b staleEntry) int { return a.rank() - b.rank() })
 	for _, entry := range stale.down {
 		if slices.Contains(stale.held, entry.host) || !h.mayForget(rs, entry) {
 			continue
 		}
 		log.FromContext(ctx).Info("WARNING: resetting a Sentinel that lists an entry that no longer belongs to this set", "sentinel", entry.view.pod, "entry", entry.host, "isSentinel", entry.peer, "listedTwice", entry.twice)
-		if err := h.resetOne(ctx, rs, rr, pods, entry.view); err != nil {
+		learned, err := h.resetOne(ctx, rs, rr, pods, entry.view)
+		if err != nil {
 			h.forgotten.Delete(forgetKey(rs, entry))
-			return err
+			return false, err
 		}
-		return nil
+		return learned && h.twiceElsewhere(rs, stale.down, entry.view.pod), nil
 	}
-	return nil
+	return false, nil
 }
 
-// resetOne resets one Sentinel, which then learns the replicas again within about a second.
-func (h *healer) resetOne(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication, pods []corev1.Pod, view sentinelView) error {
+// twiceElsewhere reports whether a Sentinel other than the named one lists a pod twice and was not reset for it yet.
+func (h *healer) twiceElsewhere(rs *rsvb2.RedisSentinel, entries []staleEntry, sentinel string) bool {
+	return slices.ContainsFunc(entries, func(entry staleEntry) bool {
+		_, recent := h.forgotten.Load(forgetKey(rs, entry))
+		return entry.twice && entry.view.pod != sentinel && !recent
+	})
+}
+
+// resetOne resets one Sentinel, which then learns the replicas again within about a second. It returns false when
+// they were not back in time.
+func (h *healer) resetOne(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication, pods []corev1.Pod, view sentinelView) (learned bool, err error) {
 	group := rs.Spec.RedisSentinelConfig.MasterGroupName
 	defer h.restoreInfoPeriod(ctx, rs)
 	short, err := h.shortenInfoPeriod(ctx, rs, []sentinelView{view})
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := resetInTime(ctx, view.service, group); err != nil {
-		return err
+		return false, err
 	}
 	if !h.awaitReplicas(ctx, group, pods, short) {
 		h.failoverAfterReset(ctx, rs, rr, pods)
+		return false, nil
 	}
-	return nil
+	return true, nil
 }
 
 type staleEntry struct {
@@ -141,6 +155,13 @@ type staleEntry struct {
 	host  string // the name of the pod when twice is set
 	peer  bool   // another Sentinel, not a replica
 	twice bool   // a pod of the set with more than one entry
+}
+
+func (e staleEntry) rank() int {
+	if e.twice {
+		return 0
+	}
+	return 1
 }
 
 type staleSet struct {

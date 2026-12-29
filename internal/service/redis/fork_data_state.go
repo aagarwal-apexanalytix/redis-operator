@@ -102,3 +102,13 @@ func (c *service) SentinelFailover(ctx context.Context, group string) error {
 
 	return client.Do(ctx, "SENTINEL", "FAILOVER", group).Err()
 }
+
+func (c *service) StopReplication(ctx context.Context) error {
+	client := c.createClient()
+	if client == nil {
+		return errors.New("cannot stop the replication without a connection")
+	}
+	defer client.Close()
+
+	return client.SlaveOf(ctx, "NO", "ONE").Err()
+}

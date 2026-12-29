@@ -26,7 +26,8 @@ import (
 const (
 	RedisSentinelFinalizer = "redisSentinelFinalizer"
 	sentinelResyncInterval = 30 * time.Second
-	// foreignResyncInterval (FORK) is used while a cache of another set waits for its reset, or a reset failed.
+	// foreignResyncInterval (FORK) is used while a cache of another set waits for its reset, a reset failed, or the
+	// next Sentinel still lists a pod twice.
 	foreignResyncInterval = 5 * time.Second
 )
 

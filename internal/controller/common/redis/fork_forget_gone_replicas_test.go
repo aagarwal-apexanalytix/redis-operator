@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -56,8 +57,13 @@ type goneFixture struct {
 	// failovers holds the Sentinels that were asked for a failover.
 	failovers   []string
 	failoverErr map[string]error
-	data        map[string]redisservice.DataState // of a pod that is missing here: no answer
-	ctx         context.Context                   //nolint:containedctx // replaced by a test that reads the log
+	// stopped holds the pods that were told to stop their replication; onMaster runs before a Sentinel names its master.
+	stopped  []string
+	stopErr  error
+	onMaster func()
+	masterMu sync.Mutex
+	data     map[string]redisservice.DataState // of a pod that is missing here: no answer
+	ctx      context.Context                   //nolint:containedctx // replaced by a test that reads the log
 }
 
 func (f *goneFixture) Connect(info *redisservice.ConnectionInfo) redisservice.Service {
@@ -71,6 +77,11 @@ type goneSentinel struct {
 }
 
 func (s *goneSentinel) SentinelMaster(context.Context, string) (map[string]string, error) {
+	s.f.masterMu.Lock()
+	defer s.f.masterMu.Unlock()
+	if s.f.onMaster != nil {
+		s.f.onMaster()
+	}
 	return s.f.masters[s.host], s.f.readErr[s.host]
 }
 
