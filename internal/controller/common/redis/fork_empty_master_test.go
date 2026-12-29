@@ -1,6 +1,7 @@
 package redis
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -238,6 +239,9 @@ func TestGetMasterFromReplicationRefusesAnEmptyMaster(t *testing.T) {
 		{name: "the keys of another pod cannot be read", setup: func(c *fakeRedisClient) {
 			c.keyCountErrByHost = map[string]error{other: errors.New("i/o timeout")}
 		}},
+		{name: "it says master, but its own keys cannot be read", setup: func(c *fakeRedisClient) {
+			c.keyCountErrByHost = map[string]error{empty: errors.New("i/o timeout")}
+		}},
 		{name: "one was emptied by it, the other holds the last copy", setup: func(c *fakeRedisClient) {
 			c.keyCountByHost = map[string]int64{other: 500}
 			c.infoByHost = map[string]string{empty: online(holder)}
@@ -305,8 +309,11 @@ var emptyMasterCases = []struct {
 	{name: "the recorded name does not matter", promote: otherPod, others: []string{holderPod}, holders: []string{holderPod, otherPod}, setup: func(_ *fakeRedisClient, rr *rrvb2.RedisReplication, _ []*corev1.Pod) {
 		rr.Status.MasterNode = backPod
 	}},
-	{name: "several masters, the Sentinels name the empty one", named: backIP, promote: otherPod, others: []string{holderPod}, holders: []string{holderPod, otherPod}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
+	{name: "the pod with data that is a master already, not its replica with a higher offset", named: backIP, promote: holderPod, others: []string{otherPod}, holders: []string{holderPod, otherPod}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
 		c.isMasterByHost[holderIP] = true
+	}},
+	{name: "two masters with data", named: backIP, holders: []string{holderPod, otherPod}, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
+		c.isMasterByHost[holderIP], c.isMasterByHost[otherIP] = true, true
 	}},
 	{name: "the Sentinels name another pod with data", named: holderIP, accepted: true, label: true},
 	{name: "all are empty", accepted: true, label: true, setup: func(c *fakeRedisClient, _ *rrvb2.RedisReplication, _ []*corev1.Pod) {
@@ -424,9 +431,12 @@ func TestReplicaOfAnUnknownAddressNeedsTheHistoryOfTheLostMaster(t *testing.T) {
 	const own, foreign = "master_replid:a\r\n", "master_replid:c\r\n"
 	for _, tc := range []struct {
 		name, history, link, named string
-		restarted                  bool // the operator, so it has read no master with data
+		host                       string // that it follows, "" for 10.0.9.9
+		restarted                  bool   // the operator, so it has read no master with data
 		promote                    string
 	}{
+		{name: "own history, linked back to our pod, not synced", history: own, host: backIP, link: "down", named: backIP, promote: holderPod},
+		{name: "foreign history, linked back to our pod, not synced", history: foreign, host: backIP, link: "down", named: backIP},
 		{name: "own history, link up", history: own, link: "up", named: backIP, promote: holderPod},
 		{name: "own history, link down", history: own, link: "down", named: backIP, promote: holderPod},
 		{name: "foreign history, link up", history: foreign, link: "up", named: backIP},
@@ -451,7 +461,7 @@ func TestReplicaOfAnUnknownAddressNeedsTheHistoryOfTheLostMaster(t *testing.T) {
 			}
 			client.keyCountByHost[backIP] = 0
 			client.infoByHost[backIP] = "master_replid:b\r\n"
-			client.infoByHost[holderIP] = tc.history + "master_host:10.0.9.9\r\nmaster_link_status:" + tc.link + "\r\n"
+			client.infoByHost[holderIP] = tc.history + "master_host:" + cmp.Or(tc.host, "10.0.9.9") + "\r\nmaster_link_status:" + tc.link + "\r\n"
 			for range 2 {
 				got, err := h.RefuseEmptyMaster(t.Context(), rr, tc.named)
 				require.NoError(t, err)

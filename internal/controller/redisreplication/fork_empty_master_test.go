@@ -2,12 +2,14 @@ package redisreplication
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
 	redishealer "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/redis"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/monitoring"
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/kubernetes"
@@ -122,4 +124,79 @@ func TestEmptyMasterIsRefusedForEverWithAnAlarm(t *testing.T) {
 	require.Contains(t, <-events, holderPod, "the pod that cannot be read")
 	require.InDelta(t, 1, refusedGauge(t, instance), 0)
 	require.Empty(t, *linked)
+}
+
+// lossClient answers for the servers of a recoveryFixture. A host without data does not answer.
+type lossClient struct {
+	*fakeSentinelInfoClient
+	data map[string]redis.DataState
+}
+
+type lossService struct {
+	redis.Service
+	host string
+	data map[string]redis.DataState
+}
+
+func (c *lossClient) Connect(info *redis.ConnectionInfo) redis.Service {
+	return &lossService{Service: c.fakeSentinelInfoClient.Connect(info), host: info.Host, data: c.data}
+}
+
+func (s *lossService) DataState(context.Context) (redis.DataState, error) {
+	state, ok := s.data[s.host]
+	if !ok {
+		return state, errors.New("i/o timeout")
+	}
+	return state, nil
+}
+
+func (s *lossService) SentinelReplicaStates(context.Context, string) ([]redis.SentinelReplicaState, error) {
+	return nil, nil
+}
+
+// lossHealer decides about the master as in production, the labels are not looked at.
+type lossHealer struct {
+	*fakeHealer
+	real redishealer.Healer
+}
+
+func (h *lossHealer) WatchMaster(ctx context.Context, rr *rrvb2.RedisReplication, voters *redishealer.SentinelVoters) (time.Duration, bool, error) {
+	return h.real.WatchMaster(ctx, rr, voters)
+}
+
+func (h *lossHealer) RefuseEmptyMaster(ctx context.Context, rr *rrvb2.RedisReplication, named string) (*redishealer.EmptyMasterError, error) {
+	return h.real.RefuseEmptyMaster(ctx, rr, named)
+}
+
+func (h *lossHealer) HoldFailovers(rr *rrvb2.RedisReplication) bool { return h.real.HoldFailovers(rr) }
+
+// The Sentinels still name the old address when the pod is back without data. The light looks at the lost master must
+// not hold back the promotion: the replicas soon copy the empty pod.
+func TestReconcilePromotesSoonAfterTheEmptyPodIsBack(t *testing.T) {
+	const retired = "10.0.9.9"
+	f := newRecoveryFixture(t)
+	for host := range f.sentinel {
+		f.sentinel[host]["ip"], f.sentinel[host]["flags"] = retired, "s_down,o_down,master"
+	}
+	begin := time.Now()
+	now := begin
+	f.now = func() time.Time { return now }
+	servers := &lossClient{fakeSentinelInfoClient: f.sentinelClient.(*fakeSentinelInfoClient), data: map[string]redis.DataState{
+		"10.0.0.11": {Keys: 500, IDs: []string{"a"}, Offset: 20, Upstream: retired},
+		"10.0.0.12": {Keys: 500, IDs: []string{"a"}, Offset: 10, Upstream: retired},
+	}}
+	f.Healer = &lossHealer{fakeHealer: &fakeHealer{}, real: redishealer.NewHealerWithRedisClient(f.K8sClient, servers, f.now)}
+	back := 4 * time.Second
+	for len(f.writes) == 0 && now.Sub(begin) < time.Minute {
+		if now.Sub(begin) >= back {
+			servers.data["10.0.0.10"] = redis.DataState{Master: true, IDs: []string{"b"}}
+		}
+		again := f.reconcile(t)
+		require.Positive(t, again)
+		if len(f.writes) == 0 {
+			now = now.Add(again)
+		}
+	}
+	require.Equal(t, [][]string{{holderPod, backPod, otherPod}}, f.writes)
+	require.LessOrEqual(t, now.Sub(begin)-back, 5*time.Second)
 }

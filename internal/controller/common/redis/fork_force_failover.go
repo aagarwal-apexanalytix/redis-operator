@@ -124,15 +124,18 @@ func (r *masterRecords) history(rr *rrvb2.RedisReplication, states []PodState) (
 
 // hasOwnData tells whether the data of a pod is that of the set. A replica that follows an address of no pod of
 // the set must have the history of its master: the address can be that of the lost master, and another set can have
-// it by now. A full copy leaves only the id of its source. Before a master was read, a link that is up is refused.
+// it by now. So must one that follows a pod of the set and did not reach it yet: its data can be from before. A full
+// copy leaves only the id of its source. Before a master was read, only a link that is up to another address is
+// refused.
 func hasOwnData(data redis.DataState, members k8sutils.RedisReplicationMembers, known []string) bool {
-	if data.Upstream == "" || members.PodOf(data.Upstream) != "" {
+	if data.Upstream == "" || shareHistory(data.IDs, known) {
 		return true
 	}
+	followsPod := members.PodOf(data.Upstream) != ""
 	if len(known) == 0 {
-		return !data.Linked
+		return followsPod || !data.Linked
 	}
-	return shareHistory(data.IDs, known)
+	return followsPod && data.Linked
 }
 
 func shareHistory(a, b []string) bool {
@@ -389,7 +392,12 @@ func (h *healer) WatchMaster(ctx context.Context, rr *rrvb2.RedisReplication, vo
 	if act {
 		_, err = h.forceFailover(ctx, req)
 	}
-	return again, skip, err
+	return again, canWait(skip, states), err
+}
+
+// canWait ends the light looks when a pod says it is the master: it can be back empty, and its replicas soon copy that.
+func canWait(skip bool, states []PodState) bool {
+	return skip && !slices.ContainsFunc(states, func(state PodState) bool { return state.Read && state.Master })
 }
 
 // look notes one look at a master that is not healthy. act is set when it is lost since the look before.

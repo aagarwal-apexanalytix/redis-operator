@@ -159,21 +159,30 @@ func (e *EmptyMasterError) choose(master *PodState, states []PodState, size int,
 	}
 }
 
-// newestOf returns the pod with the highest offset, nil when the histories differ.
+// newestOf returns the pod that already is a master, else the one with the highest offset. It returns nil when the
+// histories differ or two are masters.
 func newestOf(names []string, states []PodState) (best *PodState) {
 	for i := range states {
 		state := &states[i]
 		if !slices.Contains(names, state.Pod.Name) {
 			continue
 		}
-		if best != nil && !shareHistory(state.IDs, best.IDs) {
+		if best != nil && (!shareHistory(state.IDs, best.IDs) || (state.Master && best.Master)) {
 			return nil
 		}
-		if best == nil || state.Offset > best.Offset {
+		if best == nil || state.newerThan(best) {
 			best = state
 		}
 	}
 	return best
+}
+
+// newerThan prefers a master: its replica can show a higher offset, because it was read a moment later.
+func (s *PodState) newerThan(other *PodState) bool {
+	if s.Master != other.Master {
+		return s.Master
+	}
+	return s.Offset > other.Offset
 }
 
 // HoldFailovers (FORK) keeps both controllers from asking for a failover while a pod is promoted directly. It
@@ -188,12 +197,16 @@ func (h *healer) HoldFailovers(rr *rrvb2.RedisReplication) (free bool) {
 	return free
 }
 
-// unlessRefused returns the pod, or none when it is empty and another one can hold the data. The Sentinels
-// then stay as they are: the RedisReplication controller promotes a pod that has the data.
+// unlessRefused returns the pod, or none when it is empty and another one can hold the data, or when its keys cannot
+// be read. The Sentinels then stay as they are: the RedisReplication controller promotes a pod that has the data.
 func (c *checker) unlessRefused(ctx context.Context, rr *rrvb2.RedisReplication, pods []corev1.Pod, pod corev1.Pod) (corev1.Pod, error) {
 	states, err := c.masters.readSet(ctx, c.k8s, c.redis, rr, pods)
 	if err != nil {
 		return corev1.Pod{}, err
+	}
+	if !slices.ContainsFunc(states, func(state PodState) bool { return state.Pod.Name == pod.Name && state.Read }) {
+		log.FromContext(ctx).Info("Not pointing the Sentinels at a master whose keys cannot be read", "pod", pod.Name)
+		return corev1.Pod{}, nil
 	}
 	if refused := JudgeMaster(pod.Name, states, rr.Spec.Storage != nil); refused != nil {
 		log.FromContext(ctx).Info("Not pointing the Sentinels at an empty master", "reason", refused.Error())

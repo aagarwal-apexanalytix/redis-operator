@@ -75,6 +75,11 @@ func NewHealer(clientset kubernetes.Interface) Healer {
 	}
 }
 
+// NewHealerWithRedisClient (FORK) is for tests that need the time and the answers of the servers.
+func NewHealerWithRedisClient(clientset kubernetes.Interface, client redis.Client, now func() time.Time) Healer {
+	return &healer{k8s: clientset, redis: client, now: now}
+}
+
 func (h *healer) UpdateRedisRoleLabel(ctx context.Context, ns string, podLabels map[string]string, secret *commonapi.ExistingPasswordSecret, tlsConfig *commonapi.TLSConfig, masterPod string) error {
 	pods, err := h.k8s.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{LabelSelector: labels.SelectorFromSet(podLabels).String()})
 	if err != nil {
