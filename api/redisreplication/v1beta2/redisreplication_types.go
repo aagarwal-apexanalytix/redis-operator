@@ -115,6 +115,19 @@ type RedisReplicationStatus struct {
 	// ConnectionInfo provides connection details for clients to connect to Redis
 	// +optional
 	ConnectionInfo *ConnectionInfo `json:"connectionInfo,omitempty"`
+	// StartGuard is what the operator must still know after a restart. It is only written while startGuard is on.
+	// +optional
+	StartGuard *StartGuardStatus `json:"startGuard,omitempty"`
+}
+
+// StartGuardStatus is the last look of the operator at a set with the start guard.
+type StartGuardStatus struct {
+	// SilentPods could hold data when the set had no master. It is empty while the set has one.
+	// +optional
+	SilentPods []string `json:"silentPods,omitempty"`
+	// PromotedEmpty are the masters that never copied anything, with their replication ids. They are reported already.
+	// +optional
+	PromotedEmpty map[string]string `json:"promotedEmpty,omitempty"`
 }
 
 // +kubebuilder:object:root=true

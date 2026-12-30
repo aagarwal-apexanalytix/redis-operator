@@ -98,6 +98,7 @@ ExistingPasswordSecret is the struct to access the existing secret
 _Appears in:_
 - [KubernetesConfig](#kubernetesconfig)
 - [Sentinel](#sentinel)
+- [StartGuard](#startguard)
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
@@ -418,6 +419,7 @@ _Appears in:_
 | `hostPort` _integer_ |  |  |  |
 | `sentinel` _[Sentinel](#sentinel)_ |  |  |  |
 | `podManagementPolicy` _string_ | PodManagementPolicy controls how pods are created during initial scale up,<br />when replacing pods on nodes, or when scaling down. This field is immutable<br />on an existing StatefulSet; changing it for a running cluster requires<br />recreating the StatefulSet (e.g. via the<br />redis.opstreelabs.in/recreate-statefulset annotation), otherwise the change<br />is ignored. |  | Enum: [OrderedReady Parallel] <br /> |
+| `startGuard` _[StartGuard](#startguard)_ | StartGuard makes a pod without data ask the Sentinels and the other pods before Redis starts, so that it joins<br />as a replica instead of starting as an empty master. It is off when this is not set. It is meant for sets<br />without storage that a RedisSentinel watches, and is ignored for a set with a volume claim or with one pod. |  |  |
 
 
 #### RedisSentinel
@@ -669,6 +671,27 @@ _Appears in:_
 | `command` _string array_ |  |  |  |
 | `ports` _[ContainerPort](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.31/#containerport-v1-core)_ |  |  |  |
 | `securityContext` _[SecurityContext](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.31/#securitycontext-v1-core)_ |  |  |  |
+
+
+#### StartGuard
+
+
+
+StartGuard says how a pod reaches the Sentinels of its set.
+
+
+
+_Appears in:_
+- [RedisReplicationSpec](#redisreplicationspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `sentinelService` _string_ | SentinelService is a service that resolves to the addresses of the Sentinels, a headless one. |  | MinLength: 1 <br /> |
+| `masterGroupName` _string_ | MasterGroupName is the name that the Sentinels use for this set. | myMaster |  |
+| `sentinelTLS` _boolean_ | SentinelTLS is set when the Sentinels want TLS. The certificate of the set is used. |  |  |
+| `sentinelPasswordSecret` _[ExistingPasswordSecret](#existingpasswordsecret)_ | SentinelPasswordSecret is the password of the Sentinels, when they have one. |  |  |
+| `downAfterMilliseconds` _string_ | DownAfterMilliseconds and FailoverTimeout are the settings of the Sentinels. A pod waits for a normal failover<br />before it acts itself, and that takes longer with higher values. | 5000 |  |
+| `failoverTimeout` _string_ |  | 10000 |  |
 
 
 #### Storage

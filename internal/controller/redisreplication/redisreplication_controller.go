@@ -188,6 +188,7 @@ func (r *Reconciler) UpdateRedisReplicationMaster(ctx context.Context, instance 
 	return r.updateStatus(ctx, instance, rrvb2.RedisReplicationStatus{
 		MasterNode:     masterNode,
 		ConnectionInfo: connectionInfo,
+		StartGuard:     instance.Status.StartGuard,
 	})
 }
 

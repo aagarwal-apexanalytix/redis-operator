@@ -13,6 +13,7 @@ import (
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/monitoring"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -60,14 +61,15 @@ func (r *Reconciler) leadParkedSet(ctx context.Context, instance *rrvb2.RedisRep
 	}
 	if set == nil {
 		r.forgetParkedSet(key)
+		r.keepRecord(ctx, instance, nil)
 		return intctrlutil.Reconciled()
 	}
 	now := r.clock()
-	value, _ := r.parkedSets.LoadOrStore(key, parkedRecord{})
-	record := value.(parkedRecord)
+	record := r.parkedRecordOf(instance, key)
 	defer func() { r.parkedSets.Store(key, record) }()
 	r.alarmNoMaster(ctx, instance, set, &record, now)
 	r.alarmTaken(ctx, instance, set, &record)
+	r.keepRecord(ctx, instance, record.toKeep())
 	r.restorePriorities(ctx, instance, set, &record, now)
 
 	if !set.Promotable || round.observation.Pending() {
@@ -86,6 +88,39 @@ func (r *Reconciler) leadParkedSet(ctx context.Context, instance *rrvb2.RedisRep
 		log.FromContext(ctx).Error(err, "Could not promote a parked pod, trying again")
 	}
 	return intctrlutil.RequeueAfter(ctx, emptyMasterRetry, "a parked pod was promoted")
+}
+
+// parkedRecordOf goes on with what the last operator process kept.
+func (r *Reconciler) parkedRecordOf(instance *rrvb2.RedisReplication, key types.NamespacedName) parkedRecord {
+	if value, found := r.parkedSets.Load(key); found {
+		return value.(parkedRecord)
+	}
+	if kept := instance.Status.StartGuard; kept != nil {
+		return parkedRecord{silent: kept.SilentPods, uncopied: kept.PromotedEmpty}
+	}
+	return parkedRecord{}
+}
+
+func (p *parkedRecord) toKeep() *rrvb2.StartGuardStatus {
+	if len(p.silent) == 0 && len(p.uncopied) == 0 {
+		return nil
+	}
+	return &rrvb2.StartGuardStatus{SilentPods: p.silent, PromotedEmpty: p.uncopied}
+}
+
+// keepRecord writes to the status, because an annotation of the set is copied to the pod template. It writes a change
+// only, so never for a set without the option. The set is looked after also when that fails: the next look tries again.
+func (r *Reconciler) keepRecord(ctx context.Context, instance *rrvb2.RedisReplication, kept *rrvb2.StartGuardStatus) {
+	if equality.Semantic.DeepEqual(instance.Status.StartGuard, kept) {
+		return
+	}
+	changed := instance.DeepCopy()
+	changed.Status.StartGuard = kept
+	if err := r.Status().Patch(ctx, changed, client.MergeFrom(instance)); err != nil {
+		log.FromContext(ctx).Error(err, "Could not keep the record of the set, a restart of the operator can lose an alarm")
+		return
+	}
+	instance.Status.StartGuard, instance.ResourceVersion = kept, changed.ResourceVersion
 }
 
 // alarmUnguarded names a set that wants the start guard and cannot have it: it can lose its data as without the option.

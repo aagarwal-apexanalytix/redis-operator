@@ -4,12 +4,12 @@ import "github.com/prometheus/client_golang/prometheus"
 
 // RedisReplicationNoMaster (FORK) needs a person when it stays 1. It exists only for sets with the start guard.
 var RedisReplicationNoMaster = prometheus.NewGaugeVec(prometheus.GaugeOpts{
-	Name: "redisreplication_no_master",
-	Help: "Whether a set with the start guard has had no master for a minute, so that it takes no writes.",
-}, []string{"namespace", "instance"})
+	Name: metricDescription["RedisReplicationNoMaster"].Name,
+	Help: metricDescription["RedisReplicationNoMaster"].Help,
+}, metricDescription["RedisReplicationNoMaster"].labels)
 
 // RedisReplicationEmptyMasterTaken (FORK) needs a person when it rises: data can be lost.
 var RedisReplicationEmptyMasterTaken = prometheus.NewCounterVec(prometheus.CounterOpts{
-	Name: "redisreplication_empty_master_taken_total",
-	Help: "How often an empty pod became the master while another pod was silent and could hold data.",
-}, []string{"namespace", "instance"})
+	Name: metricDescription["RedisReplicationEmptyMasterTaken"].Name,
+	Help: metricDescription["RedisReplicationEmptyMasterTaken"].Help,
+}, metricDescription["RedisReplicationEmptyMasterTaken"].labels)

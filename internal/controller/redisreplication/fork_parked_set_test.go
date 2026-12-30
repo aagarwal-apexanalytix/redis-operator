@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 func startParked(t *testing.T, set *redishealer.ParkedSet) (healer *fakeHealer, events chan string, look func(after time.Duration) time.Duration) {
@@ -96,6 +97,42 @@ func TestAlarmWhenAnEmptyPodWasTaken(t *testing.T) {
 		look(time.Hour)
 		require.Empty(t, events)
 	})
+}
+
+func TestAlarmSurvivesARestartOfTheOperator(t *testing.T) {
+	r, instance, _, _ := startEmpty(t, nil)
+	healer := r.Healer.(*fakeHealer)
+	live := func() *rrvb2.RedisReplication {
+		var set rrvb2.RedisReplication
+		require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(instance), &set))
+		return &set
+	}
+	// Each look is that of a new process, which knows only the object.
+	look := func(set *redishealer.ParkedSet) (events int) {
+		healer.parked = set
+		recorder := record.NewFakeRecorder(10)
+		process := &Reconciler{Client: r.Client, Healer: healer, Recorder: recorder, now: r.now}
+		_, err := process.leadParkedSet(t.Context(), live(), &replicationRound{})
+		require.NoError(t, err)
+		return len(recorder.Events)
+	}
+	before := live().ResourceVersion
+	require.Zero(t, look(nil))
+	require.Equal(t, before, live().ResourceVersion, "nothing is written without the option")
+
+	require.Zero(t, look(&redishealer.ParkedSet{NoMaster: true, Silent: []string{otherPod}}))
+	require.Equal(t, &rrvb2.StartGuardStatus{SilentPods: []string{otherPod}}, live().Status.StartGuard)
+	require.NoError(t, r.UpdateRedisReplicationMaster(t.Context(), live(), otherPod, false))
+	require.NotNil(t, live().Status.StartGuard, "another writer of the status keeps it")
+
+	taken := &redishealer.ParkedSet{Uncopied: map[string]string{backPod: "a"}}
+	require.Equal(t, 1, look(taken))
+	require.Equal(t, &rrvb2.StartGuardStatus{PromotedEmpty: map[string]string{backPod: "a"}}, live().Status.StartGuard)
+	after := live().ResourceVersion
+	require.Zero(t, look(taken), "once")
+	require.Equal(t, after, live().ResourceVersion, "no write without a change")
+	require.Zero(t, look(nil))
+	require.Nil(t, live().Status.StartGuard, "it is removed when the option is turned off")
 }
 
 func TestSetThatCannotHaveTheStartGuardIsNamed(t *testing.T) {

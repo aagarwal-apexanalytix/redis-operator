@@ -66,6 +66,9 @@ first or are back only later.
 |---|---|---|
 | | `StartGuardIgnored` | the option is on but has no effect, the set can lose its data as without it |
 | `redisreplication_no_master` | `NoMaster` | no master for a minute, the set takes no writes |
-| `redisreplication_empty_master_taken_total` | `EmptyMasterTaken` | an empty pod became the master while another pod was silent and could hold data; once for each promotion. An operator that restarts in that moment can miss it |
+| `redisreplication_empty_master_taken_total` | `EmptyMasterTaken` | an empty pod became the master while another pod was silent and could hold data; once for each promotion |
+
+The operator keeps what it saw in `status.startGuard`, so that an alarm is not lost when the operator restarts. It can only
+be missed when no operator ran in the whole time between the silence and the promotion.
 
 `NoMaster` can also come at the first start of a set, when its pods need more than a minute.

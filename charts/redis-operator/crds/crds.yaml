@@ -18290,8 +18290,8 @@ spec:
                     type: string
                   masterGroupName:
                     default: myMaster
-                    description: MasterGroupName is the name that the Sentinels use for
-                      this set.
+                    description: MasterGroupName is the name that the Sentinels use
+                      for this set.
                     type: string
                   sentinelPasswordSecret:
                     description: SentinelPasswordSecret is the password of the Sentinels,
@@ -18303,13 +18303,13 @@ spec:
                         type: string
                     type: object
                   sentinelService:
-                    description: SentinelService is a service that resolves to the addresses
-                      of the Sentinels, a headless one.
+                    description: SentinelService is a service that resolves to the
+                      addresses of the Sentinels, a headless one.
                     minLength: 1
                     type: string
                   sentinelTLS:
-                    description: SentinelTLS is set when the Sentinels want TLS. The certificate
-                      of the set is used.
+                    description: SentinelTLS is set when the Sentinels want TLS. The
+                      certificate of the set is used.
                     type: boolean
                 required:
                 - sentinelService
@@ -20678,6 +20678,23 @@ spec:
                 type: object
               masterNode:
                 type: string
+              startGuard:
+                description: StartGuard is what the operator must still know after
+                  a restart. It is only written while startGuard is on.
+                properties:
+                  promotedEmpty:
+                    additionalProperties:
+                      type: string
+                    description: PromotedEmpty are the masters that never copied anything,
+                      with their replication ids. They are reported already.
+                    type: object
+                  silentPods:
+                    description: SilentPods could hold data when the set had no master.
+                      It is empty while the set has one.
+                    items:
+                      type: string
+                    type: array
+                type: object
             type: object
         required:
         - spec
