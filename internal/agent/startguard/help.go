@@ -66,7 +66,11 @@ func (h *Helper) once(ctx context.Context) bool {
 	case !self.Master && self.Linked && !self.Busy:
 		return h.settle(ctx)
 	case self.Master:
-		return view.Named == view.Self || h.announce(ctx, view.Self) == nil
+		if err := h.announce(ctx, view.Self); err != nil {
+			log.Printf("start guard: this pod is master, %v, trying again", err)
+			return false
+		}
+		return h.settle(ctx)
 	}
 	step := Next(view, h.state())
 	h.report(step.Alarm)
@@ -94,13 +98,13 @@ func (h *Helper) report(alarm string) {
 	h.alarm = alarm
 }
 
-// settle lets Sentinel pick this pod again: it has a full copy.
+// settle lets Sentinel pick this pod again: it has a full copy, or it is the master that the Sentinels name.
 func (h *Helper) settle(ctx context.Context) bool {
 	if err := h.Server.SetPriority(ctx, h.Set.at(h.Set.pod(h.Set.Number)), normalPriority); err != nil {
 		log.Printf("start guard: cannot put the priority back: %v, trying again", err)
 		return false
 	}
-	log.Print("start guard: the first copy is complete, done")
+	log.Print("start guard: this pod has its place in the set, done")
 	return true
 }
 
@@ -155,6 +159,9 @@ func (h *Helper) announce(ctx context.Context, pod string) error {
 	}
 	if view.Named == pod {
 		return nil
+	}
+	if named := view.peer(view.Named); named != nil && named.leads() {
+		return fmt.Errorf("the Sentinels name %s and that is a master, not moving it", named.Name)
 	}
 	if !view.Failover {
 		if err := h.failover(ctx); err != nil {
