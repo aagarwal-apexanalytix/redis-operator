@@ -110,6 +110,9 @@ func (v *View) names(pod string) bool { return v.Majority && v.Named == pod }
 
 // stillParked is asked before a Sentinel is asked for a failover of a set without a master.
 func (v *View) stillParked() error {
+	if v.blind() {
+		return errors.New("nobody answers now")
+	}
 	if v.Failover {
 		return errRuns
 	}
@@ -119,11 +122,11 @@ func (v *View) stillParked() error {
 	return nil
 }
 
-// canLead is true for a pod with data when no other one is a master.
+// canLead is true for a pod with data when no other one is a master, and that is known.
 func (v *View) canLead(pod string) bool {
 	p := v.pod(pod)
 	other := func(p *Peer) bool { return p.leads() && p.Name != pod }
-	return !v.Failover && p.hasData() && !p.Busy && !v.anyPod(other)
+	return !v.blind() && !v.Failover && p.hasData() && !p.Busy && !v.anyPod(other)
 }
 
 func (v *View) allEmpty() bool {

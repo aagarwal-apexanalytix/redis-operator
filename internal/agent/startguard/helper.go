@@ -39,8 +39,10 @@ type Step struct {
 type Parked struct {
 	// For is how long the set has no master, Limit when the helper may act.
 	For, Limit time.Duration
-	// Alone is how long no other pod and no Sentinel answers.
-	Alone time.Duration
+	// Alone is how long no other pod and no Sentinel answers, Unled when a master was last seen.
+	Alone, Unled time.Duration
+	// Blind is set when a look a moment ago had no answer at all.
+	Blind bool
 	// Asked is how long ago a Sentinel was asked for a failover, 0 when it was not. Refused is true when it said no.
 	Asked   time.Duration
 	Refused bool
@@ -53,14 +55,14 @@ func Next(v *View, s Parked) Step {
 	if v.any((*Peer).leads) {
 		return Step{} // the set has a master, the operator or Sentinel links this pod
 	}
-	if v.Sentinels == 0 && !v.any((*Peer).answers) {
-		return alone(v, s)
-	}
 	alarm := ""
-	if s.For >= alarmAfter {
+	if s.Unled >= alarmAfter {
 		alarm = "the set has no master, this pod is parked"
 	}
-	if v.Failover || s.For < s.Limit+time.Duration(v.Number)*turn {
+	if v.blind() {
+		return alone(v, s, alarm)
+	}
+	if v.Failover || s.Blind || s.For < s.Limit+time.Duration(v.Number)*turn {
 		return Step{Alarm: alarm}
 	}
 	if best := v.mostData(); best != nil {
@@ -87,9 +89,9 @@ func takeEmpty(v *View, alarm string) Step {
 	return Step{Act: Promote, Pod: v.emptyChoice(), Alarm: alarm}
 }
 
-func alone(v *View, s Parked) Step {
+func alone(v *View, s Parked, alarm string) Step {
 	if s.Alone < alarmAfter {
-		return Step{}
+		return Step{Alarm: alarm}
 	}
 	if s.Alone < aloneLimit {
 		return Step{Alarm: "this pod sees no other pod and no Sentinel, it stays parked"}

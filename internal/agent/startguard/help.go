@@ -29,11 +29,10 @@ type Helper struct {
 	now   func() time.Time
 	sleep func(context.Context, time.Duration)
 
-	// since is when a master was last seen, heard when any other pod or a Sentinel last answered. Both begin with the helper.
-	since, heard time.Time
-	asked        time.Time
-	refused      bool
-	alarm        string
+	waits
+	alarm string
+	// raised is the pod that got the normal priority for a promotion that did not come yet.
+	raised string
 	// promoted is the pod that this helper made the master, led when it was last seen as one.
 	promoted string
 	led      time.Time
@@ -72,12 +71,7 @@ func (h *Helper) look(ctx context.Context) *View {
 		me := h.Set.askPod(ctx, h.Set.Number)
 		view.Me = &me
 	}
-	if view.anyPod((*Peer).leads) {
-		h.since, h.asked, h.refused = h.now(), time.Time{}, false
-	}
-	if h.heard.IsZero() || view.Sentinels > 0 || view.any((*Peer).answers) {
-		h.heard = h.now()
-	}
+	h.count(view, h.now())
 	return view
 }
 
@@ -86,6 +80,9 @@ func (h *Helper) once(ctx context.Context) bool {
 	view := h.look(ctx)
 	if !view.Me.Answered {
 		return false // Redis is not up yet, or hangs: the probes deal with that
+	}
+	if err := h.lower(ctx, view); err != nil {
+		log.Printf("start guard: %v, trying again", err)
 	}
 	if empty, holder := h.wrongMaster(ctx, view); holder != "" {
 		if err := h.stepBack(ctx, view, empty, holder); err != nil {
@@ -147,19 +144,14 @@ func (h *Helper) reportUnnamed(view *View, pod string) {
 	}
 }
 
-// startAgain leaves since as it is: the wait counts from the last look with a master.
+// startAgain leaves since as it is: count keeps it right all the time.
 func (h *Helper) startAgain() {
 	h.promoted, h.asked, h.refused, h.unnamed = "", time.Time{}, false, time.Time{}
 }
 
 func (h *Helper) state() Parked {
-	state := Parked{
-		For: h.now().Sub(h.since), Alone: h.now().Sub(h.heard), Limit: Limit(h.DownAfter, h.FailoverTimeout),
-		Refused: h.refused, FailoverTimeout: h.FailoverTimeout,
-	}
-	if !h.asked.IsZero() {
-		state.Asked = max(h.now().Sub(h.asked), time.Nanosecond)
-	}
+	state := h.waits.state(h.now())
+	state.Limit, state.FailoverTimeout = Limit(h.DownAfter, h.FailoverTimeout), h.FailoverTimeout
 	return state
 }
 
@@ -201,6 +193,7 @@ func (h *Helper) act(ctx context.Context, view *View, step Step) error {
 // still a replica: a master does not show it.
 func (h *Helper) promote(ctx context.Context, view *View, pod string) error {
 	if view.Named != pod {
+		h.raised = pod // also when the answer is lost
 		if err := h.Server.SetPriority(ctx, h.Set.at(pod), normalPriority); err != nil {
 			return fmt.Errorf("set the priority of %s: %w", pod, err)
 		}
@@ -208,11 +201,12 @@ func (h *Helper) promote(ctx context.Context, view *View, pod string) error {
 			log.Printf("start guard: no Sentinel shows the priority of %s yet", pod)
 		}
 	}
-	if !h.look(ctx).stillFits(pod) {
-		return h.giveUp(ctx, pod, errors.New("the set changed, not promoting"))
+	// Only a pod that is alone goes on without an answer, and only while it still is.
+	if now := h.look(ctx); now.blind() != view.blind() || !now.stillFits(pod) {
+		return h.giveUp(ctx, errors.New("the set changed, not promoting"))
 	}
 	if err := h.lead(ctx, pod); err != nil {
-		return h.giveUp(ctx, pod, err)
+		return h.giveUp(ctx, err)
 	}
 	var announced error
 	if view.Majority {
@@ -227,16 +221,28 @@ func (h *Helper) lead(ctx context.Context, pod string) error {
 		return fmt.Errorf("promote %s: %w", pod, err)
 	}
 	log.Printf("start guard: promoted %s", pod)
-	h.promoted, h.led, h.since = pod, h.now(), h.now()
+	h.promoted, h.led, h.since, h.raised = pod, h.now(), h.now(), ""
 	return nil
 }
 
-// giveUp takes the normal priority back from an empty pod, else Sentinel can pick it.
-func (h *Helper) giveUp(ctx context.Context, pod string, why error) error {
-	if p := h.look(ctx).pod(pod); p.empty() && !p.Master {
-		return errors.Join(why, h.Server.SetPriority(ctx, h.Set.at(pod), parkedPriority))
+func (h *Helper) giveUp(ctx context.Context, why error) error {
+	return errors.Join(why, h.lower(ctx, h.look(ctx)))
+}
+
+// lower takes the normal priority back from an empty pod that was not promoted, else Sentinel can pick it. When the
+// pod does not answer, the next round does it.
+func (h *Helper) lower(ctx context.Context, view *View) error {
+	p := view.pod(h.raised)
+	if h.raised == "" || !p.Answered || p.Busy {
+		return nil
 	}
-	return why
+	if p.empty() && !p.Master && !p.copied() {
+		if err := h.Server.SetPriority(ctx, h.Set.at(p.Name), parkedPriority); err != nil {
+			return fmt.Errorf("take the priority of %s back: %w", p.Name, err)
+		}
+	}
+	h.raised = ""
+	return nil
 }
 
 // announce asks for a failover only when the Sentinels name another pod: else it would move the master away.

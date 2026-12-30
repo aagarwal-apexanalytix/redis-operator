@@ -58,6 +58,8 @@ acts by itself, so that the set does not stay down:
 | nobody | it promotes itself; **if it was only cut off, its writes are lost later** | 10 minutes |
 
 The times count from the last look that found a master, and the 10 minutes from the last answer of any other pod or Sentinel.
+Time in which a pod gets no answer from anybody does not count; with a network that keeps dropping out the set can stay
+without a master, `NoMaster` says it.
 
 After a promotion the helper goes on until a majority of the Sentinels names the new master, also when they refuse at
 first or are back only later.

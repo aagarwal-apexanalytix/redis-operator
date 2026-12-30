@@ -10,7 +10,7 @@ import (
 const limit = 2 * time.Minute
 
 func parked(d time.Duration, change ...func(*Parked)) Parked {
-	s := Parked{For: d, Alone: d, Limit: limit, FailoverTimeout: 30 * time.Second}
+	s := Parked{For: d, Alone: d, Unled: d, Limit: limit, FailoverTimeout: 30 * time.Second}
 	for _, c := range change {
 		c(&s)
 	}
@@ -19,6 +19,8 @@ func parked(d time.Duration, change ...func(*Parked)) Parked {
 
 func asked(d time.Duration) func(*Parked) { return func(s *Parked) { s.Asked = d } }
 func refused(s *Parked)                   { s.Asked, s.Refused = time.Second, true }
+
+func blind(s *Parked) { s.Blind = true }
 
 func running(v *View) *View { v.Failover = true; return v }
 
@@ -34,6 +36,7 @@ var nextTests = []struct {
 }{
 	{"young, nothing to say", self0("", pod(1), pod(2)), parked(30 * time.Second), Stay, "", false},
 	{"alarm before the limit", self0("", pod(1), pod(2)), parked(90 * time.Second), Stay, "", true},
+	{"a look without any answer a moment ago", self0("", pod(1), pod(2)), parked(limit, blind), Stay, "", true},
 	{"the set has a master", self0("", pod(1, master), pod(2)), parked(limit), Stay, "", false},
 	{"a failover runs", running(self0("r-0", pod(1), pod(2))), parked(limit), Stay, "", true},
 	{"all empty, the named one", self0("r-2", pod(1), pod(2)), parked(limit), Promote, "r-2", true},
