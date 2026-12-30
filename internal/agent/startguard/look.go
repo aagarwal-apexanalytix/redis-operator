@@ -1,0 +1,168 @@
+package startguard
+
+import (
+	"context"
+	"net"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
+)
+
+// askLimit bounds one question to one pod, with the lookup of its name.
+const askLimit = time.Second
+
+// Set is what a pod knows about its own set and its Sentinels.
+type Set struct {
+	// Base is the name of the set, Number the place of this pod in it, Size the number of pods.
+	Base         string
+	Number, Size int
+	// Domain is what follows the name of a pod in its full address.
+	Domain string
+	// Redis reaches a pod of the set and Sentinel one of the Sentinels, both without a host.
+	Redis, Sentinel redis.ConnectionInfo
+	// Service resolves to the Sentinels that are Ready, Group is the name they use for the set.
+	Service, Group string
+
+	Client  redis.Client
+	Resolve func(ctx context.Context, host string) ([]string, error)
+}
+
+func (s *Set) pod(number int) string { return s.Base + "-" + strconv.Itoa(number) }
+
+// Host returns the full address of a pod of the set.
+func (s *Set) Host(pod string) string { return pod + "." + s.Domain }
+
+// vote is the answer of one Sentinel.
+type vote struct {
+	answered bool
+	host     string
+	others   int
+	failover bool
+}
+
+// Look asks all Sentinels and all other pods at the same time.
+func (s *Set) Look(ctx context.Context) *View {
+	view := &View{Self: s.pod(s.Number), Number: s.Number}
+	addresses := make([][]string, s.Size)
+	peers := make([]Peer, s.Size)
+	var votes []vote
+	var wait sync.WaitGroup
+	for number := range s.Size {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			ctx, cancel := context.WithTimeout(ctx, askLimit)
+			defer cancel()
+			addresses[number], _ = s.Resolve(ctx, s.Host(s.pod(number)))
+			if number != s.Number {
+				peers[number] = s.askPod(ctx, number)
+			}
+		}()
+	}
+	wait.Add(1)
+	go func() {
+		defer wait.Done()
+		votes = s.askSentinels(ctx)
+	}()
+	wait.Wait()
+	view.Peers = slices.Delete(peers, s.Number, s.Number+1)
+	view.count(votes, func(host string) string { return s.podWith(host, addresses) })
+	return view
+}
+
+func (s *Set) askPod(ctx context.Context, number int) Peer {
+	name := s.pod(number)
+	peer := Peer{Name: name, Number: number}
+	info := s.Redis
+	info.Host = s.Host(name)
+	state, err := s.Client.Connect(&info).DataState(ctx)
+	if err != nil {
+		return peer // silent, or it refuses the login: unknown, never empty
+	}
+	peer.Answered, peer.Master, peer.Busy, peer.Keys = true, state.Master, state.Busy, state.Keys
+	peer.Replicas, peer.IDs, peer.Offset = len(state.Attached), state.IDs, state.Offset
+	return peer
+}
+
+func (s *Set) askSentinels(ctx context.Context) []vote {
+	find, cancel := context.WithTimeout(ctx, askLimit)
+	defer cancel()
+	hosts, err := s.Resolve(find, s.Service)
+	if err != nil {
+		return nil
+	}
+	votes := make([]vote, len(hosts))
+	var wait sync.WaitGroup
+	for i, host := range hosts {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			ctx, cancel := context.WithTimeout(ctx, askLimit)
+			defer cancel()
+			votes[i] = s.askSentinel(ctx, host)
+		}()
+	}
+	wait.Wait()
+	return votes
+}
+
+func (s *Set) askSentinel(ctx context.Context, host string) vote {
+	info := s.Sentinel
+	info.Host = host
+	fields, err := s.Client.Connect(&info).SentinelMaster(ctx, s.Group)
+	if err != nil {
+		return vote{}
+	}
+	if fields == nil {
+		return vote{answered: true} // it knows no master for this group
+	}
+	others, _ := strconv.Atoi(fields["num-other-sentinels"])
+	return vote{
+		answered: true, host: fields["ip"], others: others,
+		failover: strings.Contains(fields["flags"], "failover_in_progress"),
+	}
+}
+
+// podWith returns the pod of the set that has the address, "" for a foreign or an old one.
+func (s *Set) podWith(host string, addresses [][]string) string {
+	host = redis.NormalizeHost(host)
+	for number := range s.Size {
+		name := s.pod(number)
+		if host == redis.NormalizeHost(s.Host(name)) {
+			return name
+		}
+		if net.ParseIP(host) != nil && slices.ContainsFunc(addresses[number], func(ip string) bool { return redis.NormalizeHost(ip) == host }) {
+			return name
+		}
+	}
+	return ""
+}
+
+// count finds the pod that more than half of all Sentinels name. All are those that the answers know of, so a
+// Sentinel that is away still counts.
+func (v *View) count(votes []vote, podWith func(string) string) {
+	all := 0
+	named := map[string]int{}
+	for _, one := range votes {
+		if !one.answered {
+			continue
+		}
+		v.Sentinels++
+		all = max(all, one.others+1)
+		v.Failover = v.Failover || one.failover
+		if pod := podWith(one.host); pod != "" {
+			named[pod]++
+		}
+	}
+	all = max(all, len(votes))
+	v.Majority = v.Sentinels > 0 && 2*v.Sentinels > all
+	for pod, n := range named {
+		if 2*n > all {
+			v.Named = pod
+		}
+	}
+}
