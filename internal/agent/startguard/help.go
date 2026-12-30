@@ -135,7 +135,7 @@ func (h *Helper) promote(ctx context.Context, view *View, pod string) error {
 			log.Printf("start guard: no Sentinel shows the priority of %s yet", pod)
 		}
 	}
-	if again := h.Set.Look(ctx); again.any((*Peer).leads) || again.Failover {
+	if !h.Set.Look(ctx).stillFits(pod) {
 		return errors.New("the set changed, not promoting")
 	}
 	target := h.Set.at(pod)
@@ -176,7 +176,10 @@ func (h *Helper) announce(ctx context.Context, pod string) error {
 
 func (h *Helper) link(ctx context.Context, view *View, master string) error {
 	var failed []error
-	names := []string{view.Self}
+	var names []string
+	if view.Self != "" {
+		names = append(names, view.Self)
+	}
 	for _, peer := range view.Peers {
 		if peer.Answered && !peer.Master {
 			names = append(names, peer.Name)

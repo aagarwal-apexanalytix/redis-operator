@@ -118,12 +118,12 @@ func (v *View) silent() string {
 // emptyChoice returns the pod that the Sentinels name when it answers, because they accept that one at once, else
 // the lowest number that answers. This pod counts too.
 func (v *View) emptyChoice() string {
-	if named := v.peer(v.Named); v.Named == v.Self || (named != nil && named.Answered) {
+	if named := v.peer(v.Named); v.Named != "" && (v.Named == v.Self || (named != nil && named.Answered)) {
 		return v.Named
 	}
 	name, number := v.Self, v.Number
 	for _, p := range v.Peers {
-		if p.Answered && p.Number < number {
+		if p.Answered && (name == "" || p.Number < number) {
 			name, number = p.Name, p.Number
 		}
 	}

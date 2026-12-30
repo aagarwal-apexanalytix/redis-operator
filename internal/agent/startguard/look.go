@@ -17,7 +17,8 @@ const askLimit = time.Second
 
 // Set is what a pod knows about its own set and its Sentinels.
 type Set struct {
-	// Base is the name of the set, Number the place of this pod in it, Size the number of pods.
+	// Base is the name of the set, Number the place of this pod in it, Size the number of pods. Number is negative for
+	// the operator, which is no pod of the set.
 	Base         string
 	Number, Size int
 	// Domain is what follows the name of a pod in its full address.
@@ -46,7 +47,10 @@ type vote struct {
 
 // Look asks all Sentinels and all other pods at the same time.
 func (s *Set) Look(ctx context.Context) *View {
-	view := &View{Self: s.pod(s.Number), Number: s.Number}
+	view := &View{Number: s.Number}
+	if s.Number >= 0 {
+		view.Self = s.pod(s.Number)
+	}
 	addresses := make([][]string, s.Size)
 	peers := make([]Peer, s.Size)
 	var votes []vote
@@ -69,7 +73,10 @@ func (s *Set) Look(ctx context.Context) *View {
 		votes = s.askSentinels(ctx)
 	}()
 	wait.Wait()
-	view.Peers = slices.Delete(peers, s.Number, s.Number+1)
+	view.Peers = peers
+	if s.Number >= 0 {
+		view.Peers = slices.Delete(peers, s.Number, s.Number+1)
+	}
 	view.count(votes, func(host string) string { return s.podWith(host, addresses) })
 	return view
 }

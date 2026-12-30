@@ -42,7 +42,7 @@ var decideTests = []struct {
 	{"R2 no majority, one master with keys", self0("", pod(1, master, keys(5)), pod(2)), true, Start{"R2", Follow, "r-1"}},
 	{"R2 no majority, one master with a replica", self0("", pod(1, master, linked), pod(2)), true, Start{"R2", Follow, "r-1"}},
 	{"no majority, an empty master alone proves nothing", self0("", pod(1, master), pod(2)), true, Start{"R5", Park, "r-1"}},
-	{"no majority, two masters", self0("", pod(1, master, keys(5)), pod(2, master, keys(9))), true, Start{"R5", Park, "r-2"}},
+	{"no majority, two masters", self0("", pod(1, master, keys(5)), pod(2, master, keys(9), other)), true, Start{"R5", Park, "r-2"}},
 	{"R3 this pod is named, another has the data", self0("r-0", pod(1, keys(5)), pod(2)), true, Start{"R3", Wait, ""}},
 	{"R3 is over, parked at the data", self0("r-0", pod(1), pod(2, keys(5))), false, Start{"R5", Park, "r-2"}},
 	{"R4 named and all others are empty", self0("r-0", pod(1), pod(2)), true, Start{"R4", Lead, ""}},

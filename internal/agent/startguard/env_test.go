@@ -38,7 +38,7 @@ func TestSetOf(t *testing.T) {
 }
 
 func TestMillis(t *testing.T) {
-	assert.Equal(t, 5*time.Second, millis("5000", time.Minute))
-	assert.Equal(t, time.Minute, millis("", time.Minute))
-	assert.Equal(t, time.Minute, millis("-1", time.Minute))
+	assert.Equal(t, 5*time.Second, Millis("5000", time.Minute))
+	assert.Equal(t, time.Minute, Millis("", time.Minute))
+	assert.Equal(t, time.Minute, Millis("-1", time.Minute))
 }

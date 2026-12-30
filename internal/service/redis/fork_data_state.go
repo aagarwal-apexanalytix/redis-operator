@@ -19,6 +19,10 @@ type DataState struct {
 	// IDs are the replication ids. Offsets of servers without a common one cannot be compared.
 	IDs    []string
 	Offset int64
+	// SecondOffset is second_repl_offset: 1 on a promoted replica that never copied anything.
+	SecondOffset int64
+	// Unpicked is a replica with priority 0: Sentinel never picks it.
+	Unpicked bool
 	// Online are the replicas that have a full copy and follow, Attached are all.
 	Online, Attached []string
 }
@@ -66,6 +70,8 @@ func ParseDataState(info string) (DataState, error) {
 		}
 	}
 	state.Offset, _ = strconv.ParseInt(fields["master_repl_offset"], 10, 64)
+	state.SecondOffset, _ = strconv.ParseInt(fields["second_repl_offset"], 10, 64)
+	state.Unpicked = !state.Master && fields["slave_priority"] == "0"
 	state.Online = onlineReplicas(fields)
 	return state, nil
 }

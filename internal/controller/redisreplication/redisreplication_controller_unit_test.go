@@ -1397,6 +1397,9 @@ type fakeHealer struct {
 	empty        *redischecker.EmptyMasterError
 	updateCalled bool
 	master       string
+	parked       *redischecker.ParkedSet
+	led          [][]string
+	restored     []string
 }
 
 func (f *fakeHealer) SentinelMonitor(context.Context, *rsvb2.RedisSentinel, corev1.Pod) error {
@@ -1424,6 +1427,20 @@ func (f *fakeHealer) RefuseEmptyMaster(context.Context, *rrvb2.RedisReplication,
 }
 
 func (f *fakeHealer) HoldFailovers(*rrvb2.RedisReplication) bool { return true }
+
+func (f *fakeHealer) LookAtParkedSet(context.Context, *rrvb2.RedisReplication) (*redischecker.ParkedSet, error) {
+	return f.parked, nil
+}
+
+func (f *fakeHealer) LeadParkedSet(_ context.Context, _ *rrvb2.RedisReplication, out []string) error {
+	f.led = append(f.led, out)
+	return nil
+}
+
+func (f *fakeHealer) RestorePriority(_ context.Context, _ *rrvb2.RedisReplication, pod string) error {
+	f.restored = append(f.restored, pod)
+	return nil
+}
 
 func (f *fakeHealer) UpdateRedisRoleLabel(_ context.Context, _ string, _ map[string]string, _ *commonapi.ExistingPasswordSecret, _ *commonapi.TLSConfig, masterPod string) error {
 	f.updateCalled = true

@@ -86,7 +86,8 @@ func orElse(value, other string) string {
 // trimmed is the password as the server has it: secrets often end with a line break.
 func trimmed(password string) string { return strings.TrimSpace(password) }
 
-func millis(value string, other time.Duration) time.Duration {
+// Millis reads a setting in milliseconds.
+func Millis(value string, other time.Duration) time.Duration {
 	n, err := strconv.Atoi(value)
 	if err != nil || n <= 0 {
 		return other
@@ -136,5 +137,5 @@ func HelperFromEnv(ctx context.Context) (*Helper, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NewHelper(set, millis(os.Getenv(EnvDownAfter), 5*time.Second), millis(os.Getenv(EnvFailoverTimeout), 30*time.Second)), nil
+	return NewHelper(set, Millis(os.Getenv(EnvDownAfter), 5*time.Second), Millis(os.Getenv(EnvFailoverTimeout), 30*time.Second)), nil
 }

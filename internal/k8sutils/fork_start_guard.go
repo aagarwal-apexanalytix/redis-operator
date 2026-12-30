@@ -46,6 +46,11 @@ func startGuardEnv(ctx context.Context, cr *rrvb2.RedisReplication) []corev1.Env
 	return env
 }
 
+// HasStartGuard (FORK) reports whether the pods of the set start through the guard.
+func HasStartGuard(cr *rrvb2.RedisReplication) bool {
+	return cr.Spec.StartGuard != nil && startGuardRefusal(cr) == ""
+}
+
 func startGuardRefusal(cr *rrvb2.RedisReplication) string {
 	probe := GetProbeInfo(cr.Spec.LivenessProbe, false, cr.Spec.TLS != nil)
 	switch {
