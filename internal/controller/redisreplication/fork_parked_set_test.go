@@ -53,6 +53,16 @@ func TestLeadParkedSet(t *testing.T) {
 		require.Len(t, events, 1)
 		require.Empty(t, healer.led)
 	})
+	t.Run("the priority is put back when the helper is gone", func(t *testing.T) {
+		healer, _, look := startParked(t, &redishealer.ParkedSet{Unpicked: []string{otherPod}})
+		look(0)
+		require.Empty(t, healer.restored, "its helper does it first")
+		look(unpickedLimit)
+		require.Equal(t, []string{otherPod}, healer.restored)
+	})
+}
+
+func TestAlarmWhenAnEmptyPodWasTaken(t *testing.T) {
 	t.Run("alarm once when an empty pod was taken, also when the silent pod is back", func(t *testing.T) {
 		set := &redishealer.ParkedSet{NoMaster: true, Silent: []string{otherPod}}
 		_, events, look := startParked(t, set)
@@ -85,13 +95,6 @@ func TestLeadParkedSet(t *testing.T) {
 		look(time.Second)
 		look(time.Hour)
 		require.Empty(t, events)
-	})
-	t.Run("the priority is put back when the helper is gone", func(t *testing.T) {
-		healer, _, look := startParked(t, &redishealer.ParkedSet{Unpicked: []string{otherPod}})
-		look(0)
-		require.Empty(t, healer.restored, "its helper does it first")
-		look(unpickedLimit)
-		require.Equal(t, []string{otherPod}, healer.restored)
 	})
 }
 
