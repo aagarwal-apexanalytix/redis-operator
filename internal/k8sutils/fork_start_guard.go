@@ -1,6 +1,7 @@
 package k8sutils
 
 import (
+	"cmp"
 	"context"
 	"path"
 	"strconv"
@@ -26,7 +27,7 @@ func startGuardEnv(ctx context.Context, cr *rrvb2.RedisReplication) []corev1.Env
 	if guard == nil {
 		return nil
 	}
-	if reason := startGuardRefusal(cr); reason != "" {
+	if reason := StartGuardRefusal(cr); reason != "" {
 		log.FromContext(ctx).Info("the start guard is ignored", "reason", reason)
 		return nil
 	}
@@ -38,7 +39,7 @@ func startGuardEnv(ctx context.Context, cr *rrvb2.RedisReplication) []corev1.Env
 		{Name: startguard.EnvDownAfter, Value: guard.DownAfterMilliseconds},
 		{Name: startguard.EnvFailoverTimeout, Value: guard.FailoverTimeout},
 	}
-	if secret := guard.SentinelPasswordSecret; secret != nil && secret.Name != nil && secret.Key != nil {
+	if secret := guard.SentinelPasswordSecret; secret != nil {
 		env = append(env, corev1.EnvVar{Name: startguard.EnvSentinelPassword, ValueFrom: &corev1.EnvVarSource{
 			SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: *secret.Name}, Key: *secret.Key},
 		}})
@@ -48,11 +49,15 @@ func startGuardEnv(ctx context.Context, cr *rrvb2.RedisReplication) []corev1.Env
 
 // HasStartGuard (FORK) reports whether the pods of the set start through the guard.
 func HasStartGuard(cr *rrvb2.RedisReplication) bool {
-	return cr.Spec.StartGuard != nil && startGuardRefusal(cr) == ""
+	return cr.Spec.StartGuard != nil && StartGuardRefusal(cr) == ""
 }
 
-func startGuardRefusal(cr *rrvb2.RedisReplication) string {
-	probe := GetProbeInfo(cr.Spec.LivenessProbe, false, cr.Spec.TLS != nil)
+// StartGuardRefusal (FORK) says why a set that wants the start guard cannot have it, "" when it can or does not want it.
+func StartGuardRefusal(cr *rrvb2.RedisReplication) string {
+	if cr.Spec.StartGuard == nil {
+		return ""
+	}
+	secret := cr.Spec.StartGuard.SentinelPasswordSecret
 	switch {
 	case !features.Enabled(features.GenerateConfigInInitContainer):
 		return "the feature GenerateConfigInInitContainer is off"
@@ -60,10 +65,36 @@ func startGuardRefusal(cr *rrvb2.RedisReplication) string {
 		return "the set has a volume claim"
 	case ptr.Deref(cr.Spec.Size, 0) < 2:
 		return "the set has one pod"
-	case probe != nil && probe.InitialDelaySeconds+probe.PeriodSeconds*max(probe.FailureThreshold, 1) < startGuardSeconds:
+	case secret != nil && (ptr.Deref(secret.Name, "") == "" || ptr.Deref(secret.Key, "") == ""):
+		return "the secret of the Sentinels has no name or no key"
+	case killedAfter(guardedLiveness(cr.Spec.LivenessProbe)) < startGuardSeconds:
 		return "the liveness probe kills a pod that waits " + strconv.Itoa(startGuardSeconds) + " seconds"
 	}
 	return ""
+}
+
+// guardedLiveness gives a probe without own times fixed ones: those of Kubernetes kill a pod that still waits for its
+// answers. Own times stay as they are. The probe of the set itself is not changed.
+func guardedLiveness(probe *corev1.Probe) *corev1.Probe {
+	if probe == nil {
+		probe = &corev1.Probe{}
+	}
+	if probe.InitialDelaySeconds != 0 || probe.PeriodSeconds != 0 || probe.FailureThreshold != 0 {
+		return probe
+	}
+	probe = probe.DeepCopy()
+	probe.InitialDelaySeconds, probe.PeriodSeconds, probe.FailureThreshold = 10, 10, 5
+	if probe.TimeoutSeconds == 0 {
+		probe.TimeoutSeconds = 5
+	}
+	return probe
+}
+
+// killedAfter returns the seconds after which the probe kills a pod that never answers, at the earliest. Times that
+// are not set have the values of Kubernetes.
+func killedAfter(probe *corev1.Probe) int32 {
+	period, failures := cmp.Or(probe.PeriodSeconds, 10), cmp.Or(probe.FailureThreshold, 3)
+	return probe.InitialDelaySeconds + period*(failures-1)
 }
 
 // guardStart lets the container start Redis through the start program.

@@ -22,13 +22,18 @@ func guardedSet(change func(*rrvb2.RedisReplicationSpec)) *rrvb2.RedisReplicatio
 	return cr
 }
 
-func TestStartGuardEnv(t *testing.T) {
+func withInitConfig(t *testing.T) {
+	t.Helper()
 	before := features.Enabled(features.GenerateConfigInInitContainer)
 	set := func(on bool) {
 		require.NoError(t, features.MutableFeatureGate.SetFromMap(map[string]bool{string(features.GenerateConfigInInitContainer): on}))
 	}
 	set(true)
 	t.Cleanup(func() { set(before) })
+}
+
+func TestStartGuardEnv(t *testing.T) {
+	withInitConfig(t)
 	for _, tt := range []struct {
 		name   string
 		change func(*rrvb2.RedisReplicationSpec)
@@ -38,14 +43,45 @@ func TestStartGuardEnv(t *testing.T) {
 		{"off by default", func(s *rrvb2.RedisReplicationSpec) { s.StartGuard = nil }, 0},
 		{"one pod", func(s *rrvb2.RedisReplicationSpec) { s.Size = ptr.To(int32(1)) }, 0},
 		{"a tight probe", func(s *rrvb2.RedisReplicationSpec) { s.LivenessProbe.FailureThreshold = 2 }, 0},
+		{"no probe", func(s *rrvb2.RedisReplicationSpec) { s.LivenessProbe = nil }, 6},
+		{"a probe without times", func(s *rrvb2.RedisReplicationSpec) { s.LivenessProbe = &corev1.Probe{TimeoutSeconds: 3} }, 6},
+		{"own times, the rest of Kubernetes is too short", func(s *rrvb2.RedisReplicationSpec) { s.LivenessProbe = &corev1.Probe{PeriodSeconds: 5} }, 0},
+		{"half a password", func(s *rrvb2.RedisReplicationSpec) {
+			s.StartGuard.SentinelPasswordSecret = &common.ExistingPasswordSecret{Name: ptr.To("s")}
+		}, 0},
 		{"with a password", func(s *rrvb2.RedisReplicationSpec) {
 			s.StartGuard.SentinelPasswordSecret = &common.ExistingPasswordSecret{Name: ptr.To("s"), Key: ptr.To("k")}
 		}, 7},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Len(t, startGuardEnv(context.Background(), guardedSet(tt.change)), tt.want)
+			cr := guardedSet(tt.change)
+			assert.Len(t, startGuardEnv(context.Background(), cr), tt.want)
+			assert.Equal(t, tt.want == 0 && cr.Spec.StartGuard != nil, StartGuardRefusal(cr) != "", "a refusal has a reason")
 		})
 	}
+}
+
+func TestStartGuardGivesLivenessTimes(t *testing.T) {
+	withInitConfig(t)
+	liveness := func(probe *corev1.Probe, guard bool) *corev1.Probe {
+		cr := guardedSet(func(s *rrvb2.RedisReplicationSpec) {
+			s.LivenessProbe = probe
+			if !guard {
+				s.StartGuard = nil
+			}
+		})
+		before := probe.DeepCopy()
+		params := generateRedisReplicationContainerParams(context.Background(), cr, nil)
+		assert.Equal(t, before, cr.Spec.LivenessProbe, "the set itself is not changed")
+		return params.LivenessProbe
+	}
+	fixed := &corev1.Probe{InitialDelaySeconds: 10, PeriodSeconds: 10, TimeoutSeconds: 5, FailureThreshold: 5}
+	own := &corev1.Probe{InitialDelaySeconds: 30, PeriodSeconds: 20, FailureThreshold: 4}
+	assert.Equal(t, fixed, liveness(nil, true))
+	assert.Equal(t, fixed, liveness(&corev1.Probe{}, true))
+	assert.Equal(t, own, liveness(own.DeepCopy(), true), "own times stay")
+	assert.Nil(t, liveness(nil, false), "without the option nothing changes")
+	assert.GreaterOrEqual(t, killedAfter(fixed), int32(startGuardSeconds))
 }
 
 // An update of the operator, or another size, must not make the pods of a set without the option differ from their

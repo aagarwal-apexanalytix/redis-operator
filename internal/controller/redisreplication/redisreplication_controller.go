@@ -57,6 +57,7 @@ type Reconciler struct {
 	Recorder                       record.EventRecorder // FORK
 	emptyMasters                   sync.Map             // FORK: the emptyMasterRecord of each set
 	parkedSets                     sync.Map             // FORK: the parkedRecord of each set with the start guard
+	unguardedSets                  sync.Map             // FORK: the refusedRecord of each set that cannot have the start guard
 	now                            func() time.Time     // FORK: time.Now when nil
 }
 
@@ -72,6 +73,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// FORK: no alarm for a set that is gone.
 		r.emptyMasters.Delete(req.NamespacedName)
 		r.forgetParkedSet(req.NamespacedName)
+		r.unguardedSets.Delete(req.NamespacedName)
 		monitoring.RedisReplicationEmptyMasterRefused.DeleteLabelValues(req.Namespace, req.Name)
 		if err := k8sutils.HandleRedisReplicationFinalizer(ctx, r.Client, instance, RedisReplicationFinalizer); err != nil {
 			return intctrlutil.RequeueE(ctx, err, "")

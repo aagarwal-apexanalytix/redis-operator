@@ -28,9 +28,13 @@ spec:
 
 ## When it applies
 
-It is off by default, and then nothing in the pod template changes. It is ignored, with a line in the operator log,
-when the set has a volume claim or one pod, when the feature gate `GenerateConfigInInitContainer` is off, and when the
-liveness probe would kill a pod that needs 40 seconds before Redis runs.
+It is off by default, and then nothing in the pod template changes. It has no effect when the set has a volume claim or
+one pod, when the feature gate `GenerateConfigInInitContainer` is off, when the secret of the Sentinels has no name or key,
+and when the own times of the liveness probe would kill a pod that needs 40 seconds before Redis runs. Such a set gets the
+warning event `StartGuardIgnored` with the reason, again every hour.
+
+A set without own liveness times gets fixed ones while the option is on: a delay of 10 seconds, then every 10 seconds, a
+timeout of 5 seconds and 5 failures.
 
 - The init container image must contain this version of the operator, else the pods do not start.
 - Turning it on, and every change of `clusterSize` while it is on, changes the pod template.
@@ -52,5 +56,6 @@ acts by itself, so that the set does not stay down:
 
 | Metric | Event | Meaning |
 |---|---|---|
+| | `StartGuardIgnored` | the option is on but has no effect, the set can lose its data as without it |
 | `redisreplication_no_master` | `NoMaster` | no master for a minute, the set takes no writes |
 | `redisreplication_empty_master_taken_total` | `EmptyMasterTaken` | an empty pod became the master while a silent pod or another master could hold data |

@@ -192,6 +192,9 @@ func generateRedisReplicationContainerParams(ctx context.Context, cr *rrvb2.Redi
 	}
 	containerProp.EnvVars = replicationContainerEnvVars(ctx, ctrlClient, cr)
 	containerProp.StartGuard = startGuardEnv(ctx, cr)
+	if len(containerProp.StartGuard) > 0 {
+		containerProp.LivenessProbe = guardedLiveness(cr.Spec.LivenessProbe)
+	}
 	return containerProp
 }
 

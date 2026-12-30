@@ -4,11 +4,13 @@ import (
 	"testing"
 	"time"
 
+	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
 	redishealer "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/redis"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/monitoring"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 )
 
 func startParked(t *testing.T, set *redishealer.ParkedSet) (healer *fakeHealer, events chan string, look func(after time.Duration) time.Duration) {
@@ -65,6 +67,37 @@ func TestLeadParkedSet(t *testing.T) {
 		look(unpickedLimit)
 		require.Equal(t, []string{otherPod}, healer.restored)
 	})
+}
+
+func TestSetThatCannotHaveTheStartGuardIsNamed(t *testing.T) {
+	setGenerateConfigInInitContainer(t, true)
+	r, instance, _, now := startEmpty(t, nil)
+	events := r.Recorder.(*record.FakeRecorder).Events
+	look := func(after time.Duration) {
+		*now = now.Add(after)
+		_, err := r.leadParkedSet(t.Context(), instance, &replicationRound{})
+		require.NoError(t, err)
+	}
+	look(0)
+	require.Empty(t, events, "it does not want it")
+
+	instance.Spec.Size = ptr.To(int32(1))
+	instance.Spec.StartGuard = &rrvb2.StartGuard{SentinelService: "sentinels"}
+	look(0)
+	require.Len(t, events, 1)
+	event := <-events
+	require.Contains(t, event, "StartGuardIgnored")
+	require.Contains(t, event, instance.Name)
+	require.Contains(t, event, "one pod")
+	look(time.Minute)
+	require.Empty(t, events, "not in every pass")
+	look(refusedRepeat)
+	require.Len(t, events, 1)
+	<-events
+
+	instance.Spec.Size = ptr.To(int32(3))
+	look(time.Minute)
+	require.Empty(t, events)
 }
 
 func TestNoMasterGauge(t *testing.T) {

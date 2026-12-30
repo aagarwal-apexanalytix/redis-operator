@@ -9,6 +9,7 @@ import (
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
 	redishealer "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/redis"
 	intctrlutil "github.com/OT-CONTAINER-KIT/redis-operator/internal/controllerutil"
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/monitoring"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -21,6 +22,8 @@ const (
 	noMasterAlarm = time.Minute
 	// A pod gets its priority back from its own helper within seconds, so the operator waits before it does that.
 	unpickedLimit = time.Minute
+	// The cluster forgets an event after an hour.
+	refusedRepeat = time.Hour
 )
 
 // parkedRecord is what the operator remembers of a set with the start guard.
@@ -28,6 +31,12 @@ type parkedRecord struct {
 	emptyMasterRecord           // since: without a master
 	taken             string    // the empty master that was reported
 	unpicked          time.Time // since when a pod with a copy has priority 0
+}
+
+// refusedRecord is why a set does not get the start guard that it wants, and when that was reported.
+type refusedRecord struct {
+	reason   string
+	reported time.Time
 }
 
 // settleMaster (FORK) comes before the links are repaired: a set gets a master that may be one.
@@ -42,6 +51,7 @@ func (r *Reconciler) settleMaster(ctx context.Context, instance *rrvb2.RedisRepl
 // master when all are proven empty, and puts a priority back that a helper left behind.
 func (r *Reconciler) leadParkedSet(ctx context.Context, instance *rrvb2.RedisReplication, round *replicationRound) (ctrl.Result, error) {
 	key := client.ObjectKeyFromObject(instance)
+	r.alarmUnguarded(ctx, instance, key)
 	set, err := r.Healer.LookAtParkedSet(ctx, instance)
 	if err != nil {
 		return intctrlutil.RequeueE(ctx, err, "could not look at the set")
@@ -74,6 +84,23 @@ func (r *Reconciler) leadParkedSet(ctx context.Context, instance *rrvb2.RedisRep
 		log.FromContext(ctx).Error(err, "Could not promote a parked pod, trying again")
 	}
 	return intctrlutil.RequeueAfter(ctx, emptyMasterRetry, "a parked pod was promoted")
+}
+
+// alarmUnguarded names a set that wants the start guard and cannot have it: it can lose its data as without the option.
+func (r *Reconciler) alarmUnguarded(ctx context.Context, instance *rrvb2.RedisReplication, key types.NamespacedName) {
+	reason := k8sutils.StartGuardRefusal(instance)
+	if reason == "" {
+		r.unguardedSets.Delete(key)
+		return
+	}
+	now := r.clock()
+	if value, found := r.unguardedSets.Load(key); found {
+		if last := value.(refusedRecord); last.reason == reason && now.Sub(last.reported) < refusedRepeat {
+			return
+		}
+	}
+	r.unguardedSets.Store(key, refusedRecord{reason: reason, reported: now})
+	r.warn(ctx, instance, "StartGuardIgnored", fmt.Sprintf("startGuard of %s has no effect: %s", key, reason))
 }
 
 func (r *Reconciler) alarmNoMaster(ctx context.Context, instance *rrvb2.RedisReplication, set *redishealer.ParkedSet, record *parkedRecord, now time.Time) {
