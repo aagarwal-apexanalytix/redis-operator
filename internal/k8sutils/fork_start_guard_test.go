@@ -8,6 +8,7 @@ import (
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/features"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/utils/ptr"
 )
@@ -22,7 +23,12 @@ func guardedSet(change func(*rrvb2.RedisReplicationSpec)) *rrvb2.RedisReplicatio
 }
 
 func TestStartGuardEnv(t *testing.T) {
-	features.MutableFeatureGate.SetFromMap(map[string]bool{string(features.GenerateConfigInInitContainer): true}) //nolint:errcheck
+	before := features.Enabled(features.GenerateConfigInInitContainer)
+	set := func(on bool) {
+		require.NoError(t, features.MutableFeatureGate.SetFromMap(map[string]bool{string(features.GenerateConfigInInitContainer): on}))
+	}
+	set(true)
+	t.Cleanup(func() { set(before) })
 	for _, tt := range []struct {
 		name   string
 		change func(*rrvb2.RedisReplicationSpec)
