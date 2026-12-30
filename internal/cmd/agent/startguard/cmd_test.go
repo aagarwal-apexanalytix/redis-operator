@@ -77,7 +77,8 @@ func startServer(t *testing.T, env ...string) (pid int, output, conf string) {
 	conf = filepath.Join(dir, "redis.conf")
 	require.NoError(t, os.WriteFile(conf, []byte("port 6379\n"), 0o600))
 	server := filepath.Join(dir, "server")
-	require.NoError(t, os.WriteFile(server, []byte("#!/bin/sh\necho \"server $$ $*\"\n"), 0o700))	cmd := exec.CommandContext(t.Context(), installed(t), "agent", "start-guard", "run", conf, server)
+	require.NoError(t, os.WriteFile(server, []byte("#!/bin/sh\necho \"server $$ $*\"\n"), 0o700))
+	cmd := exec.CommandContext(t.Context(), installed(t), "agent", "start-guard", "run", conf, server)
 	cmd.Env = append(os.Environ(), append(env, startguard.EnvSize+"=", "DATA_DIR="+dir+"/data")...)
 	out, err := cmd.CombinedOutput() // it ends when the helper has ended too
 	require.NoError(t, err, string(out))
