@@ -40,6 +40,8 @@ func (w *waits) count(view *View, now time.Time) {
 	if view.anyPod((*Peer).leads) {
 		w.unled = now
 		w.restart(now)
+	} else if view.reached() != "" {
+		w.restart(now) // unled stays: a pod that cannot reach its master is worth an alarm
 	}
 	if view.blind() {
 		w.blind = now

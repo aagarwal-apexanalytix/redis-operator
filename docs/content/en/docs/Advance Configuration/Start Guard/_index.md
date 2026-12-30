@@ -57,6 +57,10 @@ acts by itself, so that the set does not stay down:
 | empty pods and a silent one | an empty pod is promoted; **data that only the silent pod has is lost** | the same |
 | nobody | it promotes itself; **if it was only cut off, its writes are lost later** | 10 minutes |
 
+A pod that does not answer, while a majority of the Sentinels names it as the master and does not see it down, is not silent:
+only the path between the two pods is broken. The wait starts again as long as that is so, no pod is promoted and no failover
+is asked for. After a minute the log of the pod says so with an alarm. When the named pod answers, its own answer counts.
+
 The times count from the last look that found a master, and the 10 minutes from the last answer of any other pod or Sentinel.
 Time in which a pod gets no answer from anybody does not count; with a network that keeps dropping out the set can stay
 without a master, `NoMaster` says it.

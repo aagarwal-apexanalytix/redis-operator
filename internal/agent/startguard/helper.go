@@ -56,6 +56,9 @@ func Next(v *View, s Parked) Step {
 		return Step{} // the set has a master, the operator or Sentinel links this pod
 	}
 	alarm := ""
+	if master := v.reached(); master != "" && s.Unled >= alarmAfter {
+		return Step{Alarm: "the Sentinels reach the master " + master + " but this pod does not, it stays parked"}
+	}
 	if s.Unled >= alarmAfter {
 		alarm = "the set has no master, this pod is parked"
 	}

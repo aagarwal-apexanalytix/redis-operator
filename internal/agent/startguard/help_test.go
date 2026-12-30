@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -24,6 +25,7 @@ type world struct {
 	after      func(command string)     // what happens after each command, a panic stops the helper
 	unseen     string                   // a pod that the Sentinels cannot choose yet
 	failover   bool                     // a Sentinel runs one
+	up         int                      // how many Sentinels reach the named pod although no pod does
 }
 
 func (w *world) did(command string) {
@@ -79,6 +81,9 @@ func (s worldServer) DataState(context.Context) (redis.DataState, error) {
 
 func (s worldServer) SentinelMaster(context.Context, string) (map[string]string, error) {
 	fields := says(s.w.named + "." + domain)
+	if number, _ := strconv.Atoi(s.host[2:]); s.w.pods[s.w.named] == nil && number >= s.w.up {
+		fields["flags"] = "master,s_down,o_down"
+	}
 	if s.w.failover {
 		fields["flags"] = "master,failover_in_progress"
 	}

@@ -275,6 +275,8 @@ func (h *Helper) mayAnnounce(ctx context.Context, view *View, pod string) error 
 		return errNamed
 	case named.leads():
 		return fmt.Errorf("the Sentinels name %s and that is a master, not moving it", named.Name)
+	case view.reached() != "":
+		return fmt.Errorf("the Sentinels name %s and reach it, not moving the master", named.Name)
 	case view.Failover:
 		return errRuns
 	}

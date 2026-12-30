@@ -64,6 +64,8 @@ type View struct {
 	// Sentinels is the number of Sentinels that answered, Majority whether these are more than half of all.
 	Sentinels int
 	Majority  bool
+	// Up is true when a majority of all Sentinels names the pod and does not see it down.
+	Up bool
 	// Failover is true while a Sentinel says that a failover runs.
 	Failover bool
 	Peers    []Peer
@@ -108,6 +110,16 @@ func (v *View) pod(name string) *Peer {
 // names is true when a majority of the Sentinels names the pod.
 func (v *View) names(pod string) bool { return v.Majority && v.Named == pod }
 
+// reached returns the master that the Sentinels reach although it does not answer this pod, "" when there is none. That
+// is a sign of life: only the path between the two pods is broken. When the pod answers, its own answer counts. The
+// operator knows from the cluster itself that a pod does not run, so it does not need this.
+func (v *View) reached() string {
+	if p := v.peer(v.Named); v.Number >= 0 && v.Up && p != nil && !p.Answered {
+		return p.Name
+	}
+	return ""
+}
+
 // stillParked is asked before a Sentinel is asked for a failover of a set without a master.
 func (v *View) stillParked() error {
 	if v.blind() {
@@ -116,7 +128,7 @@ func (v *View) stillParked() error {
 	if v.Failover {
 		return errRuns
 	}
-	if v.anyPod((*Peer).leads) {
+	if v.anyPod((*Peer).leads) || v.reached() != "" {
 		return errors.New("the set has a master now")
 	}
 	return nil
@@ -126,7 +138,7 @@ func (v *View) stillParked() error {
 func (v *View) canLead(pod string) bool {
 	p := v.pod(pod)
 	other := func(p *Peer) bool { return p.leads() && p.Name != pod }
-	return !v.blind() && !v.Failover && p.hasData() && !p.Busy && !v.anyPod(other)
+	return !v.blind() && !v.Failover && v.reached() == "" && p.hasData() && !p.Busy && !v.anyPod(other)
 }
 
 func (v *View) allEmpty() bool {

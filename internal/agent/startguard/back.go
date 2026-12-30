@@ -37,6 +37,9 @@ func (h *Helper) holder(ctx context.Context, view *View, master string) string {
 // wrongMaster finds an empty master that the Sentinels do not name, and the pod that must be the master instead. That
 // comes from the look alone: another helper can have made it, or this one before a restart.
 func (h *Helper) wrongMaster(ctx context.Context, view *View) (empty, holder string) {
+	if view.reached() != "" {
+		return "", "" // the set has its master, Sentinel makes the empty one a replica
+	}
 	for _, p := range view.pods() {
 		if p.leads() && p.empty() && !view.names(p.Name) {
 			if holder = h.holder(ctx, view, p.Name); holder != "" {

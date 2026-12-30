@@ -43,6 +43,7 @@ type vote struct {
 	host     string
 	others   int
 	failover bool
+	down     bool // it sees the pod down
 }
 
 // Look asks all Sentinels and all other pods at the same time.
@@ -159,6 +160,7 @@ func (s *Set) askSentinel(ctx context.Context, host string) vote {
 	return vote{
 		answered: true, host: fields["ip"], others: others,
 		failover: strings.Contains(fields["flags"], "failover_in_progress"),
+		down:     strings.Contains(fields["flags"], "s_down") || strings.Contains(fields["flags"], "o_down"),
 	}
 }
 
@@ -181,7 +183,7 @@ func (s *Set) podWith(host string, addresses [][]string) string {
 // Sentinel that is away still counts.
 func (v *View) count(votes []vote, podWith func(string) string) {
 	all := 0
-	named := map[string]int{}
+	named, up := map[string]int{}, map[string]int{}
 	for _, one := range votes {
 		if !one.answered {
 			continue
@@ -191,13 +193,16 @@ func (v *View) count(votes []vote, podWith func(string) string) {
 		v.Failover = v.Failover || one.failover
 		if pod := podWith(one.host); pod != "" {
 			named[pod]++
+			if !one.down {
+				up[pod]++
+			}
 		}
 	}
 	all = max(all, len(votes))
 	v.Majority = v.Sentinels > 0 && 2*v.Sentinels > all
 	for pod, n := range named {
 		if 2*n > all {
-			v.Named = pod
+			v.Named, v.Up = pod, 2*up[pod] > all
 		}
 	}
 }
