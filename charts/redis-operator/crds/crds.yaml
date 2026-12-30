@@ -20683,8 +20683,8 @@ spec:
                   a restart. It is only written while startGuard is on.
                 properties:
                   masterIDs:
-                    description: MasterIDs are the replication and process ids of the
-                      last master. It is empty when that had no data.
+                    description: MasterIDs are the replication and process ids of
+                      the last master. It is empty when that had no data.
                     items:
                       type: string
                     type: array
