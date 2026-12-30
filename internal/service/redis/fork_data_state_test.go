@@ -9,12 +9,12 @@ import (
 
 func TestParseDataState(t *testing.T) {
 	info := func(lines ...string) string { return strings.Join(lines, "\r\n") + "\r\n" }
-	state, err := ParseDataState(info("# Persistence", "loading:0", "async_loading:0", "# Replication", "role:master", "connected_slaves:2",
+	state, err := ParseDataState(info("run_id:r1", "# Persistence", "loading:0", "async_loading:0", "# Replication", "role:master", "connected_slaves:2",
 		"slave0:ip=10.0.0.11,port=6379,state=online,offset=9,lag=0", "slave1:ip=10.0.0.12,port=6379,state=wait_bgsave,offset=0,lag=0",
 		"master_replid:abc", "master_replid2:0000", "master_repl_offset:42", "slave_repl_offset:7", "# Keyspace", "db0:keys=3,expires=0", "db1:keys=2,expires=0"))
 	require.NoError(t, err)
 	require.Equal(t, DataState{
-		Master: true, Keys: 5, IDs: []string{"abc"}, Offset: 42,
+		Master: true, Keys: 5, IDs: []string{"abc"}, Offset: 42, RunID: "r1",
 		Online: []string{"10.0.0.11"}, Attached: []string{"10.0.0.11", "10.0.0.12"},
 	}, state)
 

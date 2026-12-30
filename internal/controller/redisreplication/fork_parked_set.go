@@ -3,6 +3,7 @@ package redisreplication
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,11 +30,10 @@ const (
 
 // parkedRecord is what the operator remembers of a set with the start guard.
 type parkedRecord struct {
-	emptyMasterRecord                   // since: without a master
-	silent            []string          // the pods that could hold data at the last look without a master
-	uncopied          map[string]string // the masters without a copy at the last look with a master
-	hadData           bool              // whether a master had keys at that look
-	unpicked          time.Time         // since when a pod with a copy has priority 0
+	emptyMasterRecord           // since: without a master
+	silent            []string  // the pods that could hold data at the last look without a master
+	masterIDs         []string  // of the masters at the last look at one, nil when none had data
+	unpicked          time.Time // since when a pod with a copy has priority 0
 }
 
 // refusedRecord is why a set does not get the start guard that it wants, and when that was reported.
@@ -96,16 +96,16 @@ func (r *Reconciler) parkedRecordOf(instance *rrvb2.RedisReplication, key types.
 		return value.(parkedRecord)
 	}
 	if kept := instance.Status.StartGuard; kept != nil {
-		return parkedRecord{silent: kept.SilentPods, uncopied: kept.PromotedEmpty, hadData: kept.MasterHadData}
+		return parkedRecord{silent: kept.SilentPods, masterIDs: kept.MasterIDs}
 	}
 	return parkedRecord{}
 }
 
 func (p *parkedRecord) toKeep() *rrvb2.StartGuardStatus {
-	if len(p.silent) == 0 && len(p.uncopied) == 0 && !p.hadData {
+	if len(p.silent) == 0 && len(p.masterIDs) == 0 {
 		return nil
 	}
-	return &rrvb2.StartGuardStatus{SilentPods: p.silent, PromotedEmpty: p.uncopied, MasterHadData: p.hadData}
+	return &rrvb2.StartGuardStatus{SilentPods: p.silent, MasterIDs: p.masterIDs}
 }
 
 // keepRecord writes to the status, because an annotation of the set is copied to the pod template. It writes a change
@@ -161,23 +161,36 @@ func (r *Reconciler) alarmNoMaster(ctx context.Context, instance *rrvb2.RedisRep
 	}
 }
 
-// alarmTaken compares with the last look at a master, which can be from before a restart of the operator: a silent pod
-// can be back and empty by now, and the new master can have keys. A promotion is known by its replication id, so each
-// one is reported once. A set that never had data loses none.
+// alarmTaken compares with the last look at a master, which can be from before a restart of the operator. A master that
+// does not continue the last one with data was empty, however it became the master: it was promoted, or it started as
+// one because all others were empty too. Each one is reported once. A set that never had data loses none.
 func (r *Reconciler) alarmTaken(ctx context.Context, instance *rrvb2.RedisReplication, set *redishealer.ParkedSet, record *parkedRecord) {
 	counter := monitoring.RedisReplicationEmptyMasterTaken.WithLabelValues(instance.Namespace, instance.Name) // it starts at 0
 	if set.NoMaster {
 		record.silent = set.Silent
 		return
 	}
-	for pod, id := range set.Uncopied {
-		if record.hadData && record.uncopied[pod] != id {
-			counter.Inc()
-			r.warn(ctx, instance, "EmptyMasterTaken", fmt.Sprintf("empty pod %s became the master, but the last master had data: that is lost, "+
-				"or the set was emptied on purpose; pods that were seen silent before: %v", pod, record.silent))
+	var foreign, ids []string
+	for _, master := range set.Masters {
+		if !master.Continues(record.masterIDs) {
+			foreign = append(foreign, master.Pod)
+		}
+		ids = append(ids, master.IDs...)
+		if master.Run != "" {
+			ids = append(ids, master.Run)
 		}
 	}
-	record.silent, record.uncopied, record.hadData = nil, set.Uncopied, set.MasterHasData
+	if len(record.masterIDs) > 0 && len(foreign) > 0 {
+		counter.Inc()
+		r.warn(ctx, instance, "EmptyMasterTaken", fmt.Sprintf("%v became the master without the data of the last master: that is lost, "+
+			"or the set was emptied on purpose, or the master changed twice while the operator did not look; "+
+			"pods that were seen silent before: %v", foreign, record.silent))
+	}
+	record.silent, record.masterIDs = nil, nil
+	if set.MasterHasData {
+		slices.Sort(ids)
+		record.masterIDs = slices.Compact(ids)
+	}
 }
 
 func (r *Reconciler) warn(ctx context.Context, instance *rrvb2.RedisReplication, reason, message string) {

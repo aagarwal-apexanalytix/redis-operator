@@ -35,16 +35,16 @@ func TestJudgeParked(t *testing.T) {
 		{"one loads", append([]PodState{seen("r-2", redisservice.DataState{Busy: true})}, two...), func(*corev1.Pod) bool { return true }, ParkedSet{NoMaster: true, Silent: []string{"r-2"}}},
 		{"one has data", append([]PodState{seen("r-2", redisservice.DataState{Keys: 5})}, two...), never, ParkedSet{NoMaster: true}},
 		{
-			"an empty pod was promoted, clients wrote since",
-			[]PodState{seen("r-0", redisservice.DataState{Master: true, Keys: 9, IDs: []string{"a", "b"}, SecondOffset: 1}), away("r-1")},
+			"a master with keys",
+			[]PodState{seen("r-0", redisservice.DataState{Master: true, Keys: 9, IDs: []string{"a", "b"}, RunID: "p"}), away("r-1")},
 			never,
-			ParkedSet{Uncopied: map[string]string{"r-0": "a"}, MasterHasData: true, Silent: []string{"r-1"}},
+			ParkedSet{Masters: []Master{{Pod: "r-0", IDs: []string{"a", "b"}, Run: "p"}}, MasterHasData: true, Silent: []string{"r-1"}},
 		},
 		{
-			"a normal promotion of an empty set",
-			[]PodState{seen("r-0", redisservice.DataState{Master: true, IDs: []string{"a", "b"}, SecondOffset: 90}), away("r-1")},
+			"a master without keys",
+			[]PodState{seen("r-0", redisservice.DataState{Master: true, IDs: []string{"a"}, RunID: "p"}), away("r-1")},
 			never,
-			ParkedSet{Silent: []string{"r-1"}},
+			ParkedSet{Masters: []Master{{Pod: "r-0", IDs: []string{"a"}, Run: "p"}}, Silent: []string{"r-1"}},
 		},
 		{"the priority was left behind", []PodState{seen("r-0", redisservice.DataState{Keys: 5, Linked: true, Unpicked: true})}, never, ParkedSet{NoMaster: true, Unpicked: []string{"r-0"}}},
 	} {

@@ -125,12 +125,9 @@ type StartGuardStatus struct {
 	// SilentPods could hold data when the set had no master. It is empty while the set has one.
 	// +optional
 	SilentPods []string `json:"silentPods,omitempty"`
-	// PromotedEmpty are the masters that never copied anything, with their replication ids. They are reported already.
+	// MasterIDs are the replication and process ids of the last master. It is empty when that had no data.
 	// +optional
-	PromotedEmpty map[string]string `json:"promotedEmpty,omitempty"`
-	// MasterHadData is set when a master had keys at the last look at one.
-	// +optional
-	MasterHadData bool `json:"masterHadData,omitempty"`
+	MasterIDs []string `json:"masterIDs,omitempty"`
 }
 
 // +kubebuilder:object:root=true

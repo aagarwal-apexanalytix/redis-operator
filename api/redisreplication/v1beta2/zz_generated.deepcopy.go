@@ -383,12 +383,10 @@ func (in *StartGuardStatus) DeepCopyInto(out *StartGuardStatus) {
 		*out = make([]string, len(*in))
 		copy(*out, *in)
 	}
-	if in.PromotedEmpty != nil {
-		in, out := &in.PromotedEmpty, &out.PromotedEmpty
-		*out = make(map[string]string, len(*in))
-		for key, val := range *in {
-			(*out)[key] = val
-		}
+	if in.MasterIDs != nil {
+		in, out := &in.MasterIDs, &out.MasterIDs
+		*out = make([]string, len(*in))
+		copy(*out, *in)
 	}
 }
 

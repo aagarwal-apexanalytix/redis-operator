@@ -7385,16 +7385,12 @@ spec:
                 description: StartGuard is what the operator must still know after
                   a restart. It is only written while startGuard is on.
                 properties:
-                  masterHadData:
-                    description: MasterHadData is set when a master had keys at the
-                      last look at one.
-                    type: boolean
-                  promotedEmpty:
-                    additionalProperties:
+                  masterIDs:
+                    description: MasterIDs are the replication and process ids of the
+                      last master. It is empty when that had no data.
+                    items:
                       type: string
-                    description: PromotedEmpty are the masters that never copied anything,
-                      with their replication ids. They are reported already.
-                    type: object
+                    type: array
                   silentPods:
                     description: SilentPods could hold data when the set had no master.
                       It is empty while the set has one.

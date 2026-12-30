@@ -78,11 +78,14 @@ command, up to about a second, and a failover that a Sentinel runs already.
 |---|---|---|
 | | `StartGuardIgnored` | the option is on but has no effect, the set can lose its data as without it |
 | `redisreplication_no_master` | `NoMaster` | no master for a minute, the set takes no writes |
-| `redisreplication_empty_master_taken_total` | `EmptyMasterTaken` | an empty pod became the master, but the last master had data: that is lost, or the set was emptied on purpose; once for each promotion |
+| `redisreplication_empty_master_taken_total` | `EmptyMasterTaken` | an empty pod became the master, but the last master had data: that is lost, or the set was emptied on purpose; once for each such master |
 
 The operator keeps what it saw in `status.startGuard`, so that `EmptyMasterTaken` also comes when the operator restarted, or
-did not run, while the pod was promoted. It does not come for a set that never had data. It can be missed when the first
-data was written after the last look of the operator, and it does not cover a pod that starts as an empty master because all
-other pods answered that they are empty.
+did not run, while the master changed. It compares the replication ids: a master that does not continue the history of the last
+master with data gives the alarm, whether it was promoted or started as the master because all other pods were empty too.
+
+- It does not come for a set that never had data.
+- It can be missed when the first data was written after the last look of the operator.
+- It also comes, without a loss, when the master changed twice or more between two looks of the operator.
 
 `NoMaster` can also come at the first start of a set, when its pods need more than a minute.

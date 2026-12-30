@@ -31,13 +31,25 @@ type ParkedSet struct {
 	// Promotable is set when it is proven that no pod holds data. Out are the pods that do not run.
 	Promotable bool
 	Out        []string
-	// Uncopied are the masters that were promoted without ever having copied anything, with their replication id. The
-	// number of keys says nothing: clients can have written since.
-	Uncopied map[string]string
+	Masters    []Master
 	// MasterHasData is set when a master has keys.
 	MasterHasData bool
 	// Unpicked are replicas with a full copy that Sentinel still must not pick.
 	Unpicked []string
+}
+
+// Master is a pod that leads, with its replication ids and the id of its process.
+type Master struct {
+	Pod string
+	IDs []string
+	Run string
+}
+
+// Continues tells whether the master has the history of the masters with these ids. A promoted replica has the id of
+// its old master as the second one. A master that is without replicas for an hour gives itself a new id and drops the
+// second one: that is still the same process. The number of keys says nothing: clients can have written since.
+func (m *Master) Continues(known []string) bool {
+	return shareHistory(m.IDs, known) || len(m.IDs) == 1 && slices.Contains(known, m.Run)
 }
 
 // LookAtParkedSet (FORK) returns nil for a set without the start guard.
@@ -63,24 +75,15 @@ func judgeParked(states []PodState, size int, out func(*corev1.Pod) bool) *Parke
 	unread := func(state *PodState) bool { return !state.Read && !state.emptyReplica() }
 	set.Out = named(states, func(state *PodState) bool { return unread(state) && !state.Busy && out(&state.Pod) })
 	set.Silent = named(states, func(state *PodState) bool { return unread(state) && !slices.Contains(set.Out, state.Pod.Name) })
-	set.Uncopied = uncopied(states)
-	set.MasterHasData = slices.ContainsFunc(states, func(state PodState) bool { return state.leads() && state.Keys > 0 })
-	set.NoMaster = !slices.ContainsFunc(states, func(state PodState) bool { return state.leads() })
+	for i := range states {
+		if state := &states[i]; state.leads() {
+			set.Masters = append(set.Masters, Master{Pod: state.Pod.Name, IDs: state.IDs, Run: state.RunID})
+			set.MasterHasData = set.MasterHasData || state.Keys > 0
+		}
+	}
+	set.NoMaster = len(set.Masters) == 0
 	set.Promotable = set.NoMaster && len(empty) > 0 && len(empty)+len(set.Out) >= size
 	return &set
-}
-
-func uncopied(states []PodState) (masters map[string]string) {
-	for i := range states {
-		if !states[i].neverCopied() {
-			continue
-		}
-		if masters == nil {
-			masters = map[string]string{}
-		}
-		masters[states[i].Pod.Name] = states[i].IDs[0]
-	}
-	return masters
 }
 
 // named returns the names of the pods for which is holds.
@@ -91,12 +94,6 @@ func named(states []PodState, is func(*PodState) bool) (names []string) {
 		}
 	}
 	return names
-}
-
-// neverCopied is true for a parked pod that was promoted without any data: a normal promotion has two replication
-// ids as well, but the second one ends after what was copied.
-func (s *PodState) neverCopied() bool {
-	return s.leads() && len(s.IDs) > 1 && s.SecondOffset <= 1
 }
 
 func (s *PodState) leads() bool { return s.Read && s.Master }
