@@ -24,7 +24,7 @@ func (h *Helper) emptyChain(ctx context.Context, view *View) bool {
 func (h *Helper) holder(ctx context.Context, view *View, master string) string {
 	others := &View{}
 	for _, p := range view.pods() {
-		if p.Name != master && !(p.Linked && h.follows(ctx, &p, master)) {
+		if p.Name != master && (!p.Linked || !h.follows(ctx, &p, master)) {
 			others.Peers = append(others.Peers, p)
 		}
 	}
