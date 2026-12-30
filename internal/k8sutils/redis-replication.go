@@ -191,6 +191,7 @@ func generateRedisReplicationContainerParams(ctx context.Context, cr *rrvb2.Redi
 		containerProp.PreStopWaitSeconds = preStopWaitSeconds(cr.Spec.TerminationGracePeriodSeconds)
 	}
 	containerProp.EnvVars = replicationContainerEnvVars(ctx, ctrlClient, cr)
+	containerProp.StartGuard = startGuardEnv(ctx, cr)
 	return containerProp
 }
 

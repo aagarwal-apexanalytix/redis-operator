@@ -181,6 +181,8 @@ type containerParameters struct {
 	// "replication" role and for every RedisCluster leader and follower, and
 	// bounds the demotion wait in whichever preStop hook is installed.
 	PreStopWaitSeconds int
+	// StartGuard (FORK) is the environment of the start guard, empty when it is off.
+	StartGuard []corev1.EnvVar
 }
 
 type initContainerParameters struct {
@@ -586,6 +588,7 @@ func generateContainerDef(name string, containerParams containerParameters, clus
 	if features.Enabled(features.GenerateConfigInInitContainer) {
 		cfg := initConfigFor(containerParams.Role)
 		redis.Command, redis.Args = cfg.Command, cfg.Args
+		guardStart(&redis, containerParams.StartGuard, cfg.VolumeMount.MountPath)
 	}
 
 	setPreStopHook(&redis, containerParams)
@@ -1017,7 +1020,11 @@ func generateInitContainerDef(role, name string, initcontainerParams initContain
 	containers := []corev1.Container{}
 
 	if features.Enabled(features.GenerateConfigInInitContainer) {
-		containers = append(containers, configInitContainer(role, name, initcontainerParams.SecurityContext, externalConfig, containerParams, clusterVersion))
+		render := configInitContainer(role, name, initcontainerParams.SecurityContext, externalConfig, containerParams, clusterVersion)
+		containers = append(containers, render)
+		if len(containerParams.StartGuard) > 0 {
+			containers = append(containers, startGuardInstaller(initConfigFor(role), render))
+		}
 	}
 
 	if ptr.Deref(initcontainerParams.Enabled, false) {

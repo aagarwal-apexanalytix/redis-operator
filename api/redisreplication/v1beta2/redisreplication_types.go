@@ -40,6 +40,31 @@ type RedisReplicationSpec struct {
 	// +optional
 	// +kubebuilder:validation:Enum=OrderedReady;Parallel
 	PodManagementPolicy *string `json:"podManagementPolicy,omitempty"`
+	// StartGuard makes a pod without data ask the Sentinels and the other pods before Redis starts, so that it joins
+	// as a replica instead of starting as an empty master. It is off when this is not set. It is meant for sets
+	// without storage that a RedisSentinel watches, and is ignored for a set with a volume claim or with one pod.
+	// +optional
+	StartGuard *StartGuard `json:"startGuard,omitempty"`
+}
+
+// StartGuard says how a pod reaches the Sentinels of its set.
+type StartGuard struct {
+	// SentinelService is a service that resolves to the addresses of the Sentinels, a headless one.
+	// +kubebuilder:validation:MinLength=1
+	SentinelService string `json:"sentinelService"`
+	// MasterGroupName is the name that the Sentinels use for this set.
+	// +kubebuilder:default:=myMaster
+	MasterGroupName string `json:"masterGroupName,omitempty"`
+	// SentinelTLS is set when the Sentinels want TLS. The certificate of the set is used.
+	SentinelTLS bool `json:"sentinelTLS,omitempty"`
+	// SentinelPasswordSecret is the password of the Sentinels, when they have one.
+	SentinelPasswordSecret *common.ExistingPasswordSecret `json:"sentinelPasswordSecret,omitempty"`
+	// DownAfterMilliseconds and FailoverTimeout are the settings of the Sentinels. A pod waits for a normal failover
+	// before it acts itself, and that takes longer with higher values.
+	// +kubebuilder:default:="5000"
+	DownAfterMilliseconds string `json:"downAfterMilliseconds,omitempty"`
+	// +kubebuilder:default:="10000"
+	FailoverTimeout string `json:"failoverTimeout,omitempty"`
 }
 
 type Sentinel struct {
