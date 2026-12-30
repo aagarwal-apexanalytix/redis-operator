@@ -20682,6 +20682,10 @@ spec:
                 description: StartGuard is what the operator must still know after
                   a restart. It is only written while startGuard is on.
                 properties:
+                  masterHadData:
+                    description: MasterHadData is set when a master had keys at the
+                      last look at one.
+                    type: boolean
                   promotedEmpty:
                     additionalProperties:
                       type: string

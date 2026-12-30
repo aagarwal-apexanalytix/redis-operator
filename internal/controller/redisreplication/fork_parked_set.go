@@ -3,7 +3,6 @@ package redisreplication
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -33,6 +32,7 @@ type parkedRecord struct {
 	emptyMasterRecord                   // since: without a master
 	silent            []string          // the pods that could hold data at the last look without a master
 	uncopied          map[string]string // the masters without a copy at the last look with a master
+	hadData           bool              // whether a master had keys at that look
 	unpicked          time.Time         // since when a pod with a copy has priority 0
 }
 
@@ -96,16 +96,16 @@ func (r *Reconciler) parkedRecordOf(instance *rrvb2.RedisReplication, key types.
 		return value.(parkedRecord)
 	}
 	if kept := instance.Status.StartGuard; kept != nil {
-		return parkedRecord{silent: kept.SilentPods, uncopied: kept.PromotedEmpty}
+		return parkedRecord{silent: kept.SilentPods, uncopied: kept.PromotedEmpty, hadData: kept.MasterHadData}
 	}
 	return parkedRecord{}
 }
 
 func (p *parkedRecord) toKeep() *rrvb2.StartGuardStatus {
-	if len(p.silent) == 0 && len(p.uncopied) == 0 {
+	if len(p.silent) == 0 && len(p.uncopied) == 0 && !p.hadData {
 		return nil
 	}
-	return &rrvb2.StartGuardStatus{SilentPods: p.silent, PromotedEmpty: p.uncopied}
+	return &rrvb2.StartGuardStatus{SilentPods: p.silent, PromotedEmpty: p.uncopied, MasterHadData: p.hadData}
 }
 
 // keepRecord writes to the status, because an annotation of the set is copied to the pod template. It writes a change
@@ -161,8 +161,9 @@ func (r *Reconciler) alarmNoMaster(ctx context.Context, instance *rrvb2.RedisRep
 	}
 }
 
-// alarmTaken compares with the last look without a master: by now the silent pod can be back and empty, and the new
-// master can have keys. A promotion is known by its replication id, so each one is reported once.
+// alarmTaken compares with the last look at a master, which can be from before a restart of the operator: a silent pod
+// can be back and empty by now, and the new master can have keys. A promotion is known by its replication id, so each
+// one is reported once. A set that never had data loses none.
 func (r *Reconciler) alarmTaken(ctx context.Context, instance *rrvb2.RedisReplication, set *redishealer.ParkedSet, record *parkedRecord) {
 	counter := monitoring.RedisReplicationEmptyMasterTaken.WithLabelValues(instance.Namespace, instance.Name) // it starts at 0
 	if set.NoMaster {
@@ -170,13 +171,13 @@ func (r *Reconciler) alarmTaken(ctx context.Context, instance *rrvb2.RedisReplic
 		return
 	}
 	for pod, id := range set.Uncopied {
-		lost := slices.DeleteFunc(slices.Clone(record.silent), func(name string) bool { return name == pod })
-		if len(lost) > 0 && record.uncopied[pod] != id {
+		if record.hadData && record.uncopied[pod] != id {
 			counter.Inc()
-			r.warn(ctx, instance, "EmptyMasterTaken", fmt.Sprintf("empty pod %s became the master while pods %v were silent; data that only they had is lost", pod, lost))
+			r.warn(ctx, instance, "EmptyMasterTaken", fmt.Sprintf("empty pod %s became the master, but the last master had data: that is lost, "+
+				"or the set was emptied on purpose; pods that were seen silent before: %v", pod, record.silent))
 		}
 	}
-	record.silent, record.uncopied = nil, set.Uncopied
+	record.silent, record.uncopied, record.hadData = nil, set.Uncopied, set.MasterHasData
 }
 
 func (r *Reconciler) warn(ctx context.Context, instance *rrvb2.RedisReplication, reason, message string) {

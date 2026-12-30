@@ -128,6 +128,9 @@ type StartGuardStatus struct {
 	// PromotedEmpty are the masters that never copied anything, with their replication ids. They are reported already.
 	// +optional
 	PromotedEmpty map[string]string `json:"promotedEmpty,omitempty"`
+	// MasterHadData is set when a master had keys at the last look at one.
+	// +optional
+	MasterHadData bool `json:"masterHadData,omitempty"`
 }
 
 // +kubebuilder:object:root=true

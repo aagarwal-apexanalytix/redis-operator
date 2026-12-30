@@ -65,18 +65,23 @@ func TestLeadParkedSet(t *testing.T) {
 
 func TestAlarmWhenAnEmptyPodWasTaken(t *testing.T) {
 	t.Run("alarm once when an empty pod was taken, also when the silent pod is back", func(t *testing.T) {
-		set := &redishealer.ParkedSet{NoMaster: true, Silent: []string{otherPod}}
+		set := &redishealer.ParkedSet{MasterHasData: true}
 		_, events, look := startParked(t, set)
 		look(0)
-		*set = redishealer.ParkedSet{Uncopied: map[string]string{backPod: "a"}}
+		*set = redishealer.ParkedSet{NoMaster: true, Silent: []string{otherPod}}
+		look(time.Second)
+		*set = redishealer.ParkedSet{Uncopied: map[string]string{backPod: "a"}, MasterHasData: true}
 		look(time.Second)
 		look(time.Minute)
 		require.Len(t, events, 1)
-		require.Contains(t, <-events, "EmptyMasterTaken")
+		event := <-events
+		require.Contains(t, event, "EmptyMasterTaken")
+		require.Contains(t, event, otherPod)
+		require.Contains(t, event, "or the set was emptied on purpose")
 
 		*set = redishealer.ParkedSet{NoMaster: true, Silent: []string{backPod, otherPod}}
 		look(time.Second)
-		*set = redishealer.ParkedSet{Uncopied: map[string]string{backPod: "a"}}
+		*set = redishealer.ParkedSet{Uncopied: map[string]string{backPod: "a"}, MasterHasData: true}
 		look(time.Second)
 		require.Empty(t, events, "the same master is back")
 
@@ -86,13 +91,13 @@ func TestAlarmWhenAnEmptyPodWasTaken(t *testing.T) {
 		look(time.Second)
 		require.Len(t, events, 1, "its Redis restarted and it was promoted again")
 	})
-	t.Run("no alarm for a set that was proven empty", func(t *testing.T) {
+	t.Run("no alarm for a new set that never had data", func(t *testing.T) {
 		set := &redishealer.ParkedSet{NoMaster: true, Silent: []string{otherPod}}
 		_, events, look := startParked(t, set)
 		look(0)
-		*set = redishealer.ParkedSet{NoMaster: true, Promotable: true}
-		look(time.Second)
 		*set = redishealer.ParkedSet{Uncopied: map[string]string{backPod: "a"}, Silent: []string{otherPod}}
+		look(time.Second)
+		*set = redishealer.ParkedSet{Uncopied: map[string]string{backPod: "a"}, MasterHasData: true}
 		look(time.Second)
 		look(time.Hour)
 		require.Empty(t, events)
@@ -100,7 +105,7 @@ func TestAlarmWhenAnEmptyPodWasTaken(t *testing.T) {
 }
 
 func TestAlarmSurvivesARestartOfTheOperator(t *testing.T) {
-	r, instance, _, _ := startEmpty(t, nil)
+	r, instance, _, now := startEmpty(t, nil)
 	healer := r.Healer.(*fakeHealer)
 	live := func() *rrvb2.RedisReplication {
 		var set rrvb2.RedisReplication
@@ -120,8 +125,9 @@ func TestAlarmSurvivesARestartOfTheOperator(t *testing.T) {
 	require.Zero(t, look(nil))
 	require.Equal(t, before, live().ResourceVersion, "nothing is written without the option")
 
+	require.Zero(t, look(&redishealer.ParkedSet{MasterHasData: true}))
 	require.Zero(t, look(&redishealer.ParkedSet{NoMaster: true, Silent: []string{otherPod}}))
-	require.Equal(t, &rrvb2.StartGuardStatus{SilentPods: []string{otherPod}}, live().Status.StartGuard)
+	require.Equal(t, &rrvb2.StartGuardStatus{SilentPods: []string{otherPod}, MasterHadData: true}, live().Status.StartGuard)
 	require.NoError(t, r.UpdateRedisReplicationMaster(t.Context(), live(), otherPod, false))
 	require.NotNil(t, live().Status.StartGuard, "another writer of the status keeps it")
 
@@ -131,6 +137,13 @@ func TestAlarmSurvivesARestartOfTheOperator(t *testing.T) {
 	after := live().ResourceVersion
 	require.Zero(t, look(taken), "once")
 	require.Equal(t, after, live().ResourceVersion, "no write without a change")
+
+	require.Zero(t, look(&redishealer.ParkedSet{Uncopied: map[string]string{backPod: "a"}, MasterHasData: true}))
+	*now = now.Add(10 * time.Minute) // no operator runs: a pod goes silent and another one is promoted
+	taken = &redishealer.ParkedSet{Uncopied: map[string]string{otherPod: "b"}, MasterHasData: true}
+	require.Equal(t, 1, look(taken), "no process saw the silence")
+	require.Zero(t, look(taken), "once")
+
 	require.Zero(t, look(nil))
 	require.Nil(t, live().Status.StartGuard, "it is removed when the option is turned off")
 }

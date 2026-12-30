@@ -34,6 +34,8 @@ type ParkedSet struct {
 	// Uncopied are the masters that were promoted without ever having copied anything, with their replication id. The
 	// number of keys says nothing: clients can have written since.
 	Uncopied map[string]string
+	// MasterHasData is set when a master has keys.
+	MasterHasData bool
 	// Unpicked are replicas with a full copy that Sentinel still must not pick.
 	Unpicked []string
 }
@@ -62,6 +64,7 @@ func judgeParked(states []PodState, size int, out func(*corev1.Pod) bool) *Parke
 	set.Out = named(states, func(state *PodState) bool { return unread(state) && !state.Busy && out(&state.Pod) })
 	set.Silent = named(states, func(state *PodState) bool { return unread(state) && !slices.Contains(set.Out, state.Pod.Name) })
 	set.Uncopied = uncopied(states)
+	set.MasterHasData = slices.ContainsFunc(states, func(state PodState) bool { return state.leads() && state.Keys > 0 })
 	set.NoMaster = !slices.ContainsFunc(states, func(state PodState) bool { return state.leads() })
 	set.Promotable = set.NoMaster && len(empty) > 0 && len(empty)+len(set.Out) >= size
 	return &set

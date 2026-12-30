@@ -38,7 +38,7 @@ func TestJudgeParked(t *testing.T) {
 			"an empty pod was promoted, clients wrote since",
 			[]PodState{seen("r-0", redisservice.DataState{Master: true, Keys: 9, IDs: []string{"a", "b"}, SecondOffset: 1}), away("r-1")},
 			never,
-			ParkedSet{Uncopied: map[string]string{"r-0": "a"}, Silent: []string{"r-1"}},
+			ParkedSet{Uncopied: map[string]string{"r-0": "a"}, MasterHasData: true, Silent: []string{"r-1"}},
 		},
 		{
 			"a normal promotion of an empty set",

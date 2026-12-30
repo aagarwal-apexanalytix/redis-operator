@@ -38,7 +38,7 @@ var metricDescription = map[string]MetricDescription{
 	},
 	"RedisReplicationEmptyMasterTaken": {
 		Name:   "redisreplication_empty_master_taken_total",
-		Help:   "How often an empty pod became the master while another pod was silent and could hold data. Only for sets with startGuard.",
+		Help:   "How often an empty pod became the master although the last master had data: that is lost, or the set was emptied on purpose. Only for sets with startGuard.",
 		Type:   "Counter",
 		labels: []string{"namespace", "instance"},
 	},
