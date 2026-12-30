@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/util/cryptutil"
 	"github.com/Showmax/go-fqdn"
-	
 )
 
 // The environment that the operator gives to a pod with the start guard, beside the one every pod has.

@@ -45,15 +45,27 @@ func says(host string) map[string]string {
 	return map[string]string{"ip": host, "num-other-sentinels": "2", "flags": "master"}
 }
 
+// allName gives three Sentinels that name the pod, none for "".
+func allName(pod string) map[string]map[string]string {
+	if pod == "" {
+		return nil
+	}
+	one := says(pod + "." + domain)
+	return map[string]map[string]string{"s0": one, "s1": one, "s2": one}
+}
+
 func lookFrom0(network fakeNet, sentinels ...string) *View {
+	return setFor(network, sentinels...).Look(context.Background())
+}
+
+func setFor(network fakeNet, sentinels ...string) *Set {
 	addresses := map[string][]string{
 		"r-0." + domain: {"10.0.0.10"}, "r-1." + domain: {"10.0.0.11"}, "r-2." + domain: {"10.0.0.12"}, "sentinels": sentinels,
 	}
-	set := &Set{
-		Base: "r", Size: 3, Domain: domain, Service: "sentinels", Group: "g", Client: network,
+	return &Set{
+		Base: "r", Size: 3, Domain: domain, Service: "sentinels", Group: "g", Client: network, Redis: redis.ConnectionInfo{Port: "6379"},
 		Resolve: func(_ context.Context, host string) ([]string, error) { return addresses[host], nil },
 	}
-	return set.Look(context.Background())
 }
 
 func TestLookCountsAllSentinels(t *testing.T) {
