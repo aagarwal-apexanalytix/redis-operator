@@ -12,6 +12,12 @@ Total number of connected slaves Type: Counter.
 ### redisreplication_has_master
 Indicates whether the master of a Redis instance was found. Type: Gauge.
 
+### redisreplication_empty_master_taken_total
+How often an empty pod became the master although a silent pod or another master could hold data. Only for sets with startGuard. Type: Counter.
+
+### redisreplication_no_master
+Whether a set with startGuard has had no master for a minute, so that it takes no writes. Type: Gauge.
+
 ### redisreplication_master_role_changes_total
 Total number of master role changes Type: Counter.
 

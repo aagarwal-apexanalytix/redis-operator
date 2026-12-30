@@ -48,6 +48,29 @@ func TestStartGuardEnv(t *testing.T) {
 	}
 }
 
+// An update of the operator, or another size, must not make the pods of a set without the option differ from their
+// template: that would restart them, or leave held ones behind.
+func TestWithoutStartGuardTheTemplateStays(t *testing.T) {
+	params := func(size int32, guard *rrvb2.StartGuard) containerParameters {
+		return generateRedisReplicationContainerParams(context.Background(), guardedSet(func(s *rrvb2.RedisReplicationSpec) {
+			s.Size, s.StartGuard = ptr.To(size), guard
+		}), nil)
+	}
+	three, five := params(3, nil), params(5, nil)
+	assert.Equal(t, three, five)
+	containers := func(p containerParameters) []corev1.Container {
+		return append(generateContainerDef("r", p, false, false, false, nil, nil, nil, nil),
+			generateInitContainerDef("replication", "r", initContainerParameters{}, nil, nil, p, nil)...)
+	}
+	for _, container := range containers(three) {
+		assert.NotContains(t, container.Command, "/etc/redis/operator")
+		assert.NotEqual(t, "install-start-guard", container.Name)
+		for _, env := range container.Env {
+			assert.NotContains(t, env.Name, "START_GUARD")
+		}
+	}
+}
+
 func TestGuardStart(t *testing.T) {
 	plain := corev1.Container{Command: []string{"redis-server"}, Args: []string{"/etc/redis/redis.conf"}}
 	guarded := *plain.DeepCopy()
