@@ -55,11 +55,9 @@ func (h *healer) LookAtParkedSet(ctx context.Context, rr *rrvb2.RedisReplication
 }
 
 func judgeParked(states []PodState, size int, out func(*corev1.Pod) bool) *ParkedSet {
-	var set ParkedSet
-	masters := named(states, func(state *PodState) bool { return state.Read && state.Master })
-	empty := named(states, func(state *PodState) bool { return state.Read && !state.Master && state.Keys == 0 })
-	taken := named(states, func(state *PodState) bool { return state.Read && state.Master && state.neverCopied() })
-	set.Unpicked = named(states, func(state *PodState) bool { return state.Read && state.Linked && state.Unpicked })
+	set := ParkedSet{Unpicked: named(states, (*PodState).leftUnpicked)}
+	masters, taken := named(states, (*PodState).leads), named(states, (*PodState).neverCopied)
+	empty := named(states, (*PodState).emptyReplica)
 	set.Out = named(states, func(state *PodState) bool { return !state.Read && !state.Busy && out(&state.Pod) })
 	set.Silent = named(states, func(state *PodState) bool { return !state.Read && !slices.Contains(set.Out, state.Pod.Name) })
 	if len(taken) > 0 && (len(set.Silent) > 0 || len(masters) > 1) {
@@ -83,8 +81,15 @@ func named(states []PodState, is func(*PodState) bool) (names []string) {
 // neverCopied is true for a parked pod that was promoted without any data: a normal promotion has two replication
 // ids as well, but the second one ends after what was copied.
 func (s *PodState) neverCopied() bool {
-	return s.Keys == 0 && len(s.IDs) > 1 && s.SecondOffset <= 1
+	return s.leads() && s.Keys == 0 && len(s.IDs) > 1 && s.SecondOffset <= 1
 }
+
+func (s *PodState) leads() bool { return s.Read && s.Master }
+
+func (s *PodState) emptyReplica() bool { return s.Read && !s.Master && s.Keys == 0 }
+
+// leftUnpicked is true for a replica with a full copy that still has the priority of a parked pod.
+func (s *PodState) leftUnpicked() bool { return s.Read && s.Linked && s.Unpicked }
 
 // cannotHoldData is true when Redis does not run in the pod, so that what was in its memory is gone. The state of a
 // pod is only as good as the word of its node, and a pod with a volume at the data directory can have a file there.
