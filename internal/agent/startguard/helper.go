@@ -1,0 +1,131 @@
+package startguard
+
+import "time"
+
+const (
+	// aloneLimit is how long a pod that sees nobody stays parked. It is probably cut off itself.
+	aloneLimit = 10 * time.Minute
+	// turn keeps the helpers of two pods apart: each number acts that much later than the one before.
+	turn = 30 * time.Second
+	// alarmAfter is when a parked set without a master is reported.
+	alarmAfter = time.Minute
+)
+
+// Limit is how long a pod stays parked before its helper acts: longer than a normal failover can take.
+func Limit(downAfter, failoverTimeout time.Duration) time.Duration {
+	return 20*time.Second + downAfter + 20*time.Second + 2*failoverTimeout + 15*time.Second
+}
+
+// Act is what the helper of a parked pod does next.
+type Act int
+
+const (
+	// Stay asks again later.
+	Stay Act = iota
+	// Ask asks a Sentinel for a failover: it has a pod with data to choose.
+	Ask
+	// Promote makes Step.Pod the master.
+	Promote
+)
+
+// Step is the answer to one look of the helper. Alarm is "" when there is nothing to report.
+type Step struct {
+	Act   Act
+	Pod   string
+	Alarm string
+}
+
+// Parked is the state that the helper keeps between two looks.
+type Parked struct {
+	// For is how long the pod is parked, Limit when the helper may act.
+	For, Limit time.Duration
+	// Asked is how long ago a Sentinel was asked for a failover, 0 when it was not. Refused is true when it said no.
+	Asked   time.Duration
+	Refused bool
+	// FailoverTimeout is how long a failover that was asked for may take.
+	FailoverTimeout time.Duration
+}
+
+// Next says what the helper of a parked pod does. The pod itself is empty.
+func Next(v *View, s Parked) Step {
+	if v.any((*Peer).leads) {
+		return Step{} // the set has a master, the operator or Sentinel links this pod
+	}
+	if v.Sentinels == 0 && !v.any((*Peer).answers) {
+		return alone(v, s)
+	}
+	alarm := ""
+	if s.For >= alarmAfter {
+		alarm = "the set has no master, this pod is parked"
+	}
+	if v.Failover || s.For < s.Limit+time.Duration(v.Number)*turn {
+		return Step{Alarm: alarm}
+	}
+	if best := v.mostData(); best != nil {
+		return keepData(v, s, best.Name, alarm)
+	}
+	return takeEmpty(v, alarm)
+}
+
+// keepData leaves the choice to Sentinel when it can make one.
+func keepData(v *View, s Parked, best, alarm string) Step {
+	if v.Majority && !s.gaveUpOnSentinel() {
+		return Step{Act: askOnce(s), Alarm: alarm}
+	}
+	return Step{Act: Promote, Pod: best, Alarm: alarm}
+}
+
+func takeEmpty(v *View, alarm string) Step {
+	if v.any((*Peer).loads) {
+		return Step{Alarm: alarm} // it loads or copies, so it can have data in a moment
+	}
+	if silent := v.silent(); silent != "" {
+		alarm = "an empty pod is promoted while pod " + silent + " is silent: data that only that pod has is lost"
+	}
+	return Step{Act: Promote, Pod: v.emptyChoice(), Alarm: alarm}
+}
+
+func alone(v *View, s Parked) Step {
+	if s.For < alarmAfter {
+		return Step{}
+	}
+	if s.For < aloneLimit {
+		return Step{Alarm: "this pod sees no other pod and no Sentinel, it stays parked"}
+	}
+	return Step{Act: Promote, Pod: v.Self, Alarm: "this pod sees nobody for 10 minutes and becomes an empty master"}
+}
+
+func (s Parked) gaveUpOnSentinel() bool {
+	return s.Refused || (s.Asked > 0 && s.Asked >= s.FailoverTimeout)
+}
+
+func askOnce(s Parked) Act {
+	if s.Asked > 0 {
+		return Stay
+	}
+	return Ask
+}
+
+func (v *View) silent() string {
+	for _, p := range v.Peers {
+		if !p.Answered {
+			return p.Name
+		}
+	}
+	return ""
+}
+
+// emptyChoice returns the pod that the Sentinels name when it answers, because they accept that one at once, else
+// the lowest number that answers. This pod counts too.
+func (v *View) emptyChoice() string {
+	if named := v.peer(v.Named); v.Named == v.Self || (named != nil && named.Answered) {
+		return v.Named
+	}
+	name, number := v.Self, v.Number
+	for _, p := range v.Peers {
+		if p.Answered && p.Number < number {
+			name, number = p.Name, p.Number
+		}
+	}
+	return name
+}
