@@ -53,12 +53,38 @@ func TestLeadParkedSet(t *testing.T) {
 		require.Len(t, events, 1)
 		require.Empty(t, healer.led)
 	})
-	t.Run("alarm once when an empty pod was taken", func(t *testing.T) {
-		_, events, look := startParked(t, &redishealer.ParkedSet{Taken: backPod, Silent: []string{otherPod}})
+	t.Run("alarm once when an empty pod was taken, also when the silent pod is back", func(t *testing.T) {
+		set := &redishealer.ParkedSet{NoMaster: true, Silent: []string{otherPod}}
+		_, events, look := startParked(t, set)
 		look(0)
+		*set = redishealer.ParkedSet{Uncopied: map[string]string{backPod: "a"}}
+		look(time.Second)
 		look(time.Minute)
 		require.Len(t, events, 1)
 		require.Contains(t, <-events, "EmptyMasterTaken")
+
+		*set = redishealer.ParkedSet{NoMaster: true, Silent: []string{backPod, otherPod}}
+		look(time.Second)
+		*set = redishealer.ParkedSet{Uncopied: map[string]string{backPod: "a"}}
+		look(time.Second)
+		require.Empty(t, events, "the same master is back")
+
+		*set = redishealer.ParkedSet{NoMaster: true, Silent: []string{otherPod}}
+		look(time.Second)
+		*set = redishealer.ParkedSet{Uncopied: map[string]string{backPod: "b"}}
+		look(time.Second)
+		require.Len(t, events, 1, "its Redis restarted and it was promoted again")
+	})
+	t.Run("no alarm for a set that was proven empty", func(t *testing.T) {
+		set := &redishealer.ParkedSet{NoMaster: true, Silent: []string{otherPod}}
+		_, events, look := startParked(t, set)
+		look(0)
+		*set = redishealer.ParkedSet{NoMaster: true, Promotable: true}
+		look(time.Second)
+		*set = redishealer.ParkedSet{Uncopied: map[string]string{backPod: "a"}, Silent: []string{otherPod}}
+		look(time.Second)
+		look(time.Hour)
+		require.Empty(t, events)
 	})
 	t.Run("the priority is put back when the helper is gone", func(t *testing.T) {
 		healer, _, look := startParked(t, &redishealer.ParkedSet{Unpicked: []string{otherPod}})

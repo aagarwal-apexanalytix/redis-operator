@@ -3,7 +3,11 @@
 // has data. Everything in decide.go and helper.go is a pure decision, the callers do the asking and the acting.
 package startguard
 
-import "slices"
+import (
+	"slices"
+
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
+)
 
 // Peer is what another pod of the set said.
 type Peer struct {
@@ -13,7 +17,9 @@ type Peer struct {
 	Answered bool
 	Master   bool
 	// Busy is a pod that loads its file or takes a full copy: its number of keys means nothing yet.
-	Busy     bool
+	Busy bool
+	// Linked is a replica whose link to its master is up.
+	Linked   bool
 	Keys     int64
 	Replicas int
 	IDs      []string
@@ -58,6 +64,34 @@ func (v *View) peer(name string) *Peer {
 
 func (v *View) any(is func(*Peer) bool) bool {
 	return slices.ContainsFunc(v.Peers, func(p Peer) bool { return is(&p) })
+}
+
+// followers returns the pods that a promoted one gets as its replicas.
+func (v *View) followers() (names []string) {
+	if v.Self != "" {
+		names = append(names, v.Self)
+	}
+	for _, peer := range v.Peers {
+		if peer.Answered && !peer.Master {
+			names = append(names, peer.Name)
+		}
+	}
+	return names
+}
+
+// leftOver returns the pods that still have no master after the promotion. A pod with data is left to the operator,
+// and none is moved while another pod is a master too: it can belong to that one.
+func (v *View) leftOver(self *redis.DataState, promoted string) (names []string) {
+	if v.any(func(p *Peer) bool { return p.leads() && p.Name != promoted }) {
+		return nil
+	}
+	me := Peer{Name: v.Self, Answered: true, Master: self.Master, Busy: self.Busy, Linked: self.Linked, Keys: self.Keys}
+	for _, peer := range append([]Peer{me}, v.Peers...) {
+		if peer.empty() && !peer.Master && !peer.Linked {
+			names = append(names, peer.Name)
+		}
+	}
+	return names
 }
 
 func (v *View) allEmpty() bool {

@@ -11,5 +11,5 @@ var RedisReplicationNoMaster = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 // RedisReplicationEmptyMasterTaken (FORK) needs a person when it rises: data can be lost.
 var RedisReplicationEmptyMasterTaken = prometheus.NewCounterVec(prometheus.CounterOpts{
 	Name: "redisreplication_empty_master_taken_total",
-	Help: "How often an empty pod became the master although a silent pod or another master could hold data.",
+	Help: "How often an empty pod became the master while another pod was silent and could hold data.",
 }, []string{"namespace", "instance"})

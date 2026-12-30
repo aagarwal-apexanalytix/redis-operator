@@ -38,6 +38,11 @@ timeout of 5 seconds and 5 failures.
 
 - The init container image must contain this version of the operator, else the pods do not start.
 - Turning it on, and every change of `clusterSize` while it is on, changes the pod template.
+- Do not change `clusterSize` while pods are held back from an update (`OnDelete`, a partition): held pods keep the old
+  number and can take a part of the set for all of it.
+- Set `failoverTimeout` and `downAfterMilliseconds` to the values that the Sentinels really use. The default of 10000 for
+  the failover timeout gives a limit of 80 seconds; 30000 gives 120 seconds.
+- An own `replica-priority` is overwritten: 0 until the first copy, then 100.
 - The operator needs the permission to read nodes. Without it a pod that does not run counts as one that may hold data.
 
 ## When no pod is a master
@@ -52,10 +57,15 @@ acts by itself, so that the set does not stay down:
 | empty pods and a silent one | an empty pod is promoted; **data that only the silent pod has is lost** | the same |
 | nobody | it promotes itself; **if it was only cut off, its writes are lost later** | 10 minutes |
 
+After a promotion the helper goes on until a majority of the Sentinels names the new master, also when they refuse at
+first or are back only later.
+
 ## Alarms
 
 | Metric | Event | Meaning |
 |---|---|---|
 | | `StartGuardIgnored` | the option is on but has no effect, the set can lose its data as without it |
 | `redisreplication_no_master` | `NoMaster` | no master for a minute, the set takes no writes |
-| `redisreplication_empty_master_taken_total` | `EmptyMasterTaken` | an empty pod became the master while a silent pod or another master could hold data |
+| `redisreplication_empty_master_taken_total` | `EmptyMasterTaken` | an empty pod became the master while another pod was silent and could hold data; once for each promotion. An operator that restarts in that moment can miss it |
+
+`NoMaster` can also come at the first start of a set, when its pods need more than a minute.

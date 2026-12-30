@@ -3,6 +3,7 @@ package redisreplication
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,9 +29,10 @@ const (
 
 // parkedRecord is what the operator remembers of a set with the start guard.
 type parkedRecord struct {
-	emptyMasterRecord           // since: without a master
-	taken             string    // the empty master that was reported
-	unpicked          time.Time // since when a pod with a copy has priority 0
+	emptyMasterRecord                   // since: without a master
+	silent            []string          // the pods that could hold data at the last look without a master
+	uncopied          map[string]string // the masters without a copy at the last look with a master
+	unpicked          time.Time         // since when a pod with a copy has priority 0
 }
 
 // refusedRecord is why a set does not get the start guard that it wants, and when that was reported.
@@ -124,13 +126,22 @@ func (r *Reconciler) alarmNoMaster(ctx context.Context, instance *rrvb2.RedisRep
 	}
 }
 
+// alarmTaken compares with the last look without a master: by now the silent pod can be back and empty, and the new
+// master can have keys. A promotion is known by its replication id, so each one is reported once.
 func (r *Reconciler) alarmTaken(ctx context.Context, instance *rrvb2.RedisReplication, set *redishealer.ParkedSet, record *parkedRecord) {
 	counter := monitoring.RedisReplicationEmptyMasterTaken.WithLabelValues(instance.Namespace, instance.Name) // it starts at 0
-	if set.Taken != "" && set.Taken != record.taken {
-		counter.Inc()
-		r.warn(ctx, instance, "EmptyMasterTaken", fmt.Sprintf("empty pod %s became the master; data that only pods %v or another master hold is lost", set.Taken, set.Silent))
+	if set.NoMaster {
+		record.silent = set.Silent
+		return
 	}
-	record.taken = set.Taken
+	for pod, id := range set.Uncopied {
+		lost := slices.DeleteFunc(slices.Clone(record.silent), func(name string) bool { return name == pod })
+		if len(lost) > 0 && record.uncopied[pod] != id {
+			counter.Inc()
+			r.warn(ctx, instance, "EmptyMasterTaken", fmt.Sprintf("empty pod %s became the master while pods %v were silent; data that only they had is lost", pod, lost))
+		}
+	}
+	record.silent, record.uncopied = nil, set.Uncopied
 }
 
 func (r *Reconciler) warn(ctx context.Context, instance *rrvb2.RedisReplication, reason, message string) {

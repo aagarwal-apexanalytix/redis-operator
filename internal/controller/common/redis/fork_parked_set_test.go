@@ -1,6 +1,7 @@
 package redis
 
 import (
+	"strings"
 	"testing"
 
 	redisservice "github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
@@ -34,10 +35,10 @@ func TestJudgeParked(t *testing.T) {
 		{"one loads", append([]PodState{seen("r-2", redisservice.DataState{Busy: true})}, two...), func(*corev1.Pod) bool { return true }, ParkedSet{NoMaster: true, Silent: []string{"r-2"}}},
 		{"one has data", append([]PodState{seen("r-2", redisservice.DataState{Keys: 5})}, two...), never, ParkedSet{NoMaster: true}},
 		{
-			"an empty pod was promoted while one is silent",
-			[]PodState{seen("r-0", redisservice.DataState{Master: true, IDs: []string{"a", "b"}, SecondOffset: 1}), away("r-1")},
+			"an empty pod was promoted, clients wrote since",
+			[]PodState{seen("r-0", redisservice.DataState{Master: true, Keys: 9, IDs: []string{"a", "b"}, SecondOffset: 1}), away("r-1")},
 			never,
-			ParkedSet{Taken: "r-0", Silent: []string{"r-1"}},
+			ParkedSet{Uncopied: map[string]string{"r-0": "a"}, Silent: []string{"r-1"}},
 		},
 		{
 			"a normal promotion of an empty set",
@@ -51,6 +52,33 @@ func TestJudgeParked(t *testing.T) {
 			require.Equal(t, tt.want, *judgeParked(tt.states, 3, tt.out))
 		})
 	}
+}
+
+// Once a master with data was read, a parked pod does not have the history of the set. It is empty all the same.
+func TestSetIsProvenEmptyAfterAMasterWithData(t *testing.T) {
+	rr, objects := newReplicationFixture("10.0.0.10", "10.0.0.11", "10.0.0.12")
+	pods := []corev1.Pod{*objects[1].(*corev1.Pod), *objects[2].(*corev1.Pod), *objects[3].(*corev1.Pod)}
+	records, clientset := &masterRecords{}, k8sfake.NewSimpleClientset(objects...)
+	id := func(c string) string { return "master_replid:" + strings.Repeat(c, 40) + "\r\n" }
+	follows := func(c string) string {
+		return id(c) + "master_host:" + podHostname("default", "example-replication-1") + "\r\nmaster_link_status:down\r\n"
+	}
+	look := func(client *fakeRedisClient) *ParkedSet {
+		states, err := records.readSet(t.Context(), clientset, client, rr, pods)
+		require.NoError(t, err)
+		return judgeParked(states, 3, func(*corev1.Pod) bool { return false })
+	}
+	require.False(t, look(&fakeRedisClient{
+		isMasterByHost: map[string]bool{"10.0.0.10": true}, keyCountByHost: map[string]int64{"10.0.0.10": 7},
+		infoByHost: map[string]string{"10.0.0.10": id("a"), "10.0.0.11": id("a"), "10.0.0.12": id("a")},
+	}).NoMaster)
+
+	parked := map[string]string{"10.0.0.10": follows("b"), "10.0.0.11": follows("c"), "10.0.0.12": follows("d")}
+	require.Equal(t, ParkedSet{NoMaster: true, Promotable: true}, *look(&fakeRedisClient{infoByHost: parked}))
+
+	old := look(&fakeRedisClient{infoByHost: parked, keyCountByHost: map[string]int64{"10.0.0.12": 7}})
+	require.False(t, old.Promotable, "keys of an unknown history are still keys")
+	require.Equal(t, []string{"example-replication-2"}, old.Silent)
 }
 
 func TestCannotHoldData(t *testing.T) {

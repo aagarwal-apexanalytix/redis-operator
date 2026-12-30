@@ -2,10 +2,13 @@ package k8sutils
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 
 	common "github.com/OT-CONTAINER-KIT/redis-operator/api/common/v1beta2"
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/envs"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/features"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -84,9 +87,41 @@ func TestStartGuardGivesLivenessTimes(t *testing.T) {
 	assert.GreaterOrEqual(t, killedAfter(fixed), int32(startGuardSeconds))
 }
 
+// The containers of a set of three pods as they were before the start guard existed.
+const templateBefore = `[
+{"name": "r",
+ "command": ["redis-server"], "args": ["/etc/redis/redis.conf"],
+ "env": [
+  {"name": "ANNOUNCE_HOSTNAMES", "value": "no"},
+  {"name": "REDIS_ADDR", "value": "redis://localhost:6379"},
+  {"name": "REDIS_PORT", "value": "6379"},
+  {"name": "RESOLVE_HOSTNAMES", "value": "no"},
+  {"name": "SERVER_MODE", "value": "replication"},
+  {"name": "SETUP_MODE", "value": "replication"}],
+ "resources": {},
+ "volumeMounts": [{"name": "config", "mountPath": "/etc/redis"}],
+ "livenessProbe": {"initialDelaySeconds": 10, "periodSeconds": 10, "failureThreshold": 5, "exec": {"command": PROBE}},
+ "readinessProbe": {"exec": {"command": PROBE}}},
+{"name": "init-config", "image": "IMAGE", "imagePullPolicy": "IfNotPresent",
+ "command": ["/operator", "agent"], "args": ["bootstrap"],
+ "env": [
+  {"name": "ANNOUNCE_HOSTNAMES", "value": "no"},
+  {"name": "REDIS_ADDR", "value": "redis://localhost:6379"},
+  {"name": "REDIS_PORT", "value": "6379"},
+  {"name": "RESOLVE_HOSTNAMES", "value": "no"},
+  {"name": "SERVER_MODE", "value": "replication"},
+  {"name": "SETUP_MODE", "value": "replication"}],
+ "resources": {},
+ "volumeMounts": [{"name": "config", "mountPath": "/etc/redis"}]}
+]`
+
+const probeBefore = `["sh", "-ec", "if [ -n \"${REDISCLI_AUTH:-}\" ]; then REDISCLI_AUTH=\"$(printf %s \"$REDISCLI_AUTH\" | tr -d '\\r\\n')\"; ` +
+	`export REDISCLI_AUTH; fi\nRESP=\"$(redis-cli -h $(hostname) -p ${REDIS_PORT} ping)\"\n[ \"$RESP\" = \"PONG\" ]"]`
+
 // An update of the operator, or another size, must not make the pods of a set without the option differ from their
 // template: that would restart them, or leave held ones behind.
 func TestWithoutStartGuardTheTemplateStays(t *testing.T) {
+	withInitConfig(t)
 	params := func(size int32, guard *rrvb2.StartGuard) containerParameters {
 		return generateRedisReplicationContainerParams(context.Background(), guardedSet(func(s *rrvb2.RedisReplicationSpec) {
 			s.Size, s.StartGuard = ptr.To(size), guard
@@ -98,6 +133,9 @@ func TestWithoutStartGuardTheTemplateStays(t *testing.T) {
 		return append(generateContainerDef("r", p, false, false, false, nil, nil, nil, nil),
 			generateInitContainerDef("replication", "r", initContainerParameters{}, nil, nil, p, nil)...)
 	}
+	got, err := json.Marshal(containers(three))
+	require.NoError(t, err)
+	assert.JSONEq(t, strings.NewReplacer("PROBE", probeBefore, "IMAGE", envs.GetInitContainerImage()).Replace(templateBefore), string(got))
 	for _, container := range containers(three) {
 		assert.NotContains(t, container.Command, "/etc/redis/operator")
 		assert.NotEqual(t, "install-start-guard", container.Name)

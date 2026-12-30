@@ -31,8 +31,9 @@ type ParkedSet struct {
 	// Promotable is set when it is proven that no pod holds data. Out are the pods that do not run.
 	Promotable bool
 	Out        []string
-	// Taken is an empty master that never copied anything, while a silent pod or another master may hold data.
-	Taken string
+	// Uncopied are the masters that were promoted without ever having copied anything, with their replication id. The
+	// number of keys says nothing: clients can have written since.
+	Uncopied map[string]string
 	// Unpicked are replicas with a full copy that Sentinel still must not pick.
 	Unpicked []string
 }
@@ -56,16 +57,27 @@ func (h *healer) LookAtParkedSet(ctx context.Context, rr *rrvb2.RedisReplication
 
 func judgeParked(states []PodState, size int, out func(*corev1.Pod) bool) *ParkedSet {
 	set := ParkedSet{Unpicked: named(states, (*PodState).leftUnpicked)}
-	masters, taken := named(states, (*PodState).leads), named(states, (*PodState).neverCopied)
 	empty := named(states, (*PodState).emptyReplica)
-	set.Out = named(states, func(state *PodState) bool { return !state.Read && !state.Busy && out(&state.Pod) })
-	set.Silent = named(states, func(state *PodState) bool { return !state.Read && !slices.Contains(set.Out, state.Pod.Name) })
-	if len(taken) > 0 && (len(set.Silent) > 0 || len(masters) > 1) {
-		set.Taken = taken[0]
-	}
-	set.NoMaster = len(masters) == 0
+	unread := func(state *PodState) bool { return !state.Read && !state.emptyReplica() }
+	set.Out = named(states, func(state *PodState) bool { return unread(state) && !state.Busy && out(&state.Pod) })
+	set.Silent = named(states, func(state *PodState) bool { return unread(state) && !slices.Contains(set.Out, state.Pod.Name) })
+	set.Uncopied = uncopied(states)
+	set.NoMaster = !slices.ContainsFunc(states, func(state PodState) bool { return state.leads() })
 	set.Promotable = set.NoMaster && len(empty) > 0 && len(empty)+len(set.Out) >= size
 	return &set
+}
+
+func uncopied(states []PodState) (masters map[string]string) {
+	for i := range states {
+		if !states[i].neverCopied() {
+			continue
+		}
+		if masters == nil {
+			masters = map[string]string{}
+		}
+		masters[states[i].Pod.Name] = states[i].IDs[0]
+	}
+	return masters
 }
 
 // named returns the names of the pods for which is holds.
@@ -81,12 +93,16 @@ func named(states []PodState, is func(*PodState) bool) (names []string) {
 // neverCopied is true for a parked pod that was promoted without any data: a normal promotion has two replication
 // ids as well, but the second one ends after what was copied.
 func (s *PodState) neverCopied() bool {
-	return s.leads() && s.Keys == 0 && len(s.IDs) > 1 && s.SecondOffset <= 1
+	return s.leads() && len(s.IDs) > 1 && s.SecondOffset <= 1
 }
 
 func (s *PodState) leads() bool { return s.Read && s.Master }
 
-func (s *PodState) emptyReplica() bool { return s.Read && !s.Master && s.Keys == 0 }
+// emptyReplica does not need Read: that is false for an empty pod too when it does not have the history of the set. A
+// pod that answered has an id.
+func (s *PodState) emptyReplica() bool {
+	return (s.Read || len(s.IDs) > 0) && !s.Busy && !s.Master && s.Keys == 0
+}
 
 // leftUnpicked is true for a replica with a full copy that still has the priority of a parked pod.
 func (s *PodState) leftUnpicked() bool { return s.Read && s.Linked && s.Unpicked }

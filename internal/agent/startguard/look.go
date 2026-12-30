@@ -89,6 +89,7 @@ func (s *Set) askPod(ctx context.Context, number int) Peer {
 		return peer // silent, or it refuses the login: unknown, never empty
 	}
 	peer.Answered, peer.Master, peer.Busy, peer.Keys = true, state.Master, state.Busy, state.Keys
+	peer.Linked = state.Linked
 	peer.Replicas, peer.IDs, peer.Offset = len(state.Attached), state.IDs, state.Offset
 	return peer
 }

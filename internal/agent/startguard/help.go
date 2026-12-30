@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
+	"strings"
 	"time"
 
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
@@ -30,6 +32,9 @@ type Helper struct {
 	since, asked time.Time
 	refused      bool
 	alarm        string
+	// promoted is the pod that this helper made the master, led when it was last seen as one.
+	promoted string
+	led      time.Time
 }
 
 // NewHelper returns the helper of this pod.
@@ -63,7 +68,9 @@ func (h *Helper) once(ctx context.Context) bool {
 	}
 	view := h.Set.Look(ctx)
 	switch {
-	case !self.Master && self.Linked && !self.Busy:
+	case h.promoted != "":
+		return h.finish(ctx, view, self)
+	case copied(self):
 		return h.settle(ctx)
 	case self.Master:
 		if err := h.announce(ctx, view.Self); err != nil {
@@ -78,6 +85,33 @@ func (h *Helper) once(ctx context.Context) bool {
 		log.Printf("start guard: %v, trying again", err)
 	}
 	return false
+}
+
+func copied(self *redis.DataState) bool { return !self.Master && self.Linked && !self.Busy }
+
+// finish repeats what comes after a promotion until a majority of the Sentinels names the pod: until then the clients
+// do not find it. When the pod is no master any more, the helper starts again with a full wait.
+func (h *Helper) finish(ctx context.Context, view *View, self *redis.DataState) bool {
+	leads, silent := self.Master, false
+	if other := view.peer(h.promoted); other != nil {
+		leads, silent = other.leads(), !other.Answered
+	}
+	switch {
+	case leads:
+		h.led = h.now()
+	case silent && h.now().Sub(h.led) < Limit(h.DownAfter, h.FailoverTimeout):
+		return false // that can pass
+	default:
+		log.Printf("start guard: %s is not the master any more, starting again", h.promoted)
+		h.promoted, h.since, h.asked, h.refused = "", h.led, time.Time{}, false
+		return false
+	}
+	announced := h.announce(ctx, h.promoted)
+	if err := errors.Join(announced, h.link(ctx, view.leftOver(self, h.promoted), h.promoted)); err != nil {
+		log.Printf("start guard: %s is promoted, %v, trying again", h.promoted, err)
+		return false
+	}
+	return (h.promoted == view.Self || copied(self)) && h.settle(ctx)
 }
 
 func (h *Helper) state() Parked {
@@ -143,12 +177,12 @@ func (h *Helper) promote(ctx context.Context, view *View, pod string) error {
 		return fmt.Errorf("promote %s: %w", pod, err)
 	}
 	log.Printf("start guard: promoted %s", pod)
+	h.promoted, h.led = pod, h.now()
+	var announced error
 	if view.Majority {
-		if err := h.announce(ctx, pod); err != nil {
-			return err
-		}
+		announced = h.announce(ctx, pod)
 	}
-	return h.link(ctx, view, pod)
+	return errors.Join(announced, h.link(ctx, view.followers(), pod)) // also when the Sentinels refuse
 }
 
 // announce asks for a failover only when the Sentinels name another pod: else it would move the master away.
@@ -174,17 +208,8 @@ func (h *Helper) announce(ctx context.Context, pod string) error {
 	return nil
 }
 
-func (h *Helper) link(ctx context.Context, view *View, master string) error {
+func (h *Helper) link(ctx context.Context, names []string, master string) error {
 	var failed []error
-	var names []string
-	if view.Self != "" {
-		names = append(names, view.Self)
-	}
-	for _, peer := range view.Peers {
-		if peer.Answered && !peer.Master {
-			names = append(names, peer.Name)
-		}
-	}
 	for _, name := range names {
 		if name != master {
 			failed = append(failed, h.Server.Follow(ctx, h.Set.at(name), h.Set.Host(master), h.Set.Redis.Port))
@@ -212,10 +237,27 @@ func (h *Helper) prioritySeen(ctx context.Context, pod string) bool {
 	}) == nil
 }
 
+// failover asks the next Sentinel only when the last one did not start a failover for sure: a second one could move
+// the master away again.
 func (h *Helper) failover(ctx context.Context) error {
 	return h.eachSentinel(ctx, func(info redis.ConnectionInfo) error {
-		return h.Set.Client.Connect(&info).SentinelFailover(ctx, h.Set.Group)
+		err := h.Set.Client.Connect(&info).SentinelFailover(ctx, h.Set.Group)
+		if err != nil && canRun(err) {
+			log.Printf("start guard: a failover runs or can run: %v", err)
+			return nil
+		}
+		return err
 	})
+}
+
+// canRun is false when the Sentinel refused or was never reached. INPROG says that a failover runs, and after a lost
+// answer nobody knows.
+func canRun(err error) bool {
+	if redis.IsRefused(err) {
+		return strings.HasPrefix(err.Error(), "INPROG")
+	}
+	var network *net.OpError
+	return !errors.As(err, &network) || network.Op != "dial"
 }
 
 // eachSentinel stops at the first one that has no error.
