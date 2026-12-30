@@ -60,7 +60,7 @@ func (h *Helper) stepBack(ctx context.Context, view *View, empty, holder string)
 	if err := h.stillWrong(ctx, empty, holder); err != nil {
 		return err
 	}
-	h.startAgain(h.now()) // from here on the set is parked: without holder the normal wait counts
+	h.startAgain() // from here on the set is parked: without holder the normal wait counts
 	if err := h.Server.Follow(ctx, h.Set.at(empty), h.Set.Host(holder), h.Set.Redis.Port); err != nil {
 		return fmt.Errorf("%s does not step down: %w", empty, err)
 	}

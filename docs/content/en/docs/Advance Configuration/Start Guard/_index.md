@@ -57,6 +57,8 @@ acts by itself, so that the set does not stay down:
 | empty pods and a silent one | an empty pod is promoted; **data that only the silent pod has is lost** | the same |
 | nobody | it promotes itself; **if it was only cut off, its writes are lost later** | 10 minutes |
 
+The times count from the last look that found a master, and the 10 minutes from the last answer of any other pod or Sentinel.
+
 After a promotion the helper goes on until a majority of the Sentinels names the new master, also when they refuse at
 first or are back only later.
 
@@ -69,8 +71,11 @@ names the new master, or when that has keys of its own.
 - Complete: the new master stays with what was written to it, **and the data of the pod that is back is lost**.
   `EmptyMasterTaken` is given.
 
+A master that was emptied on purpose can get old data back in the same way: when no majority of the Sentinels names it, and a
+replica that still has the old data lost its link, that replica becomes the master.
+
 The helper looks at all pods directly before each command. Two small windows stay: the time between that look and the
-command, up to about a second, and a failover that a Sentinel runs already.
+command, 1 to 2 seconds, and a failover that a Sentinel runs already.
 
 ## Alarms
 
@@ -86,6 +91,7 @@ master with data gives the alarm, whether it was promoted or started as the mast
 
 - It does not come for a set that never had data.
 - It can be missed when the first data was written after the last look of the operator.
-- It also comes, without a loss, when the master changed twice or more between two looks of the operator.
+- It also comes, without a loss, when the master changed twice or more between two looks of the operator, and when the pod
+  with the data is back after the alarm, before the switch is complete.
 
 `NoMaster` can also come at the first start of a set, when its pods need more than a minute.

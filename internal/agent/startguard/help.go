@@ -29,7 +29,9 @@ type Helper struct {
 	now   func() time.Time
 	sleep func(context.Context, time.Duration)
 
-	since, asked time.Time
+	// since is when a master was last seen, heard when any other pod or a Sentinel last answered. Both begin with the helper.
+	since, heard time.Time
+	asked        time.Time
 	refused      bool
 	alarm        string
 	// promoted is the pod that this helper made the master, led when it was last seen as one.
@@ -62,12 +64,19 @@ func (h *Helper) Run(ctx context.Context) {
 	}
 }
 
-// look asks everybody, this pod too. Each command that changes a pod or asks for a failover needs a new one.
+// look asks everybody, this pod too. Each command that changes a pod or asks for a failover needs a new one. The waits
+// count from what was seen last: a helper can run for long beside a working master, when its copy is slow.
 func (h *Helper) look(ctx context.Context) *View {
 	view := h.Set.Look(ctx)
 	if h.Set.Number >= 0 {
 		me := h.Set.askPod(ctx, h.Set.Number)
 		view.Me = &me
+	}
+	if view.anyPod((*Peer).leads) {
+		h.since, h.asked, h.refused = h.now(), time.Time{}, false
+	}
+	if h.heard.IsZero() || view.Sentinels > 0 || view.any((*Peer).answers) {
+		h.heard = h.now()
 	}
 	return view
 }
@@ -112,7 +121,7 @@ func (h *Helper) finish(ctx context.Context, view *View, pod string) bool {
 		return false // that can pass
 	default:
 		log.Printf("start guard: %s is not the master any more, starting again", pod)
-		h.startAgain(h.led)
+		h.startAgain()
 		return false
 	}
 	if h.now().Sub(h.repeated) < seenLimit {
@@ -138,13 +147,14 @@ func (h *Helper) reportUnnamed(view *View, pod string) {
 	}
 }
 
-func (h *Helper) startAgain(since time.Time) {
-	h.promoted, h.since, h.asked, h.refused, h.unnamed = "", since, time.Time{}, false, time.Time{}
+// startAgain leaves since as it is: the wait counts from the last look with a master.
+func (h *Helper) startAgain() {
+	h.promoted, h.asked, h.refused, h.unnamed = "", time.Time{}, false, time.Time{}
 }
 
 func (h *Helper) state() Parked {
 	state := Parked{
-		For: h.now().Sub(h.since), Limit: Limit(h.DownAfter, h.FailoverTimeout),
+		For: h.now().Sub(h.since), Alone: h.now().Sub(h.heard), Limit: Limit(h.DownAfter, h.FailoverTimeout),
 		Refused: h.refused, FailoverTimeout: h.FailoverTimeout,
 	}
 	if !h.asked.IsZero() {
@@ -217,7 +227,7 @@ func (h *Helper) lead(ctx context.Context, pod string) error {
 		return fmt.Errorf("promote %s: %w", pod, err)
 	}
 	log.Printf("start guard: promoted %s", pod)
-	h.promoted, h.led = pod, h.now()
+	h.promoted, h.led, h.since = pod, h.now(), h.now()
 	return nil
 }
 

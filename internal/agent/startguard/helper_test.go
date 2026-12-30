@@ -10,7 +10,7 @@ import (
 const limit = 2 * time.Minute
 
 func parked(d time.Duration, change ...func(*Parked)) Parked {
-	s := Parked{For: d, Limit: limit, FailoverTimeout: 30 * time.Second}
+	s := Parked{For: d, Alone: d, Limit: limit, FailoverTimeout: 30 * time.Second}
 	for _, c := range change {
 		c(&s)
 	}

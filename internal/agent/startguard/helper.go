@@ -37,8 +37,10 @@ type Step struct {
 
 // Parked is the state that the helper keeps between two looks.
 type Parked struct {
-	// For is how long the pod is parked, Limit when the helper may act.
+	// For is how long the set has no master, Limit when the helper may act.
 	For, Limit time.Duration
+	// Alone is how long no other pod and no Sentinel answers.
+	Alone time.Duration
 	// Asked is how long ago a Sentinel was asked for a failover, 0 when it was not. Refused is true when it said no.
 	Asked   time.Duration
 	Refused bool
@@ -86,10 +88,10 @@ func takeEmpty(v *View, alarm string) Step {
 }
 
 func alone(v *View, s Parked) Step {
-	if s.For < alarmAfter {
+	if s.Alone < alarmAfter {
 		return Step{}
 	}
-	if s.For < aloneLimit {
+	if s.Alone < aloneLimit {
 		return Step{Alarm: "this pod sees no other pod and no Sentinel, it stays parked"}
 	}
 	return Step{Act: Promote, Pod: v.Self, Alarm: "this pod sees nobody for 10 minutes and becomes an empty master"}
