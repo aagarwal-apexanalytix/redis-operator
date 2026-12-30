@@ -81,6 +81,49 @@ func TestSetIsProvenEmptyAfterAMasterWithData(t *testing.T) {
 	require.Equal(t, []string{"example-replication-2"}, old.Silent)
 }
 
+// A helper that puts a pod with data in the place of an empty master can stop at any point. The operator must never
+// promote or keep the empty one then.
+func TestOperatorAfterAnUnfinishedStepBack(t *testing.T) {
+	const empty, holder = "10.0.0.10", "10.0.0.12"
+	follows := func(number string) string {
+		return "master_replid:" + strings.Repeat(number, 40) + "\r\nmaster_host:" + podHostname("default", "example-replication-"+number) + "\r\nmaster_link_status:down\r\n"
+	}
+	for _, tt := range []struct {
+		name     string
+		master   string
+		info     map[string]string
+		noMaster bool
+		refused  bool
+	}{
+		{"only the priorities are set", empty, map[string]string{holder: follows("1")}, false, true},
+		{"the empty one stepped down", "", map[string]string{empty: follows("2"), "10.0.0.11": follows("0"), holder: follows("1")}, true, false},
+		{"the pod with the data is the master", holder, map[string]string{empty: follows("2"), "10.0.0.11": follows("0")}, false, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rr, objects := newReplicationFixture(empty, "10.0.0.11", holder)
+			client := &fakeRedisClient{isMasterByHost: map[string]bool{}, keyCountByHost: map[string]int64{holder: 7}, infoByHost: tt.info}
+			if tt.master != "" {
+				client.isMasterByHost[tt.master] = true
+			}
+			h := &healer{redis: client, k8s: k8sfake.NewSimpleClientset(objects...)}
+			pods := []corev1.Pod{*objects[1].(*corev1.Pod), *objects[2].(*corev1.Pod), *objects[3].(*corev1.Pod)}
+			states, err := h.masters.readSet(t.Context(), h.k8s, client, rr, pods)
+			require.NoError(t, err)
+			set := judgeParked(states, 3, func(*corev1.Pod) bool { return false })
+			require.Equal(t, tt.noMaster, set.NoMaster)
+			require.False(t, set.Promotable, "one has data")
+
+			got, err := h.RefuseEmptyMaster(t.Context(), rr, "")
+			require.NoError(t, err)
+			require.Equal(t, tt.refused, got != nil)
+			if got != nil {
+				require.Equal(t, "example-replication-0", got.Master)
+				require.NotEqual(t, got.Master, got.Promote)
+			}
+		})
+	}
+}
+
 func TestCannotHoldData(t *testing.T) {
 	node := func(name string, ready corev1.ConditionStatus) *corev1.Node {
 		return &corev1.Node{

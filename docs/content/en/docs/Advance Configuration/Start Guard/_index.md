@@ -60,6 +60,18 @@ acts by itself, so that the set does not stay down:
 After a promotion the helper goes on until a majority of the Sentinels names the new master, also when they refuse at
 first or are back only later.
 
+**A pod with data comes back while an empty pod is the master.** The switch is complete when a majority of the Sentinels
+names the new master, or when that has keys of its own.
+
+- Not complete: the pod with the data becomes the master. The empty one steps down first and copies from it. It had no
+  keys, so nothing is lost.
+- Not complete, but a pod loads or copies: the helper waits, because that pod can have data in a moment.
+- Complete: the new master stays with what was written to it, **and the data of the pod that is back is lost**.
+  `EmptyMasterTaken` is given.
+
+The helper looks at all pods directly before each command. Two small windows stay: the time between that look and the
+command, up to about a second, and a failover that a Sentinel runs already.
+
 ## Alarms
 
 | Metric | Event | Meaning |

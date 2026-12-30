@@ -139,6 +139,9 @@ func TestAlarmSurvivesARestartOfTheOperator(t *testing.T) {
 	require.Equal(t, after, live().ResourceVersion, "no write without a change")
 
 	require.Zero(t, look(&redishealer.ParkedSet{Uncopied: map[string]string{backPod: "a"}, MasterHasData: true}))
+	require.Zero(t, look(&redishealer.ParkedSet{NoMaster: true, Silent: []string{otherPod}}))
+	require.Zero(t, look(&redishealer.ParkedSet{NoMaster: true, Promotable: true}), "the silent pod is back and empty")
+	require.Equal(t, 1, look(&redishealer.ParkedSet{Uncopied: map[string]string{backPod: "c"}, MasterHasData: true}))
 	*now = now.Add(10 * time.Minute) // no operator runs: a pod goes silent and another one is promoted
 	taken = &redishealer.ParkedSet{Uncopied: map[string]string{otherPod: "b"}, MasterHasData: true}
 	require.Equal(t, 1, look(taken), "no process saw the silence")

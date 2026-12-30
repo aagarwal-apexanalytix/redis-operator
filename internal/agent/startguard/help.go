@@ -36,6 +36,7 @@ type Helper struct {
 	promoted string
 	led      time.Time
 	repeated time.Time
+	unnamed  time.Time // since when the Sentinels do not name the master that this helper looks after
 }
 
 // NewHelper returns the helper of this pod.
@@ -61,23 +62,34 @@ func (h *Helper) Run(ctx context.Context) {
 	}
 }
 
+// look asks everybody, this pod too. Each command that changes a pod or asks for a failover needs a new one.
+func (h *Helper) look(ctx context.Context) *View {
+	view := h.Set.Look(ctx)
+	if h.Set.Number >= 0 {
+		me := h.Set.askPod(ctx, h.Set.Number)
+		view.Me = &me
+	}
+	return view
+}
+
 // once returns true when the work is done.
 func (h *Helper) once(ctx context.Context) bool {
-	self := h.Set.askPodState(ctx, h.Set.Number)
-	if self == nil {
+	view := h.look(ctx)
+	if !view.Me.Answered {
 		return false // Redis is not up yet, or hangs: the probes deal with that
 	}
-	view := h.Set.Look(ctx)
+	if empty, holder := h.wrongMaster(ctx, view); holder != "" {
+		if err := h.stepBack(ctx, view, empty, holder); err != nil {
+			log.Printf("start guard: %s must become the master instead of %s: %v, trying again", holder, empty, err)
+		}
+		return false
+	}
 	switch {
 	case h.promoted != "":
-		return h.finish(ctx, view, self)
-	case copied(self):
-		return h.settle(ctx)
-	case self.Master:
-		if err := h.announce(ctx, view.Self); err != nil {
-			log.Printf("start guard: this pod is master, %v, trying again", err)
-			return false
-		}
+		return h.finish(ctx, view, h.promoted)
+	case view.Me.Master:
+		return h.finish(ctx, view, view.Self)
+	case view.Me.copied() && !h.emptyChain(ctx, view):
 		return h.settle(ctx)
 	}
 	step := Next(view, h.state())
@@ -88,35 +100,46 @@ func (h *Helper) once(ctx context.Context) bool {
 	return false
 }
 
-func copied(self *redis.DataState) bool { return !self.Master && self.Linked && !self.Busy }
-
 // finish repeats what comes after a promotion until a majority of the Sentinels names the pod: until then the clients
 // do not find it. When the pod is no master any more, the helper starts again with a full wait.
-func (h *Helper) finish(ctx context.Context, view *View, self *redis.DataState) bool {
-	leads, silent := self.Master, false
-	if other := view.peer(h.promoted); other != nil {
-		leads, silent = other.leads(), !other.Answered
-	}
+func (h *Helper) finish(ctx context.Context, view *View, pod string) bool {
+	h.reportUnnamed(view, pod)
+	master := view.pod(pod)
 	switch {
-	case leads:
+	case master.leads():
 		h.led = h.now()
-	case silent && h.now().Sub(h.led) < Limit(h.DownAfter, h.FailoverTimeout):
+	case !master.Answered && h.now().Sub(h.led) < Limit(h.DownAfter, h.FailoverTimeout):
 		return false // that can pass
 	default:
-		log.Printf("start guard: %s is not the master any more, starting again", h.promoted)
-		h.promoted, h.since, h.asked, h.refused = "", h.led, time.Time{}, false
+		log.Printf("start guard: %s is not the master any more, starting again", pod)
+		h.startAgain(h.led)
 		return false
 	}
 	if h.now().Sub(h.repeated) < seenLimit {
 		return false
 	}
 	h.repeated = h.now()
-	announced := h.announce(ctx, h.promoted)
-	if err := errors.Join(announced, h.link(ctx, view.leftOver(self, h.promoted), h.promoted)); err != nil {
-		log.Printf("start guard: %s is promoted, %v, trying again", h.promoted, err)
+	if err := errors.Join(h.announce(ctx, pod), h.linkAll(ctx, pod)); err != nil {
+		log.Printf("start guard: %s is promoted, %v, trying again", pod, err)
 		return false
 	}
-	return (h.promoted == view.Self || copied(self)) && h.settle(ctx)
+	return (pod == view.Self || view.Me.copied()) && h.settle(ctx)
+}
+
+// reportUnnamed is the only alarm for clients that find no master although there is one: the operator sees a master.
+func (h *Helper) reportUnnamed(view *View, pod string) {
+	switch {
+	case view.names(pod):
+		h.unnamed = time.Time{}
+	case h.unnamed.IsZero():
+		h.unnamed = h.now()
+	case h.now().Sub(h.unnamed) >= alarmAfter:
+		h.report("the Sentinels do not name the master " + pod + ", clients that ask them do not find it")
+	}
+}
+
+func (h *Helper) startAgain(since time.Time) {
+	h.promoted, h.since, h.asked, h.refused, h.unnamed = "", since, time.Time{}, false, time.Time{}
 }
 
 func (h *Helper) state() Parked {
@@ -151,8 +174,9 @@ func (h *Helper) act(ctx context.Context, view *View, step Step) error {
 	switch step.Act {
 	case Ask:
 		h.asked = h.now()
-		if err := h.failover(ctx); err != nil {
-			h.refused = true
+		if err := h.failover(ctx, func() error { return h.look(ctx).stillParked() }); err != nil {
+			var stop stopError
+			h.refused = !errors.As(err, &stop)
 			return fmt.Errorf("a Sentinel refuses the failover: %w", err)
 		}
 	case Promote:
@@ -174,53 +198,118 @@ func (h *Helper) promote(ctx context.Context, view *View, pod string) error {
 			log.Printf("start guard: no Sentinel shows the priority of %s yet", pod)
 		}
 	}
-	if !h.Set.Look(ctx).stillFits(pod) {
-		return errors.New("the set changed, not promoting")
+	if !h.look(ctx).stillFits(pod) {
+		return h.giveUp(ctx, pod, errors.New("the set changed, not promoting"))
 	}
+	if err := h.lead(ctx, pod); err != nil {
+		return h.giveUp(ctx, pod, err)
+	}
+	var announced error
+	if view.Majority {
+		announced = h.announce(ctx, pod)
+	}
+	return errors.Join(announced, h.linkAll(ctx, pod)) // also when the Sentinels refuse
+}
+
+func (h *Helper) lead(ctx context.Context, pod string) error {
 	target := h.Set.at(pod)
 	if err := h.Set.Client.Connect(&target).StopReplication(ctx); err != nil {
 		return fmt.Errorf("promote %s: %w", pod, err)
 	}
 	log.Printf("start guard: promoted %s", pod)
 	h.promoted, h.led = pod, h.now()
-	var announced error
-	if view.Majority {
-		announced = h.announce(ctx, pod)
+	return nil
+}
+
+// giveUp takes the normal priority back from an empty pod, else Sentinel can pick it.
+func (h *Helper) giveUp(ctx context.Context, pod string, why error) error {
+	if p := h.look(ctx).pod(pod); p.empty() && !p.Master {
+		return errors.Join(why, h.Server.SetPriority(ctx, h.Set.at(pod), parkedPriority))
 	}
-	return errors.Join(announced, h.link(ctx, view.followers(), pod)) // also when the Sentinels refuse
+	return why
 }
 
 // announce asks for a failover only when the Sentinels name another pod: else it would move the master away.
 func (h *Helper) announce(ctx context.Context, pod string) error {
-	view := h.Set.Look(ctx)
-	if !view.Majority {
-		return errors.New("no majority of the Sentinels answers")
-	}
-	if view.Named == pod {
+	mayAsk := func() error { return h.mayAnnounce(ctx, h.look(ctx), pod) }
+	err := h.failover(ctx, mayAsk)
+	if errors.Is(err, errNamed) {
 		return nil
 	}
-	if named := view.peer(view.Named); named != nil && named.leads() {
-		return fmt.Errorf("the Sentinels name %s and that is a master, not moving it", named.Name)
+	if err != nil && !errors.Is(err, errRuns) {
+		return fmt.Errorf("cannot announce %s: %w", pod, err)
 	}
-	if !view.Failover {
-		if err := h.failover(ctx); err != nil {
-			return fmt.Errorf("a Sentinel refuses to move to %s: %w", pod, err)
-		}
-	}
-	if !h.until(ctx, func() bool { return h.Set.Look(ctx).Named == pod }) {
+	if !h.until(ctx, func() bool { return h.look(ctx).names(pod) }) {
 		return fmt.Errorf("the Sentinels do not name %s yet", pod)
 	}
 	return nil
 }
 
-func (h *Helper) link(ctx context.Context, names []string, master string) error {
+var (
+	errNamed = errors.New("the Sentinels name it already")
+	errRuns  = errors.New("a failover runs")
+)
+
+// mayAnnounce is asked directly before each command to a Sentinel.
+func (h *Helper) mayAnnounce(ctx context.Context, view *View, pod string) error {
+	switch named := view.pod(view.Named); {
+	case !view.Majority:
+		return errors.New("no majority of the Sentinels answers")
+	case view.names(pod):
+		return errNamed
+	case named.leads():
+		return fmt.Errorf("the Sentinels name %s and that is a master, not moving it", named.Name)
+	case view.Failover:
+		return errRuns
+	}
+	return h.dataWins(ctx, view, pod)
+}
+
+// dataWins returns an error when the switch to master is not complete and another pod has data, or can have it in a
+// moment. It is complete when a majority names the master, or when that has keys: then clients wrote to it.
+func (h *Helper) dataWins(ctx context.Context, view *View, master string) error {
+	m := view.pod(master)
+	if !m.leads() {
+		return fmt.Errorf("%s is no master now", master)
+	}
+	if m.Keys > 0 || view.names(master) {
+		return nil
+	}
+	if holder := h.holder(ctx, view, master); holder != "" {
+		return fmt.Errorf("%s has data and %s has none", holder, master)
+	}
+	for _, p := range view.pods() {
+		if p.loads() && (p.Keys > 0 || !h.follows(ctx, &p, master)) {
+			return fmt.Errorf("%s loads or copies and can have data", p.Name)
+		}
+	}
+	return nil
+}
+
+// linkAll makes the other pods replicas of master.
+func (h *Helper) linkAll(ctx context.Context, master string) error {
 	var failed []error
-	for _, name := range names {
-		if name != master {
-			failed = append(failed, h.Server.Follow(ctx, h.Set.at(name), h.Set.Host(master), h.Set.Redis.Port))
+	for _, p := range h.look(ctx).pods() {
+		if p.Name != master && p.Answered {
+			failed = append(failed, h.link(ctx, p.Name, master))
 		}
 	}
 	return errors.Join(failed...)
+}
+
+// link looks again first. It leaves a pod alone that is a master, that has its link, or that has data which master
+// does not have.
+func (h *Helper) link(ctx context.Context, pod, master string) error {
+	view := h.look(ctx)
+	if err := h.dataWins(ctx, view, master); err != nil {
+		return err
+	}
+	p, m := view.pod(pod), view.pod(master)
+	other := func(p *Peer) bool { return p.leads() && p.Name != master }
+	if !p.Answered || p.Busy || view.anyPod(other) || (p.Linked && h.follows(ctx, p, master)) || !m.covers(p) {
+		return nil
+	}
+	return h.Server.Follow(ctx, h.Set.at(pod), h.Set.Host(master), h.Set.Redis.Port)
 }
 
 func (h *Helper) until(ctx context.Context, done func() bool) bool {
@@ -243,9 +332,12 @@ func (h *Helper) prioritySeen(ctx context.Context, pod string) bool {
 }
 
 // failover asks the next Sentinel only when the last one did not start a failover for sure: a second one could move
-// the master away again.
-func (h *Helper) failover(ctx context.Context) error {
+// the master away again. It looks again before each of them.
+func (h *Helper) failover(ctx context.Context, mayAsk func() error) error {
 	return h.eachSentinel(ctx, func(info redis.ConnectionInfo) error {
+		if err := mayAsk(); err != nil {
+			return stopError{err}
+		}
 		err := h.Set.Client.Connect(&info).SentinelFailover(ctx, h.Set.Group)
 		if err != nil && canRun(err) {
 			log.Printf("start guard: a failover runs or can run: %v", err)
@@ -254,6 +346,11 @@ func (h *Helper) failover(ctx context.Context) error {
 		return err
 	})
 }
+
+// stopError keeps the helper from asking the next Sentinel.
+type stopError struct{ error }
+
+func (e stopError) Unwrap() error { return e.error }
 
 // canRun is false when the Sentinel refused or was never reached. INPROG says that a failover runs, and after a lost
 // answer nobody knows.
@@ -265,7 +362,7 @@ func canRun(err error) bool {
 	return !errors.As(err, &network) || network.Op != "dial"
 }
 
-// eachSentinel stops at the first one that has no error.
+// eachSentinel stops at the first one that has no error, or a stopError.
 func (h *Helper) eachSentinel(ctx context.Context, ask func(redis.ConnectionInfo) error) error {
 	hosts, err := h.Set.Resolve(ctx, h.Set.Service)
 	if err != nil {
@@ -275,8 +372,10 @@ func (h *Helper) eachSentinel(ctx context.Context, ask func(redis.ConnectionInfo
 	for _, host := range hosts {
 		info := h.Set.Sentinel
 		info.Host = host
-		if err = ask(info); err == nil {
-			return nil
+		err = ask(info)
+		var stop stopError
+		if err == nil || errors.As(err, &stop) {
+			return err
 		}
 	}
 	return err

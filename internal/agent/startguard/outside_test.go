@@ -33,7 +33,7 @@ func TestLeadEmptySet(t *testing.T) {
 
 	w = &world{pods: map[string]*redis.DataState{"r-0": replica(0), "r-1": replica(0)}, priority: map[string]int{}, named: "r-2"}
 	assert.NoError(t, leadFromOutside(w, "r-2"))
-	assert.Equal(t, []string{"priority r-0", "promote r-0", "failover", "r-1 follows r-0"}, w.log, "the named one does not run")
+	assert.Equal(t, []string{"priority r-0", "promote r-0", "failover"}, w.log, "the named one does not run, and Sentinel links the other")
 
 	w = &world{pods: map[string]*redis.DataState{"r-0": replica(0), "r-1": replica(0), "r-2": replica(5)}, priority: map[string]int{}, named: "r-0"}
 	assert.Error(t, leadFromOutside(w))

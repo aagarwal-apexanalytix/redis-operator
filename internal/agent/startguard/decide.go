@@ -4,9 +4,8 @@
 package startguard
 
 import (
+	"errors"
 	"slices"
-
-	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 )
 
 // Peer is what another pod of the set said.
@@ -19,7 +18,9 @@ type Peer struct {
 	// Busy is a pod that loads its file or takes a full copy: its number of keys means nothing yet.
 	Busy bool
 	// Linked is a replica whose link to its master is up.
-	Linked   bool
+	Linked bool
+	// Upstream is the address that a replica follows.
+	Upstream string
 	Keys     int64
 	Replicas int
 	IDs      []string
@@ -34,6 +35,20 @@ func (p *Peer) leads() bool { return p.Answered && p.Master }
 func (p *Peer) answers() bool { return p.Answered }
 
 func (p *Peer) loads() bool { return p.Answered && p.Busy }
+
+// copied is true for a replica that has its full copy.
+func (p *Peer) copied() bool { return p.Answered && !p.Master && p.Linked && !p.Busy }
+
+// covers is true when a replica loses nothing by a copy of this pod.
+func (p *Peer) covers(replica *Peer) bool {
+	if replica.Keys == 0 {
+		return true
+	}
+	if slices.ContainsFunc(p.IDs, func(id string) bool { return slices.Contains(replica.IDs, id) }) {
+		return p.Keys > 0 && p.Offset >= replica.Offset
+	}
+	return p.Keys >= replica.Keys
+}
 
 // empty is true only for a pod that answered and is settled.
 func (p *Peer) empty() bool { return p.Answered && !p.Busy && p.Keys == 0 }
@@ -52,6 +67,8 @@ type View struct {
 	// Failover is true while a Sentinel says that a failover runs.
 	Failover bool
 	Peers    []Peer
+	// Me is this pod, for the helper.
+	Me *Peer
 }
 
 func (v *View) peer(name string) *Peer {
@@ -66,32 +83,47 @@ func (v *View) any(is func(*Peer) bool) bool {
 	return slices.ContainsFunc(v.Peers, func(p Peer) bool { return is(&p) })
 }
 
-// followers returns the pods that a promoted one gets as its replicas.
-func (v *View) followers() (names []string) {
-	if v.Self != "" {
-		names = append(names, v.Self)
+// pods are all pods of the set, this one too when it was asked.
+func (v *View) pods() []Peer {
+	if v.Me == nil {
+		return v.Peers
 	}
-	for _, peer := range v.Peers {
-		if peer.Answered && !peer.Master {
-			names = append(names, peer.Name)
-		}
-	}
-	return names
+	return append([]Peer{*v.Me}, v.Peers...)
 }
 
-// leftOver returns the pods that still have no master after the promotion. A pod with data is left to the operator,
-// and none is moved while another pod is a master too: it can belong to that one.
-func (v *View) leftOver(self *redis.DataState, promoted string) (names []string) {
-	if v.any(func(p *Peer) bool { return p.leads() && p.Name != promoted }) {
-		return nil
-	}
-	me := Peer{Name: v.Self, Answered: true, Master: self.Master, Busy: self.Busy, Linked: self.Linked, Keys: self.Keys}
-	for _, peer := range append([]Peer{me}, v.Peers...) {
-		if peer.empty() && !peer.Master && !peer.Linked {
-			names = append(names, peer.Name)
+func (v *View) anyPod(is func(*Peer) bool) bool {
+	return slices.ContainsFunc(v.pods(), func(p Peer) bool { return is(&p) })
+}
+
+// pod returns a silent pod for a name that is not in the set.
+func (v *View) pod(name string) *Peer {
+	for _, p := range v.pods() {
+		if p.Name == name {
+			return &p
 		}
 	}
-	return names
+	return &Peer{Name: name}
+}
+
+// names is true when a majority of the Sentinels names the pod.
+func (v *View) names(pod string) bool { return v.Majority && v.Named == pod }
+
+// stillParked is asked before a Sentinel is asked for a failover of a set without a master.
+func (v *View) stillParked() error {
+	if v.Failover {
+		return errRuns
+	}
+	if v.anyPod((*Peer).leads) {
+		return errors.New("the set has a master now")
+	}
+	return nil
+}
+
+// canLead is true for a pod with data when no other one is a master.
+func (v *View) canLead(pod string) bool {
+	p := v.pod(pod)
+	other := func(p *Peer) bool { return p.leads() && p.Name != pod }
+	return !v.Failover && p.hasData() && !p.Busy && !v.anyPod(other)
 }
 
 func (v *View) allEmpty() bool {
@@ -179,8 +211,9 @@ func (v *View) parkAt() string {
 // compared only between pods with a common history, else the number of keys decides, then the lower number.
 func (v *View) mostData() *Peer {
 	var best *Peer
-	for i := range v.Peers {
-		p := &v.Peers[i]
+	pods := v.pods()
+	for i := range pods {
+		p := &pods[i]
 		if p.hasData() && !p.Busy && (best == nil || p.moreThan(best)) {
 			best = p
 		}

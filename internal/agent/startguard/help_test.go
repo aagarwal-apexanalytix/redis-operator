@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -20,6 +21,34 @@ type world struct {
 	answer     error // what the Sentinels say to a failover, nil when they do it
 	log        []string
 	then       map[time.Duration]func() // what happens at a time after the start
+	after      func(command string)     // what happens after each command, a panic stops the helper
+	unseen     string                   // a pod that the Sentinels cannot choose yet
+	failover   bool                     // a Sentinel runs one
+}
+
+func (w *world) did(command string) {
+	w.log = append(w.log, command)
+	if w.after != nil {
+		w.after(command)
+	}
+}
+
+func (w *world) follow(pod, master string) {
+	p, m := w.pods[pod], w.pods[master]
+	p.Master, p.Linked, p.Upstream = false, false, master+"."+domain
+	if m.Master || m.Linked { // else Redis answers NOMASTERLINK
+		p.Linked, p.Keys = true, m.Keys
+	}
+}
+
+func (w *world) lead(pod string) {
+	p := w.pods[pod]
+	p.Master, p.Linked, p.Upstream = true, false, ""
+	for name, other := range w.pods {
+		if other.Upstream == pod+"."+domain {
+			w.follow(name, pod)
+		}
+	}
 }
 
 // refusal is an answer of a Sentinel, not a lost connection.
@@ -49,40 +78,67 @@ func (s worldServer) DataState(context.Context) (redis.DataState, error) {
 }
 
 func (s worldServer) SentinelMaster(context.Context, string) (map[string]string, error) {
-	return says(s.w.named + "." + domain), nil
+	fields := says(s.w.named + "." + domain)
+	if s.w.failover {
+		fields["flags"] = "master,failover_in_progress"
+	}
+	return fields, nil
 }
 
 func (s worldServer) StopReplication(context.Context) error {
-	s.w.log = append(s.w.log, "promote "+podOf(s.host))
-	s.w.pods[podOf(s.host)].Master = true
+	s.w.lead(podOf(s.host))
+	s.w.did("promote " + podOf(s.host))
 	return nil
 }
 
-// SentinelFailover moves to the master that the helper made, else to the replica with the best priority and data.
+func (w *world) choice() (best string) {
+	for _, name := range names {
+		if w.pods[name] == nil || w.priority[name] == 0 || slices.Contains([]string{w.named, w.unseen}, name) {
+			continue
+		}
+		if best == "" || w.better(name, best) {
+			best = name
+		}
+	}
+	return best
+}
+
+func (w *world) better(a, b string) bool {
+	if w.priority[a] != w.priority[b] {
+		return w.priority[a] < w.priority[b]
+	}
+	return w.pods[a].Offset > w.pods[b].Offset
+}
+
+// SentinelFailover chooses like Sentinel: the lowest priority but never 0, then the highest offset. All others follow.
 func (s worldServer) SentinelFailover(context.Context, string) error {
-	s.w.log = append(s.w.log, "failover")
+	s.w.did("failover")
 	if s.w.answer != nil {
 		return s.w.answer
 	}
-	for _, name := range names {
-		if pod := s.w.pods[name]; pod != nil && s.w.priority[name] > 0 && name != s.w.named {
-			pod.Master, s.w.named = true, name
-			return nil
+	best := s.w.choice()
+	if best == "" {
+		return refusal("NOGOODSLAVE")
+	}
+	s.w.named = best
+	s.w.lead(best)
+	for name := range s.w.pods {
+		if name != best && name != s.w.unseen {
+			s.w.follow(name, best)
 		}
 	}
-	return refusal("NOGOODSLAVE")
+	return nil
 }
 
 func (w *world) SetPriority(_ context.Context, to redis.ConnectionInfo, priority int) error {
-	w.log = append(w.log, "priority "+podOf(to.Host))
 	w.priority[podOf(to.Host)] = priority
+	w.did("priority " + podOf(to.Host))
 	return nil
 }
 
 func (w *world) Follow(_ context.Context, to redis.ConnectionInfo, host, _ string) error {
-	w.log = append(w.log, podOf(to.Host)+" follows "+podOf(host))
-	pod := w.pods[podOf(to.Host)]
-	pod.Master, pod.Linked, pod.Keys = false, true, w.pods[podOf(host)].Keys
+	w.follow(podOf(to.Host), podOf(host))
+	w.did(podOf(to.Host) + " follows " + podOf(host))
 	return nil
 }
 
@@ -95,12 +151,10 @@ func (w *world) SeenPriority(_ context.Context, _ redis.ConnectionInfo, _ string
 	return 0, errors.New("unknown")
 }
 
-// help runs the helper of r-0 for at most the given time and returns when it was done, 0 when it was not.
-func help(w *world, most time.Duration) time.Duration {
+func helperOf(w *world, number int) (*Helper, *clock) {
 	c := newClock()
-	begin := c.now()
 	set := setFor(fakeNet{})
-	set.Client = w
+	set.Client, set.Number = w, number
 	set.Resolve = func(_ context.Context, host string) ([]string, error) {
 		if host == "sentinels" && !w.noSentinel {
 			return []string{"s-0", "s-1", "s-2"}, nil
@@ -108,12 +162,21 @@ func help(w *world, most time.Duration) time.Duration {
 		return nil, errors.New("unknown")
 	}
 	h := NewHelper(set, 5*time.Second, 30*time.Second)
-	h.Server, h.now, h.sleep, h.since = w, c.now, c.sleep, begin
+	h.Server, h.now, h.sleep, h.since = w, c.now, c.sleep, c.now()
+	return h, c
+}
+
+// help runs the helper of r-0 for at most the given time and returns when it was done, 0 when it was not.
+func help(w *world, most time.Duration) time.Duration { return helpAs(w, 0, most) }
+
+func helpAs(w *world, number int, most time.Duration) time.Duration {
+	h, c := helperOf(w, number)
+	begin := c.now()
 	for c.since(begin) <= most {
 		for at, change := range w.then {
 			if c.since(begin) >= at {
-				change()
 				delete(w.then, at)
+				change()
 			}
 		}
 		if h.once(context.Background()) {
@@ -138,7 +201,7 @@ func TestHelperKeepsTheData(t *testing.T) {
 		priority: map[string]int{"r-1": normalPriority}, named: "r-0",
 	}
 	help(w, 3*time.Minute)
-	assert.Equal(t, []string{"failover"}, w.log, "Sentinel has a pod with data to choose, nothing else is needed")
+	assert.Equal(t, []string{"failover", "priority r-0"}, w.log, "Sentinel has a pod with data to choose, nothing else is needed")
 	assert.Equal(t, "r-1", w.named)
 }
 
@@ -201,19 +264,7 @@ func TestHelperStartsAgainWhenThePromotedPodIsGone(t *testing.T) {
 		assert.Equal(t, "r-2 follows r-1", w.log[len(w.log)-1], "a full wait again")
 	}
 	help(w, 6*time.Minute)
-	assert.Contains(t, w.log, "promote r-2", "it has the copy, and the set does not stay down")
-}
-
-func TestLeftOver(t *testing.T) {
-	view := &View{Self: "r-0", Peers: []Peer{
-		{Name: "r-1", Answered: true, Master: true, Keys: 1},
-		{Name: "r-2", Answered: true},
-		{Name: "r-3", Answered: true, Keys: 5},
-		{Name: "r-4", Answered: true, Linked: true},
-		{Name: "r-5"},
-	}}
-	assert.Equal(t, []string{"r-0", "r-2"}, view.leftOver(replica(0), "r-1"), "never a pod with data or one that has its link")
-	assert.Empty(t, view.leftOver(&redis.DataState{Master: true}, "r-0"), "r-1 is a master too")
+	assert.Contains(t, w.log, "promote r-0", "it has the copy too, and the set does not stay down")
 }
 
 func TestOnlyOneSentinelIsAskedForAFailover(t *testing.T) {
@@ -234,7 +285,7 @@ func TestOnlyOneSentinelIsAskedForAFailover(t *testing.T) {
 			set := setFor(fakeNet{})
 			set.Client = w
 			set.Resolve = func(context.Context, string) ([]string, error) { return []string{"s-0", "s-1", "s-2"}, nil }
-			assert.Equal(t, tt.fails, NewHelper(set, 0, 0).failover(context.Background()) != nil)
+			assert.Equal(t, tt.fails, NewHelper(set, 0, 0).failover(context.Background(), func() error { return nil }) != nil)
 			assert.Len(t, w.log, tt.asked)
 		})
 	}
@@ -245,6 +296,9 @@ func TestHelperNeverMovesAWorkingMaster(t *testing.T) {
 		pods:     map[string]*redis.DataState{"r-0": {Master: true}, "r-1": {Master: true, Keys: 7}, "r-2": replica(7)},
 		priority: map[string]int{"r-0": normalPriority}, named: "r-1",
 	}
-	assert.Zero(t, help(w, 3*time.Minute))
-	assert.Empty(t, w.log)
+	help(w, 3*time.Minute)
+	assert.NotContains(t, w.log, "failover")
+	assert.Contains(t, w.log, "r-0 follows r-1", "the empty one steps down")
+	assert.Equal(t, int64(7), w.pods["r-1"].Keys)
+	assert.True(t, w.pods["r-1"].Master)
 }
