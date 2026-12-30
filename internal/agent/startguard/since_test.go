@@ -18,11 +18,9 @@ func slowCopy(keysOfOther int64) *world {
 
 func TestWaitCountsFromTheLossOfTheMaster(t *testing.T) {
 	w := slowCopy(0)
-	w.then = map[time.Duration]func(){
-		5 * time.Minute:                        func() { delete(w.pods, "r-2") },
-		5*time.Minute + limit - 10*time.Second: func() { assert.Empty(t, w.masters(), "%v", w.log) },
-	}
-	help(w, 5*time.Minute+limit+10*time.Second)
+	w.then = map[time.Duration]func(){5 * time.Minute: func() { delete(w.pods, "r-2") }}
+	done := help(w, 5*time.Minute+limit+30*time.Second)
+	assert.GreaterOrEqual(t, done, 5*time.Minute+limit-5*time.Second, "%v", w.log)
 	assert.Equal(t, []string{"r-0"}, w.masters(), "the set does not stay down")
 }
 
@@ -80,13 +78,14 @@ func TestTenMinutesAloneCountFromTheLastAnswer(t *testing.T) {
 func TestWaitCountsFromTheLossOfAnotherMaster(t *testing.T) {
 	w := &world{
 		pods:     map[string]*redis.DataState{"r-0": replica(0), "r-1": replica(7), "r-2": replica(0)},
-		priority: map[string]int{}, named: "r-0", noSentinel: true,
+		priority: map[string]int{}, named: "r-0", answer: refusal("NOGOODSLAVE No suitable replica to promote"),
 	}
 	master := &redis.DataState{Master: true, Keys: 7}
 	w.then = map[time.Duration]func(){
 		3 * time.Minute: func() {
 			assert.Equal(t, []string{"r-1"}, w.masters())
 			w.pods, w.log = map[string]*redis.DataState{"r-0": replica(0), "r-2": master}, nil
+			w.named = "r-2"
 		},
 		4*time.Minute + 50*time.Second: func() { delete(w.pods, "r-2") },
 		5*time.Minute + 10*time.Second: func() { w.pods["r-2"] = master },
