@@ -35,6 +35,7 @@ type Helper struct {
 	// promoted is the pod that this helper made the master, led when it was last seen as one.
 	promoted string
 	led      time.Time
+	repeated time.Time
 }
 
 // NewHelper returns the helper of this pod.
@@ -106,6 +107,10 @@ func (h *Helper) finish(ctx context.Context, view *View, self *redis.DataState) 
 		h.promoted, h.since, h.asked, h.refused = "", h.led, time.Time{}, false
 		return false
 	}
+	if h.now().Sub(h.repeated) < seenLimit {
+		return false
+	}
+	h.repeated = h.now()
 	announced := h.announce(ctx, h.promoted)
 	if err := errors.Join(announced, h.link(ctx, view.leftOver(self, h.promoted), h.promoted)); err != nil {
 		log.Printf("start guard: %s is promoted, %v, trying again", h.promoted, err)

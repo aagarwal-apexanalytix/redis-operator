@@ -25,7 +25,7 @@ func CMD() *cobra.Command {
 	guard.AddCommand(
 		&cobra.Command{Use: "install PATH", Args: cobra.ExactArgs(1), RunE: func(_ *cobra.Command, args []string) error { return install(args[0]) }},
 		&cobra.Command{Use: "run CONFIG SERVER [ARG...]", Args: cobra.MinimumNArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
-			return run(cmd.Context(), args[0], args[1:])
+			return run(cmd.Context(), startguard.Prepare, args[0], args[1:])
 		}},
 		&cobra.Command{Use: "help-out", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error { return helpOut(cmd.Context()) }},
 	)
@@ -53,13 +53,15 @@ func install(path string) error {
 	return to.Close()
 }
 
+type prepareFunc func(ctx context.Context, conf, dataDir string) (startguard.Start, error)
+
 // run replaces itself with Redis, so that Redis is the first process and gets the signals itself. Whatever goes
 // wrong before that, Redis starts.
-func run(ctx context.Context, conf string, server []string) error {
+func run(ctx context.Context, prepare prepareFunc, conf string, server []string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	start, err := startguard.Prepare(ctx, conf, util.CoalesceEnv1("DATA_DIR", "/data"))
+	start, err := prepare(ctx, conf, util.CoalesceEnv1("DATA_DIR", "/data"))
 	switch {
 	case err != nil:
 		log.Printf("start guard: %v, Redis starts as without the guard", err)

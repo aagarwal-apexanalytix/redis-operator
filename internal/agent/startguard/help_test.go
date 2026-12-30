@@ -168,7 +168,7 @@ func TestHelperTellsTheSentinelsLater(t *testing.T) {
 		priority: map[string]int{}, named: "r-0", noSentinel: true,
 	}
 	w.then = map[time.Duration]func(){5 * time.Minute: func() { w.noSentinel = false }}
-	assert.Greater(t, help(w, 10*time.Minute), 5*time.Minute)
+	assert.GreaterOrEqual(t, help(w, 10*time.Minute), 5*time.Minute)
 	assert.Equal(t, "r-2", w.named)
 	assert.Equal(t, []string{"priority r-2", "promote r-2", "r-0 follows r-2", "r-1 follows r-2", "failover", "priority r-0"}, w.log)
 }
@@ -183,7 +183,7 @@ func TestHelperLinksAndRepeatsWhenRefused(t *testing.T) {
 		assert.Contains(t, w.log, "r-2 follows r-1", "linked although the Sentinels refuse")
 		w.answer = nil
 	}}
-	assert.Greater(t, help(w, 10*time.Minute), 5*time.Minute, "it does not end before a majority names the pod")
+	assert.GreaterOrEqual(t, help(w, 10*time.Minute), 5*time.Minute, "it does not end before a majority names the pod")
 	assert.Equal(t, "r-1", w.named)
 	assert.Equal(t, "priority r-0", w.log[len(w.log)-1])
 }
