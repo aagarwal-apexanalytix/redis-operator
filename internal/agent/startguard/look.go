@@ -77,15 +77,42 @@ func (s *Set) Look(ctx context.Context) *View {
 func (s *Set) askPod(ctx context.Context, number int) Peer {
 	name := s.pod(number)
 	peer := Peer{Name: name, Number: number}
-	info := s.Redis
-	info.Host = s.Host(name)
-	state, err := s.Client.Connect(&info).DataState(ctx)
-	if err != nil {
+	state := s.askPodState(ctx, number)
+	if state == nil {
 		return peer // silent, or it refuses the login: unknown, never empty
 	}
 	peer.Answered, peer.Master, peer.Busy, peer.Keys = true, state.Master, state.Busy, state.Keys
 	peer.Replicas, peer.IDs, peer.Offset = len(state.Attached), state.IDs, state.Offset
 	return peer
+}
+
+// at returns how to reach a pod of the set.
+func (s *Set) at(pod string) redis.ConnectionInfo {
+	info := s.Redis
+	info.Host = s.Host(pod)
+	return info
+}
+
+// askPodState returns nil when the pod does not answer.
+func (s *Set) askPodState(ctx context.Context, number int) *redis.DataState {
+	ctx, cancel := context.WithTimeout(ctx, askLimit)
+	defer cancel()
+	info := s.at(s.pod(number))
+	state, err := s.Client.Connect(&info).DataState(ctx)
+	if err != nil {
+		return nil
+	}
+	return &state
+}
+
+// isPod reports whether an address that a Sentinel gives belongs to the pod.
+func (s *Set) isPod(ctx context.Context, pod, host string) bool {
+	host = redis.NormalizeHost(host)
+	if host == redis.NormalizeHost(s.Host(pod)) {
+		return true
+	}
+	addresses, _ := s.Resolve(ctx, s.Host(pod))
+	return slices.ContainsFunc(addresses, func(ip string) bool { return redis.NormalizeHost(ip) == host })
 }
 
 func (s *Set) askSentinels(ctx context.Context) []vote {

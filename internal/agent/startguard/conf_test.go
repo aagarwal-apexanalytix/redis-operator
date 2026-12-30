@@ -19,7 +19,7 @@ func TestConfigure(t *testing.T) {
 		want string
 	}{
 		{"master: the line that Sentinel saved is gone", Lead, kept + "replica-priority 100\n"},
-		{"replica", Follow, kept + "replica-priority 100\nreplicaof r-1.svc 6379\n"},
+		{"replica", Follow, kept + "replica-priority 0\nreplicaof r-1.svc 6379\n"},
 		{"parked", Park, kept + "replica-priority 0\nreplicaof r-1.svc 6379\n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

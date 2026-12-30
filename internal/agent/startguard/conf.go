@@ -35,9 +35,11 @@ func Configure(conf []byte, start Start, host, port string) ([]byte, error) {
 	if err := lines.Err(); err != nil {
 		return nil, fmt.Errorf("read the configuration: %w", err)
 	}
-	priority := normalPriority
-	if start.Way == Park {
-		priority = parkedPriority
+	// A replica without data gets the normal priority from its helper after the first full copy. Until then Sentinel
+	// would accept it, also when it never had a link.
+	priority := parkedPriority
+	if start.Way == Lead {
+		priority = normalPriority
 	}
 	fmt.Fprintf(&out, "replica-priority %d\n", priority)
 	if start.Way == Follow || start.Way == Park {
