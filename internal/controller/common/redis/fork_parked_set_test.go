@@ -35,12 +35,14 @@ func TestJudgeParked(t *testing.T) {
 		{"one has data", append([]PodState{seen("r-2", redisservice.DataState{Keys: 5})}, two...), never, ParkedSet{NoMaster: true}},
 		{
 			"an empty pod was promoted while one is silent",
-			[]PodState{seen("r-0", redisservice.DataState{Master: true, IDs: []string{"a", "b"}, SecondOffset: 1}), away("r-1")}, never,
+			[]PodState{seen("r-0", redisservice.DataState{Master: true, IDs: []string{"a", "b"}, SecondOffset: 1}), away("r-1")},
+			never,
 			ParkedSet{Taken: "r-0", Silent: []string{"r-1"}},
 		},
 		{
 			"a normal promotion of an empty set",
-			[]PodState{seen("r-0", redisservice.DataState{Master: true, IDs: []string{"a", "b"}, SecondOffset: 90}), away("r-1")}, never,
+			[]PodState{seen("r-0", redisservice.DataState{Master: true, IDs: []string{"a", "b"}, SecondOffset: 90}), away("r-1")},
+			never,
 			ParkedSet{Silent: []string{"r-1"}},
 		},
 		{"the priority was left behind", []PodState{seen("r-0", redisservice.DataState{Keys: 5, Linked: true, Unpicked: true})}, never, ParkedSet{NoMaster: true, Unpicked: []string{"r-0"}}},

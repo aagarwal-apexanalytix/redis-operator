@@ -55,35 +55,29 @@ func (h *healer) LookAtParkedSet(ctx context.Context, rr *rrvb2.RedisReplication
 }
 
 func judgeParked(states []PodState, size int, out func(*corev1.Pod) bool) *ParkedSet {
-	set := &ParkedSet{NoMaster: true}
-	empty, masters := 0, 0
-	var taken []string
-	for i := range states {
-		state := &states[i]
-		name := state.Pod.Name
-		switch {
-		case !state.Read && !state.Busy && out(&state.Pod):
-			set.Out = append(set.Out, name)
-		case !state.Read:
-			set.Silent = append(set.Silent, name)
-		case state.Master:
-			set.NoMaster = false
-			masters++
-			if state.neverCopied() {
-				taken = append(taken, name)
-			}
-		case state.Keys == 0:
-			empty++
-		}
-		if state.Read && state.Linked && state.Unpicked {
-			set.Unpicked = append(set.Unpicked, name)
-		}
-	}
-	if len(taken) > 0 && (len(set.Silent) > 0 || masters > 1) {
+	var set ParkedSet
+	masters := named(states, func(state *PodState) bool { return state.Read && state.Master })
+	empty := named(states, func(state *PodState) bool { return state.Read && !state.Master && state.Keys == 0 })
+	taken := named(states, func(state *PodState) bool { return state.Read && state.Master && state.neverCopied() })
+	set.Unpicked = named(states, func(state *PodState) bool { return state.Read && state.Linked && state.Unpicked })
+	set.Out = named(states, func(state *PodState) bool { return !state.Read && !state.Busy && out(&state.Pod) })
+	set.Silent = named(states, func(state *PodState) bool { return !state.Read && !slices.Contains(set.Out, state.Pod.Name) })
+	if len(taken) > 0 && (len(set.Silent) > 0 || len(masters) > 1) {
 		set.Taken = taken[0]
 	}
-	set.Promotable = set.NoMaster && empty > 0 && empty+len(set.Out) >= size
-	return set
+	set.NoMaster = len(masters) == 0
+	set.Promotable = set.NoMaster && len(empty) > 0 && len(empty)+len(set.Out) >= size
+	return &set
+}
+
+// named returns the names of the pods for which is holds.
+func named(states []PodState, is func(*PodState) bool) (names []string) {
+	for i := range states {
+		if is(&states[i]) {
+			names = append(names, states[i].Pod.Name)
+		}
+	}
+	return names
 }
 
 // neverCopied is true for a parked pod that was promoted without any data: a normal promotion has two replication

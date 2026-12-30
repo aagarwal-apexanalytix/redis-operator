@@ -288,7 +288,7 @@ func preserveImmutableStatefulSetFields(ctx context.Context, stored, desired *ap
 	}
 }
 
-func reconcileVolumeClaimTemplates(ctx context.Context, cl kubernetes.Interface, stored, desired *appsv1.StatefulSet, recreate bool) (bool, error) {
+func reconcileVolumeClaimTemplates(ctx context.Context, cl kubernetes.Interface, stored, desired *appsv1.StatefulSet, recreate bool) (bool, error) { //nolint:cyclop // older function, not part of this change
 	if !hasVolumeClaimTemplates(desired, stored) {
 		if !recreate && len(desired.Spec.VolumeClaimTemplates) < len(stored.Spec.VolumeClaimTemplates) {
 			preserveDroppedVolumeClaimTemplates(ctx, stored, desired)

@@ -30,6 +30,14 @@ type parkedRecord struct {
 	unpicked          time.Time // since when a pod with a copy has priority 0
 }
 
+// settleMaster (FORK) comes before the links are repaired: a set gets a master that may be one.
+func (r *Reconciler) settleMaster(ctx context.Context, instance *rrvb2.RedisReplication, round *replicationRound) (ctrl.Result, error) {
+	if result, err := r.leadParkedSet(ctx, instance, round); err != nil || result.Requeue {
+		return result, err
+	}
+	return r.replaceEmptyMaster(ctx, instance, round)
+}
+
 // leadParkedSet (FORK) looks after a set whose pods start through the guard: it gives the alarms, makes one pod the
 // master when all are proven empty, and puts a priority back that a helper left behind.
 func (r *Reconciler) leadParkedSet(ctx context.Context, instance *rrvb2.RedisReplication, round *replicationRound) (ctrl.Result, error) {

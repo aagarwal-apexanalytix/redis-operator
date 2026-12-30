@@ -123,10 +123,7 @@ func (r *Reconciler) reconcileReplication(ctx context.Context, instance *rrvb2.R
 	round := replicationRound{observation: obs, recheck: func(readReplicas bool) (*redishealer.SentinelObservation, error) {
 		return r.observeSentinels(ctx, instance, readReplicas)
 	}}
-	if result, err := r.leadParkedSet(ctx, instance, &round); err != nil || result.Requeue {
-		return result, err
-	}
-	if result, err := r.replaceEmptyMaster(ctx, instance, &round); err != nil || result.Requeue {
+	if result, err := r.settleMaster(ctx, instance, &round); err != nil || result.Requeue {
 		return result, err
 	}
 	result, err := r.reconcileRedisLinks(ctx, instance, &round)
