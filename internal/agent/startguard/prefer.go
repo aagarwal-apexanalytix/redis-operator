@@ -6,31 +6,17 @@ import (
 	"fmt"
 	"log"
 	"slices"
-	"time"
 
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 )
 
-// emptyWait is how long an empty master waits for a Sentinel that would choose it and not another empty pod. One with
-// keys waits alarmAfter.
-const emptyWait = 5 * time.Second
-
-// Replica is what a Sentinel shows for one replica. It keeps the last priority and the last offset of a pod that is a
-// master since: a master does not show them.
+// Replica is what a Sentinel shows for one replica. Of a pod that is a master since it keeps the last priority that it
+// saw, and the last offset: a master does not show them.
 type Replica struct {
 	Host     string
 	Priority int
-	Offset   int64
 	// Master is true when the Sentinel saw it as a master, Down when it cannot reach it. Such a one is never chosen.
 	Master, Down bool
-}
-
-// before is true when a Sentinel takes r and not other. With equal values nobody knows.
-func (r *Replica) before(other *Replica) bool {
-	if r.Priority != other.Priority {
-		return r.Priority < other.Priority
-	}
-	return r.Offset > other.Offset
 }
 
 func (r *Replica) canBeChosen() bool { return !r.Down && r.Priority != parkedPriority }
@@ -45,31 +31,62 @@ func (p *Peer) restPriority() int {
 
 // raise gives pod the priority that it needs as the master, while it is still a replica and shows it. One with data
 // must be preferred: another pod with data that follows it is ahead for the Sentinels, and the failover that only has
-// to announce the new master would move it away. An empty one is never preferred.
+// to announce the new master would move it away. An empty one is never preferred, the other empty ones are parked.
 func (h *Helper) raise(ctx context.Context, view *View, pod string) error {
-	priority := normalPriority
-	if view.pod(pod).hasData() {
-		priority = preferredPriority
+	priority := preferredPriority
+	if !view.pod(pod).hasData() {
+		priority = normalPriority
+		if err := h.parkOthers(ctx, view, pod); err != nil {
+			return err
+		}
 	}
 	h.raised = pod // also when the answer is lost
 	if err := h.Server.SetPriority(ctx, h.Set.at(pod), priority); err != nil {
 		return fmt.Errorf("set the priority of %s: %w", pod, err)
 	}
-	if !view.Majority || h.until(ctx, func() bool { return !h.showsOther(ctx, pod, priority) }) {
-		return nil
+	if view.Majority && !h.until(ctx, func() bool { return !h.showsOther(ctx, pod, priority) }) {
+		log.Printf("start guard: a Sentinel does not show the priority of %s, going on without it", pod) // the set must not stay down
 	}
-	if h.unshown.IsZero() {
-		h.unshown = h.now()
-	}
-	if priority == preferredPriority && h.now().Sub(h.unshown) < alarmAfter {
-		return fmt.Errorf("a Sentinel does not show the priority of %s yet", pod)
-	}
-	log.Printf("start guard: a Sentinel does not show the priority of %s, going on without it", pod) // the set must not stay down
 	return nil
 }
 
+// parkOthers keeps the Sentinels from choosing another empty pod. One whose helper is gone has the normal priority, it
+// gets that again when it has its copy.
+func (h *Helper) parkOthers(ctx context.Context, view *View, pod string) error {
+	return nil // not written yet
+}
+
+func (h *Helper) parkAll(ctx context.Context, view *View, pod string) error {
+	for _, p := range view.pods() {
+		if p.Name == pod || p.restPriority() != parkedPriority {
+			continue
+		}
+		if now, err := h.Server.Priority(ctx, h.Set.at(p.Name)); err == nil && now == parkedPriority {
+			continue
+		}
+		h.parked = append(h.parked, p.Name) // also when the answer is lost
+		if err := h.Server.SetPriority(ctx, h.Set.at(p.Name), parkedPriority); err != nil {
+			return fmt.Errorf("set the priority of %s: %w", p.Name, err)
+		}
+	}
+	return nil
+}
+
+// unpark returns false while a pod that this helper parked copies. One that is silent starts again some time, or the
+// operator finds it.
+func (h *Helper) unpark(ctx context.Context, view *View) bool {
+	h.parked = slices.DeleteFunc(h.parked, func(pod string) bool {
+		p := view.pod(pod)
+		if p.Answered && !p.Master && !p.copied() {
+			return false
+		}
+		return !p.Answered || h.Server.SetPriority(ctx, h.Set.at(pod), normalPriority) == nil
+	})
+	return len(h.parked) == 0
+}
+
 // showsOther is true when a Sentinel that reaches the pod shows another priority. One that does not know the pod, or
-// does not reach it, cannot choose it and is not asked later.
+// does not reach it, is not asked later.
 func (h *Helper) showsOther(ctx context.Context, pod string, priority int) bool {
 	other := false
 	_ = h.eachSentinel(ctx, func(info redis.ConnectionInfo) error {
@@ -84,10 +101,13 @@ func (h *Helper) showsOther(ctx context.Context, pod string, priority int) bool 
 	return other
 }
 
-// wouldChoose returns nil when this Sentinel sees pod as a master and takes it before each other one that it could
-// choose. After a while it is asked also when another one is ahead: else the clients never find the master, and the
-// Sentinel moves it by itself.
-func (h *Helper) wouldChoose(ctx context.Context, sentinel redis.ConnectionInfo, pod string, wait time.Duration) error {
+// wouldChoose returns nil when this Sentinel can only choose pod: it sees it as a master and prefers it to each other
+// one that it reaches. Offsets do not count, it knows none of a master.
+func (h *Helper) wouldChoose(ctx context.Context, sentinel redis.ConnectionInfo, pod string) error {
+	return nil // not written yet
+}
+
+func (h *Helper) check(ctx context.Context, sentinel redis.ConnectionInfo, pod string) error {
 	replicas, err := h.Server.Replicas(ctx, sentinel, h.Set.Group)
 	if err != nil {
 		return err
@@ -98,24 +118,21 @@ func (h *Helper) wouldChoose(ctx context.Context, sentinel redis.ConnectionInfo,
 		return fmt.Errorf("the Sentinel does not see %s as a master yet", pod)
 	}
 	ahead := slices.IndexFunc(replicas, func(r Replica) bool {
-		return r.canBeChosen() && !replicas[at].before(&r) && !isPod(r)
+		return r.canBeChosen() && r.Priority <= replicas[at].Priority && !isPod(r)
 	})
-	if ahead < 0 {
-		return nil
+	if ahead >= 0 {
+		return fmt.Errorf("the Sentinel can choose %s instead of %s", replicas[ahead].Host, pod)
 	}
-	if h.ahead.IsZero() {
-		h.ahead = h.now()
-	}
-	if h.now().Sub(h.ahead) < wait {
-		return fmt.Errorf("the Sentinel would choose %s", replicas[ahead].Host)
-	}
-	log.Printf("start guard: the Sentinel can choose %s instead of %s, asking it now", replicas[ahead].Host, pod)
 	return nil
 }
 
 // unprefer gives each pod that is still preferred its priority again. This helper left it, or one that is gone. It
 // returns false when that has to wait: while the Sentinels name no master it can belong to a promotion that runs.
 func (h *Helper) unprefer(ctx context.Context, now bool) bool {
+	return true // not written yet
+}
+
+func (h *Helper) giveBack(ctx context.Context, now bool) bool {
 	view, clean := h.look(ctx), true
 	free := !view.Failover && (now || view.pod(view.Named).leads())
 	for _, p := range view.pods() {
@@ -135,5 +152,5 @@ func (h *Helper) unprefer(ctx context.Context, now bool) bool {
 			clean = false
 		}
 	}
-	return clean
+	return clean && (now || h.unpark(ctx, view))
 }

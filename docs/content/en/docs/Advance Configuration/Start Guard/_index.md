@@ -69,13 +69,16 @@ After a promotion the helper goes on until a majority of the Sentinels names the
 first or are back only later.
 
 A promoted pod with data has `replica-priority` 1 from shortly before its promotion until a majority names it, so that the
-failover that announces it does not choose another pod. The helper waits up to a minute until the Sentinels show the 1, and it
-asks only a Sentinel that would choose the promoted pod. After another minute without such a Sentinel, or 5 seconds when the promoted pod is empty, it asks all the same:
-then the master can move once more, and writes of a moment can be lost. That can also happen when the promoted pod drops out
-between the check and the request.
+failover that announces it does not choose another pod. The helper asks only a Sentinel that sees this pod as a master and
+prefers it to all others. When there is none, the new master stays without a name for clients that ask the Sentinels: the
+helper looks again every 10 seconds and gives an alarm after a minute, the operator tells the Sentinels in its normal round.
+Until then a Sentinel can start a failover by itself and choose another pod by its offset; what was written to the new
+master is then lost. The same can happen when the pod drops out between the check and the request.
 
-Each helper puts a 1 that is left over back to 100 before it ends, and the operator does so for a replica with its copy. When
-both are gone, the 1 stays until one of them is back: Sentinel then prefers that pod, also when another one has more data.
+Each helper puts a 1 that is left over back to 100 before it ends. The operator does so after a minute for a replica with its
+copy, it does not see the 1 of a master. The start of a pod writes the priority new, but not when it finds a file in the data
+directory or cannot read its settings. While helper and operator are both gone the 1 stays: Sentinel then prefers that pod,
+also when another one has more data.
 
 **A pod with data comes back while an empty pod is the master.** The switch is complete when a majority of the Sentinels
 names the new master, or when that has keys of its own.

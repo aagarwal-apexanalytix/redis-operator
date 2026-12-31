@@ -81,11 +81,7 @@ func (h *Helper) stepBack(ctx context.Context, view *View, empty, holder string)
 	} else if err := h.lead(ctx, holder); err != nil { // a failover could pick the empty one: the Sentinels know its old priority
 		return err
 	}
-	var announced error
-	if view.Majority {
-		announced = h.announce(ctx, holder)
-	}
-	return errors.Join(announced, h.linkAll(ctx, holder))
+	return h.linkAll(ctx, holder)
 }
 
 func (h *Helper) setPriorities(ctx context.Context, view *View, holder string) error {

@@ -71,13 +71,9 @@ func parseReplica(fields map[string]string) (Replica, error) {
 	if err != nil {
 		return Replica{}, errors.New("the Sentinel shows no priority")
 	}
-	offset, err := strconv.ParseInt(fields["slave-repl-offset"], 10, 64)
-	if err != nil {
-		return Replica{}, errors.New("the Sentinel shows no offset")
-	}
 	flags := fields["flags"]
 	return Replica{
-		Host: fields["ip"], Priority: priority, Offset: offset, Master: fields["role-reported"] == "master",
+		Host: fields["ip"], Priority: priority, Master: fields["role-reported"] == "master",
 		Down: strings.Contains(flags, "s_down") || strings.Contains(flags, "o_down") || strings.Contains(flags, "disconnected"),
 	}, nil
 }

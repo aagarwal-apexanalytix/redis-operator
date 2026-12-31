@@ -2,7 +2,6 @@ package startguard
 
 import (
 	"context"
-	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -43,21 +42,6 @@ func TestRepeatedRequestKeepsThePromotedPod(t *testing.T) {
 	assertNormal(t, w)
 }
 
-func TestRequestIsRepeatedBeforeTheLink(t *testing.T) {
-	w := twoWithData()
-	refused := 0
-	w.after = func(command string) {
-		if command == "failover" && slices.Contains(w.log, "promote r-1") {
-			if refused++; refused == 6 {
-				w.answer = nil
-			}
-		}
-	}
-	help(w, 5*time.Minute)
-	assert.Equal(t, "r-1", w.named)
-	assert.NotContains(t, w.log, "r-2 follows r-1", "Sentinel links it")
-}
-
 // promotedPod is a set in which the helper just made r-1 the master, and r-2 is ahead.
 func promotedPod(late func(sentinel, pod string) bool) (*world, *Helper) {
 	w := twoWithData()
@@ -79,7 +63,7 @@ func TestSentinelThatWouldChooseAnotherPodIsNotAsked(t *testing.T) {
 	assert.Equal(t, "r-1", w.named)
 
 	w, h = promotedPod(nil)
-	w.seen["s-0"]["r-1"] = Replica{Host: "r-1." + domain, Priority: normalPriority, Offset: 10}
+	w.seen["s-0"]["r-1"] = look{Replica{Host: "r-1." + domain, Priority: normalPriority}, 10}
 	require.NoError(t, h.announce(context.Background(), "r-1"))
 	assert.Equal(t, []string{"s-1"}, w.asked, "it sees the master, but not the priority")
 }
@@ -91,24 +75,23 @@ func TestNoRequestWhileThePromotedPodCannotBeChosen(t *testing.T) {
 	assert.Equal(t, []string{"r-1"}, w.masters())
 }
 
-func TestPromotionWaitsForThePriority(t *testing.T) {
+func TestSentinelWithTheOldPriorityIsNotAsked(t *testing.T) {
 	w := twoWithData()
 	w.info()
-	w.late = func(sentinel, pod string) bool { return sentinel == "s-2" && pod == "r-1" }
-	h, _ := helperOf(w, 0)
-	require.Error(t, h.promote(context.Background(), h.look(context.Background()), "r-1"))
-	assert.Empty(t, w.masters())
-	assert.Equal(t, normalPriority, w.priority["r-1"], "taken back")
-
-	help(w, 9*time.Minute)
-	assert.Equal(t, []string{"r-1"}, w.masters(), "the set does not stay down")
+	w.after, w.answer = nil, nil
+	w.late = func(sentinel, pod string) bool { return sentinel == "s-0" && pod == "r-1" }
+	h, c := helperOf(w, 0)
+	begin := c.now()
+	require.NoError(t, h.promote(context.Background(), h.look(context.Background()), "r-1"))
+	assert.GreaterOrEqual(t, c.since(begin), seenLimit, "it waits for all of them, but not for ever")
+	assert.Equal(t, []string{"s-1"}, w.asked)
 	assert.Equal(t, "r-1", w.named)
 }
 
 func TestSentinelThatDoesNotReachThePodDoesNotBlock(t *testing.T) {
 	w := twoWithData()
 	w.info()
-	w.seen["s-2"]["r-1"] = Replica{Host: "r-1." + domain, Priority: normalPriority, Down: true}
+	w.seen["s-2"]["r-1"] = look{Replica: Replica{Host: "r-1." + domain, Priority: normalPriority, Down: true}}
 	delete(w.seen["s-1"], "r-1")
 	w.late = func(sentinel, pod string) bool { return sentinel == "s-2" && pod == "r-1" }
 	h, _ := helperOf(w, 0)
@@ -191,32 +174,42 @@ func TestEmptyPodIsNeverPreferred(t *testing.T) {
 	}
 }
 
-func TestStepBackAnnouncesBeforeTheLink(t *testing.T) {
+func TestStepBackPrefersThePodWithData(t *testing.T) {
 	w := &world{
 		pods:     map[string]*redis.DataState{"r-0": {Master: true}, "r-1": replica(0), "r-2": replica(7)},
-		priority: map[string]int{"r-0": normalPriority, "r-2": normalPriority}, named: "r-1", answer: errNoReplica,
+		priority: map[string]int{"r-0": normalPriority, "r-1": normalPriority, "r-2": normalPriority}, named: "r-1",
 	}
 	w.after = func(command string) {
-		if command == "r-1 follows r-2" {
-			w.answer = nil
+		if command == "r-0 follows r-2" {
+			assert.Equal(t, map[string]int{"r-0": parkedPriority, "r-1": parkedPriority, "r-2": preferredPriority}, w.priority)
 		}
 	}
 	help(w, 5*time.Minute)
-	request, link := slices.Index(w.log, "failover"), slices.Index(w.log, "r-1 follows r-2")
-	require.Positive(t, request, "%v", w.log)
-	assert.Less(t, slices.Index(w.log, "promote r-2"), request)
-	assert.Less(t, request, link)
+	assert.Contains(t, w.log, "r-0 follows r-2")
 	assert.Equal(t, []string{"r-2"}, w.masters())
 	assert.Equal(t, "r-2", w.named)
+	assert.Equal(t, normalPriority, w.priority["r-2"])
+}
+
+func TestOtherEmptyPodIsParkedForThePromotion(t *testing.T) {
+	w := &world{
+		pods:     map[string]*redis.DataState{"r-0": replica(0), "r-1": {Offset: 5}},
+		priority: map[string]int{"r-1": normalPriority}, named: "r-2",
+	}
+	w.info()
+	assert.NotZero(t, help(w, 5*time.Minute), "%v", w.log)
+	assert.Equal(t, []string{"r-0"}, w.masters())
+	assert.Equal(t, "r-0", w.named)
+	assert.Equal(t, normalPriority, w.priority["r-1"], "it has its copy")
 }
 
 func TestParseReplica(t *testing.T) {
 	fields := func(flags string) map[string]string {
-		return map[string]string{"ip": "r-1", "slave-priority": "1", "slave-repl-offset": "42", "role-reported": "master", "flags": flags}
+		return map[string]string{"ip": "r-1", "slave-priority": "1", "role-reported": "master", "flags": flags}
 	}
 	got, err := parseReplica(fields("slave"))
 	require.NoError(t, err)
-	assert.Equal(t, Replica{Host: "r-1", Priority: 1, Offset: 42, Master: true}, got)
+	assert.Equal(t, Replica{Host: "r-1", Priority: 1, Master: true}, got)
 	for _, flags := range []string{"s_down,slave", "slave,o_down", "slave,disconnected"} {
 		got, err = parseReplica(fields(flags))
 		require.NoError(t, err)

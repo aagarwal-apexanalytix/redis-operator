@@ -31,15 +31,14 @@ type Helper struct {
 
 	waits
 	alarm string
-	// raised is the pod that got its priority for a promotion that did not come yet, unshown since when a Sentinel
-	// shows an old one.
-	raised  string
-	unshown time.Time
+	// raised is the pod that got its priority for a promotion that did not come yet, parked are the empty ones that
+	// lost theirs for it.
+	raised string
+	parked []string
 	// promoted is the pod that this helper made the master, led when it was last seen as one.
 	promoted string
 	led      time.Time
 	repeated time.Time
-	ahead    time.Time // since when a Sentinel would choose another pod than the promoted one
 	unnamed  time.Time // since when the Sentinels do not name the master that this helper looks after
 }
 
@@ -149,7 +148,7 @@ func (h *Helper) reportUnnamed(view *View, pod string) {
 
 // startAgain leaves since as it is: count keeps it right all the time.
 func (h *Helper) startAgain() {
-	h.promoted, h.asked, h.refused, h.unnamed, h.ahead = "", time.Time{}, false, time.Time{}, time.Time{}
+	h.promoted, h.asked, h.refused, h.unnamed = "", time.Time{}, false, time.Time{}
 }
 
 func (h *Helper) state() Parked {
@@ -226,7 +225,6 @@ func (h *Helper) lead(ctx context.Context, pod string) error {
 	}
 	log.Printf("start guard: promoted %s", pod)
 	h.promoted, h.led, h.since, h.raised = pod, h.now(), h.now(), ""
-	h.unshown, h.ahead = time.Time{}, time.Time{}
 	return nil
 }
 
@@ -250,27 +248,12 @@ func (h *Helper) lower(ctx context.Context, view *View) error {
 	return nil
 }
 
-// announce asks for a failover only when the Sentinels name another pod: else it would move the master away. A
-// Sentinel can choose the pod only after its next look at it, so a refusal is repeated for a while. The other pods get
-// their link after that: with it a second pod with data can be chosen too.
+// announce asks for a failover only when the Sentinels name another pod, else it would move the master away, and only a
+// Sentinel that chooses this pod. When there is none, the helper asks again later.
 func (h *Helper) announce(ctx context.Context, pod string) error {
-	var err error
-	h.until(ctx, func() bool {
-		again, wait := false, emptyWait
-		mayAsk := func() error {
-			view := h.look(ctx)
-			if view.pod(pod).hasData() {
-				wait = alarmAfter
-			}
-			return h.mayAnnounce(ctx, view, pod)
-		}
-		err = h.failover(ctx, mayAsk, func(info redis.ConnectionInfo) error {
-			again = true
-			return h.wouldChoose(ctx, info, pod, wait)
-		})
-		var stop stopError
-		return err == nil || !again || errors.As(err, &stop)
-	})
+	mayAsk := func() error { return h.mayAnnounce(ctx, h.look(ctx), pod) }
+	fits := func(info redis.ConnectionInfo) error { return h.wouldChoose(ctx, info, pod) }
+	err := h.failover(ctx, mayAsk, fits)
 	if errors.Is(err, errNamed) {
 		return nil
 	}

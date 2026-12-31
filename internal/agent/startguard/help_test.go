@@ -3,7 +3,6 @@ package startguard
 import (
 	"context"
 	"errors"
-	"maps"
 	"net"
 	"slices"
 	"strconv"
@@ -27,9 +26,23 @@ type world struct {
 	unseen     string                   // a pod that the Sentinels cannot choose yet
 	failover   bool                     // a Sentinel runs one
 	up         int                      // how many Sentinels reach the named pod although no pod does
-	seen       map[string]map[string]Replica
+	seen       map[string]map[string]look
 	late       func(sentinel, pod string) bool // is true while a Sentinel does not look at a pod
 	asked      []string                        // the Sentinels that got a request for a failover
+}
+
+// look is what one Sentinel saw last of a replica.
+type look struct {
+	Replica
+	offset int64
+}
+
+// before is true when a Sentinel takes l and not other.
+func (l *look) before(other *look) bool {
+	if l.Priority != other.Priority {
+		return l.Priority < other.Priority
+	}
+	return l.offset > other.offset
 }
 
 // info lets each Sentinel look at its replicas. Of a master it keeps the last priority and offset, as Sentinel does.
@@ -38,7 +51,7 @@ func (w *world) info() {
 		return
 	}
 	if w.seen == nil {
-		w.seen = map[string]map[string]Replica{"s-0": {}, "s-1": {}, "s-2": {}}
+		w.seen = map[string]map[string]look{"s-0": {}, "s-1": {}, "s-2": {}}
 	}
 	for sentinel, replicas := range w.seen {
 		delete(replicas, w.named)
@@ -48,7 +61,7 @@ func (w *world) info() {
 			}
 			r, known := replicas[name]
 			if !known {
-				r = Replica{Host: name + "." + domain, Priority: normalPriority}
+				r = look{Replica: Replica{Host: name + "." + domain, Priority: normalPriority}}
 			}
 			if w.late == nil || !w.late(sentinel, name) {
 				w.show(name, &r)
@@ -58,14 +71,14 @@ func (w *world) info() {
 	}
 }
 
-func (w *world) show(name string, r *Replica) {
+func (w *world) show(name string, r *look) {
 	p := w.pods[name]
 	r.Down = p == nil || name == w.unseen
 	if p == nil {
 		return
 	}
 	if r.Master = p.Master; !p.Master {
-		r.Priority, r.Offset = w.priority[name], p.Offset
+		r.Priority, r.offset = w.priority[name], p.Offset
 	}
 }
 
@@ -188,9 +201,12 @@ func (w *world) Priority(_ context.Context, from redis.ConnectionInfo) (int, err
 	return w.priority[podOf(from.Host)], nil
 }
 
-func (w *world) Replicas(_ context.Context, sentinel redis.ConnectionInfo, _ string) ([]Replica, error) {
+func (w *world) Replicas(_ context.Context, sentinel redis.ConnectionInfo, _ string) (replicas []Replica, _ error) {
 	w.info()
-	return slices.Collect(maps.Values(w.seen[sentinel.Host])), nil
+	for _, seen := range w.seen[sentinel.Host] {
+		replicas = append(replicas, seen.Replica)
+	}
+	return replicas, nil
 }
 
 func helperOf(w *world, number int) (*Helper, *clock) {
