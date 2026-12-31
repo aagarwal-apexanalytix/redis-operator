@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"net"
 	"strings"
 	"time"
@@ -98,7 +99,7 @@ func (h *Helper) once(ctx context.Context) bool {
 	case view.Me.Master:
 		return h.finish(ctx, view, view.Self)
 	case view.Me.copied() && !h.emptyChain(ctx, view):
-		return !h.mustStayParked(view) && h.settle(ctx)
+		return h.settle(ctx)
 	}
 	step := Next(view, h.state())
 	h.report(step.Alarm)
@@ -178,6 +179,9 @@ func (h *Helper) mustStayParked(view *View) bool {
 
 // settle lets Sentinel pick this pod again: it has a full copy, or it is the master that the Sentinels name.
 func (h *Helper) settle(ctx context.Context) bool {
+	if h.mustStayParked(h.look(ctx)) {
+		return false
+	}
 	if err := h.Server.SetPriority(ctx, h.Set.at(h.Set.pod(h.Set.Number)), normalPriority); err != nil {
 		log.Printf("start guard: cannot put the priority back: %v, trying again", err)
 		return false
