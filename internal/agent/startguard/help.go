@@ -170,7 +170,7 @@ func (h *Helper) settle(ctx context.Context) bool {
 		log.Printf("start guard: cannot put the priority back: %v, trying again", err)
 		return false
 	}
-	if !h.unprefer(ctx, false) {
+	if !h.unprefer(ctx, false) || !h.unpark(ctx, h.look(ctx)) {
 		return false
 	}
 	log.Print("start guard: this pod has its place in the set, done")
