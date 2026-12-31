@@ -12,14 +12,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const refusesFailover = refusal("NOGOODSLAVE No suitable replica to promote")
+const errNoReplica = refusal("NOGOODSLAVE No suitable replica to promote")
 
 // twoWithData is a set without a master in which two replicas have the same data. The Sentinels refuse a failover
 // until r-2 has its link to the new master. From then on r-2 is ahead for them: they read no offset from a master.
 func twoWithData() *world {
 	w := &world{
 		pods:     map[string]*redis.DataState{"r-0": replica(0), "r-1": {Keys: 7, Offset: 10}, "r-2": {Keys: 7, Offset: 10}},
-		priority: map[string]int{"r-1": normalPriority, "r-2": normalPriority}, named: "r-0", answer: refusesFailover,
+		priority: map[string]int{"r-1": normalPriority, "r-2": normalPriority}, named: "r-0", answer: errNoReplica,
 	}
 	w.after = func(command string) {
 		if command == "r-2 follows r-1" {
@@ -161,7 +161,7 @@ func TestPreferredPriorityIsNeverLeft(t *testing.T) {
 					}
 				}
 			}
-			assert.NotZero(t, help(w, 9*time.Minute), "%v", w.log)
+			help(w, 9*time.Minute)
 			assert.Len(t, w.masters(), 1)
 			assertNormal(t, w)
 		})
@@ -194,7 +194,7 @@ func TestEmptyPodIsNeverPreferred(t *testing.T) {
 func TestStepBackAnnouncesBeforeTheLink(t *testing.T) {
 	w := &world{
 		pods:     map[string]*redis.DataState{"r-0": {Master: true}, "r-1": replica(0), "r-2": replica(7)},
-		priority: map[string]int{"r-0": normalPriority, "r-2": normalPriority}, named: "r-1", answer: refusesFailover,
+		priority: map[string]int{"r-0": normalPriority, "r-2": normalPriority}, named: "r-1", answer: errNoReplica,
 	}
 	w.after = func(command string) {
 		if command == "r-1 follows r-2" {

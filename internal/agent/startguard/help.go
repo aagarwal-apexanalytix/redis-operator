@@ -256,10 +256,17 @@ func (h *Helper) lower(ctx context.Context, view *View) error {
 func (h *Helper) announce(ctx context.Context, pod string) error {
 	var err error
 	h.until(ctx, func() bool {
-		again := false
-		err = h.failover(ctx, func() error { return h.mayAnnounce(ctx, h.look(ctx), pod) }, func(info redis.ConnectionInfo) error {
+		again, wait := false, emptyWait
+		mayAsk := func() error {
+			view := h.look(ctx)
+			if view.pod(pod).hasData() {
+				wait = alarmAfter
+			}
+			return h.mayAnnounce(ctx, view, pod)
+		}
+		err = h.failover(ctx, mayAsk, func(info redis.ConnectionInfo) error {
 			again = true
-			return h.wouldChoose(ctx, info, pod)
+			return h.wouldChoose(ctx, info, pod, wait)
 		})
 		var stop stopError
 		return err == nil || !again || errors.As(err, &stop)

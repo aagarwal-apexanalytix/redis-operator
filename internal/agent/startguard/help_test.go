@@ -50,17 +50,22 @@ func (w *world) info() {
 			if !known {
 				r = Replica{Host: name + "." + domain, Priority: normalPriority}
 			}
-			if p := w.pods[name]; w.late == nil || !w.late(sentinel, name) {
-				r.Down = p == nil || name == w.unseen
-				if p != nil {
-					r.Master = p.Master
-				}
-				if p != nil && !p.Master {
-					r.Priority, r.Offset = w.priority[name], p.Offset
-				}
+			if w.late == nil || !w.late(sentinel, name) {
+				w.show(name, &r)
 			}
 			replicas[name] = r
 		}
+	}
+}
+
+func (w *world) show(name string, r *Replica) {
+	p := w.pods[name]
+	r.Down = p == nil || name == w.unseen
+	if p == nil {
+		return
+	}
+	if r.Master = p.Master; !p.Master {
+		r.Priority, r.Offset = w.priority[name], p.Offset
 	}
 }
 

@@ -5,9 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
+	"time"
 
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 )
+
+// emptyWait is how long an empty master waits for a Sentinel that would choose it and not another empty pod. One with
+// keys waits alarmAfter.
+const emptyWait = 5 * time.Second
 
 // Replica is what a Sentinel shows for one replica. It keeps the last priority and the last offset of a pod that is a
 // master since: a master does not show them.
@@ -79,35 +85,29 @@ func (h *Helper) showsOther(ctx context.Context, pod string, priority int) bool 
 // wouldChoose returns nil when this Sentinel sees pod as a master and takes it before each other one that it could
 // choose. After a while it is asked also when another one is ahead: else the clients never find the master, and the
 // Sentinel moves it by itself.
-func (h *Helper) wouldChoose(ctx context.Context, sentinel redis.ConnectionInfo, pod string) error {
+func (h *Helper) wouldChoose(ctx context.Context, sentinel redis.ConnectionInfo, pod string, wait time.Duration) error {
 	replicas, err := h.Server.Replicas(ctx, sentinel, h.Set.Group)
 	if err != nil {
 		return err
 	}
-	var chosen *Replica
-	var others []*Replica
-	for i := range replicas {
-		if r := &replicas[i]; !h.Set.isPod(ctx, pod, r.Host) {
-			others = append(others, r)
-		} else if r.Master && !r.Down {
-			chosen = r
-		}
-	}
-	if chosen == nil {
+	isPod := func(r Replica) bool { return h.Set.isPod(ctx, pod, r.Host) }
+	at := slices.IndexFunc(replicas, func(r Replica) bool { return r.Master && !r.Down && isPod(r) })
+	if at < 0 {
 		return fmt.Errorf("the Sentinel does not see %s as a master yet", pod)
 	}
-	for _, r := range others {
-		if r.Down || r.Priority == parkedPriority || chosen.before(r) {
-			continue
-		}
-		if h.ahead.IsZero() {
-			h.ahead = h.now()
-		}
-		if h.now().Sub(h.ahead) < alarmAfter {
-			return fmt.Errorf("the Sentinel would choose %s", r.Host)
-		}
-		log.Printf("start guard: the Sentinel can choose %s instead of %s, asking it now", r.Host, pod)
+	ahead := slices.IndexFunc(replicas, func(r Replica) bool {
+		return !r.Down && r.Priority != parkedPriority && !replicas[at].before(&r) && !isPod(r)
+	})
+	if ahead < 0 {
+		return nil
 	}
+	if h.ahead.IsZero() {
+		h.ahead = h.now()
+	}
+	if h.now().Sub(h.ahead) < wait {
+		return fmt.Errorf("the Sentinel would choose %s", replicas[ahead].Host)
+	}
+	log.Printf("start guard: the Sentinel can choose %s instead of %s, asking it now", replicas[ahead].Host, pod)
 	return nil
 }
 

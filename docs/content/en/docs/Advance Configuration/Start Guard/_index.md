@@ -70,7 +70,7 @@ first or are back only later.
 
 A promoted pod with data has `replica-priority` 1 from shortly before its promotion until a majority names it, so that the
 failover that announces it does not choose another pod. The helper waits up to a minute until the Sentinels show the 1, and it
-asks only a Sentinel that would choose the promoted pod. After another minute without such a Sentinel it asks all the same:
+asks only a Sentinel that would choose the promoted pod. After another minute without such a Sentinel, or 5 seconds when the promoted pod is empty, it asks all the same:
 then the master can move once more, and writes of a moment can be lost. That can also happen when the promoted pod drops out
 between the check and the request.
 

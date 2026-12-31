@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -72,7 +73,7 @@ func ParseDataState(info string) (DataState, error) {
 	}
 	state.Offset, _ = strconv.ParseInt(fields["master_repl_offset"], 10, 64)
 	state.RunID = fields["run_id"]
-	state.Unpicked = !state.Master && (fields["slave_priority"] == "0" || fields["slave_priority"] == "1")
+	state.Unpicked = !state.Master && slices.Contains([]string{"0", "1"}, fields["slave_priority"])
 	state.Online = onlineReplicas(fields)
 	return state, nil
 }
