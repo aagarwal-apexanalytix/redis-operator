@@ -3,6 +3,7 @@ package startguard
 import (
 	"context"
 	"errors"
+	"maps"
 	"net"
 	"slices"
 	"strconv"
@@ -26,10 +27,46 @@ type world struct {
 	unseen     string                   // a pod that the Sentinels cannot choose yet
 	failover   bool                     // a Sentinel runs one
 	up         int                      // how many Sentinels reach the named pod although no pod does
+	seen       map[string]map[string]Replica
+	late       func(sentinel, pod string) bool // is true while a Sentinel does not look at a pod
+	asked      []string                        // the Sentinels that got a request for a failover
+}
+
+// info lets each Sentinel look at its replicas. Of a master it keeps the last priority and offset, as Sentinel does.
+func (w *world) info() {
+	if w.noSentinel {
+		return
+	}
+	if w.seen == nil {
+		w.seen = map[string]map[string]Replica{"s-0": {}, "s-1": {}, "s-2": {}}
+	}
+	for sentinel, replicas := range w.seen {
+		delete(replicas, w.named)
+		for _, name := range names {
+			if name == w.named {
+				continue
+			}
+			r, known := replicas[name]
+			if !known {
+				r = Replica{Host: name + "." + domain, Priority: normalPriority}
+			}
+			if p := w.pods[name]; w.late == nil || !w.late(sentinel, name) {
+				r.Down = p == nil || name == w.unseen
+				if p != nil {
+					r.Master = p.Master
+				}
+				if p != nil && !p.Master {
+					r.Priority, r.Offset = w.priority[name], p.Offset
+				}
+			}
+			replicas[name] = r
+		}
+	}
 }
 
 func (w *world) did(command string) {
 	w.log = append(w.log, command)
+	w.info()
 	if w.after != nil {
 		w.after(command)
 	}
@@ -96,32 +133,27 @@ func (s worldServer) StopReplication(context.Context) error {
 	return nil
 }
 
-func (w *world) choice() (best string) {
+func (w *world) choice(sentinel string) (best string) {
 	for _, name := range names {
-		if w.pods[name] == nil || w.priority[name] == 0 || slices.Contains([]string{w.named, w.unseen}, name) {
+		r, known := w.seen[sentinel][name]
+		if !known || r.Down || r.Priority == parkedPriority {
 			continue
 		}
-		if best == "" || w.better(name, best) {
+		if other := w.seen[sentinel][best]; best == "" || r.before(&other) {
 			best = name
 		}
 	}
 	return best
 }
 
-func (w *world) better(a, b string) bool {
-	if w.priority[a] != w.priority[b] {
-		return w.priority[a] < w.priority[b]
-	}
-	return w.pods[a].Offset > w.pods[b].Offset
-}
-
 // SentinelFailover chooses like Sentinel: the lowest priority but never 0, then the highest offset. All others follow.
 func (s worldServer) SentinelFailover(context.Context, string) error {
+	s.w.asked = append(s.w.asked, s.host)
 	s.w.did("failover")
 	if s.w.answer != nil {
 		return s.w.answer
 	}
-	best := s.w.choice()
+	best := s.w.choice(s.host)
 	if best == "" {
 		return refusal("NOGOODSLAVE")
 	}
@@ -147,13 +179,13 @@ func (w *world) Follow(_ context.Context, to redis.ConnectionInfo, host, _ strin
 	return nil
 }
 
-func (w *world) SeenPriority(_ context.Context, _ redis.ConnectionInfo, _ string, is func(string) bool) (int, error) {
-	for name, priority := range w.priority {
-		if is(name + "." + domain) {
-			return priority, nil
-		}
-	}
-	return 0, errors.New("unknown")
+func (w *world) Priority(_ context.Context, from redis.ConnectionInfo) (int, error) {
+	return w.priority[podOf(from.Host)], nil
+}
+
+func (w *world) Replicas(_ context.Context, sentinel redis.ConnectionInfo, _ string) ([]Replica, error) {
+	w.info()
+	return slices.Collect(maps.Values(w.seen[sentinel.Host])), nil
 }
 
 func helperOf(w *world, number int) (*Helper, *clock) {
@@ -238,7 +270,7 @@ func TestHelperTellsTheSentinelsLater(t *testing.T) {
 	w.then = map[time.Duration]func(){5 * time.Minute: func() { w.noSentinel = false }}
 	assert.GreaterOrEqual(t, help(w, 10*time.Minute), 5*time.Minute)
 	assert.Equal(t, "r-2", w.named)
-	assert.Equal(t, []string{"priority r-2", "promote r-2", "r-0 follows r-2", "r-1 follows r-2", "failover", "priority r-0"}, w.log)
+	assert.Equal(t, []string{"priority r-2", "promote r-2", "r-0 follows r-2", "r-1 follows r-2", "failover", "priority r-0", "priority r-2"}, w.log)
 }
 
 func TestHelperLinksAndRepeatsWhenRefused(t *testing.T) {
@@ -253,7 +285,7 @@ func TestHelperLinksAndRepeatsWhenRefused(t *testing.T) {
 	}}
 	assert.GreaterOrEqual(t, help(w, 10*time.Minute), 5*time.Minute, "it does not end before a majority names the pod")
 	assert.Equal(t, "r-1", w.named)
-	assert.Equal(t, "priority r-0", w.log[len(w.log)-1])
+	assert.Equal(t, []string{"priority r-0", "priority r-1"}, w.log[len(w.log)-2:])
 }
 
 func TestHelperStartsAgainWhenThePromotedPodIsGone(t *testing.T) {
@@ -290,7 +322,7 @@ func TestOnlyOneSentinelIsAskedForAFailover(t *testing.T) {
 			set := setFor(fakeNet{})
 			set.Client = w
 			set.Resolve = func(context.Context, string) ([]string, error) { return []string{"s-0", "s-1", "s-2"}, nil }
-			assert.Equal(t, tt.fails, NewHelper(set, 0, 0).failover(context.Background(), func() error { return nil }) != nil)
+			assert.Equal(t, tt.fails, NewHelper(set, 0, 0).failover(context.Background(), func() error { return nil }, nil) != nil)
 			assert.Len(t, w.log, tt.asked)
 		})
 	}

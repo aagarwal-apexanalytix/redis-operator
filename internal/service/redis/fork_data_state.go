@@ -21,7 +21,8 @@ type DataState struct {
 	Offset int64
 	// RunID is that of the process.
 	RunID string
-	// Unpicked is a replica with priority 0: Sentinel never picks it.
+	// Unpicked is a replica with a priority that the start guard sets for a while: with 0 Sentinel never picks it, with
+	// 1 always first.
 	Unpicked bool
 	// Online are the replicas that have a full copy and follow, Attached are all.
 	Online, Attached []string
@@ -71,7 +72,7 @@ func ParseDataState(info string) (DataState, error) {
 	}
 	state.Offset, _ = strconv.ParseInt(fields["master_repl_offset"], 10, 64)
 	state.RunID = fields["run_id"]
-	state.Unpicked = !state.Master && fields["slave_priority"] == "0"
+	state.Unpicked = !state.Master && (fields["slave_priority"] == "0" || fields["slave_priority"] == "1")
 	state.Online = onlineReplicas(fields)
 	return state, nil
 }

@@ -35,6 +35,12 @@ func TestParseDataState(t *testing.T) {
 	require.Equal(t, "10.0.0.10", state.Upstream)
 	require.False(t, state.Linked)
 
+	for priority, left := range map[string]bool{"0": true, "1": true, "100": false} {
+		state, err = ParseDataState(info("role:slave", "slave_priority:"+priority, "# Keyspace"))
+		require.NoError(t, err)
+		require.Equal(t, left, state.Unpicked, priority)
+	}
+
 	_, err = ParseDataState(info("role:master"))
 	require.Error(t, err, "no keys must be a fact")
 	_, err = ParseDataState(info("# Keyspace"))

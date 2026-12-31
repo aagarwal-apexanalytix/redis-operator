@@ -77,11 +77,15 @@ func (h *Helper) stepBack(ctx context.Context, view *View, empty, holder string)
 		return errors.New("the set changed, not promoting")
 	}
 	if leads {
-		h.promoted, h.led = holder, h.now()
+		h.promoted, h.led, h.raised = holder, h.now(), ""
 	} else if err := h.lead(ctx, holder); err != nil { // a failover could pick the empty one: the Sentinels know its old priority
 		return err
 	}
-	return h.linkAll(ctx, holder)
+	var announced error
+	if view.Majority {
+		announced = h.announce(ctx, holder)
+	}
+	return errors.Join(announced, h.linkAll(ctx, holder))
 }
 
 func (h *Helper) setPriorities(ctx context.Context, view *View, holder string) error {
@@ -92,10 +96,7 @@ func (h *Helper) setPriorities(ctx context.Context, view *View, holder string) e
 			}
 		}
 	}
-	if err := h.Server.SetPriority(ctx, h.Set.at(holder), normalPriority); err != nil {
-		return fmt.Errorf("set the priority of %s: %w", holder, err)
-	}
-	return nil
+	return h.raise(ctx, view, holder)
 }
 
 // stillWrong looks again before the empty master steps down. When it has keys by now, clients wrote to it: it stays.

@@ -9,10 +9,12 @@ import (
 	"strings"
 )
 
-// parkedPriority makes Sentinel never pick the pod, normalPriority is the default of Redis.
+// parkedPriority makes Sentinel never pick the pod, normalPriority is the default of Redis. preferredPriority makes it
+// pick the pod before all others: a pod with data has it from shortly before its promotion until the Sentinels name it.
 const (
-	parkedPriority = 0
-	normalPriority = 100
+	parkedPriority    = 0
+	preferredPriority = 1
+	normalPriority    = 100
 )
 
 // owned are the directives that the start program writes new each time. Sentinel saves the running settings into the

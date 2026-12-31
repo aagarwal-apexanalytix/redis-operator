@@ -42,7 +42,7 @@ timeout of 5 seconds and 5 failures.
   number and can take a part of the set for all of it.
 - Set `failoverTimeout` and `downAfterMilliseconds` to the values that the Sentinels really use. The default of 10000 for
   the failover timeout gives a limit of 80 seconds; 30000 gives 120 seconds.
-- An own `replica-priority` is overwritten: 0 until the first copy, then 100.
+- An own `replica-priority` is overwritten: 0 until the first copy, then 100, and 1 for a short time during a promotion.
 - The operator needs the permission to read nodes. Without it a pod that does not run counts as one that may hold data.
 
 ## When no pod is a master
@@ -67,6 +67,15 @@ without a master, `NoMaster` says it.
 
 After a promotion the helper goes on until a majority of the Sentinels names the new master, also when they refuse at
 first or are back only later.
+
+A promoted pod with data has `replica-priority` 1 from shortly before its promotion until a majority names it, so that the
+failover that announces it does not choose another pod. The helper waits up to a minute until the Sentinels show the 1, and it
+asks only a Sentinel that would choose the promoted pod. After another minute without such a Sentinel it asks all the same:
+then the master can move once more, and writes of a moment can be lost. That can also happen when the promoted pod drops out
+between the check and the request.
+
+Each helper puts a 1 that is left over back to 100 before it ends, and the operator does so for a replica with its copy. When
+both are gone, the 1 stays until one of them is back: Sentinel then prefers that pod, also when another one has more data.
 
 **A pod with data comes back while an empty pod is the master.** The switch is complete when a majority of the Sentinels
 names the new master, or when that has keys of its own.

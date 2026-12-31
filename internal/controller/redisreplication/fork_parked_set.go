@@ -213,7 +213,7 @@ func (r *Reconciler) restorePriorities(ctx context.Context, instance *rrvb2.Redi
 	}
 	for _, pod := range set.Unpicked {
 		if err := r.Healer.RestorePriority(ctx, instance, pod); err != nil {
-			log.FromContext(ctx).Error(err, "Sentinel still never picks this pod", "pod", pod)
+			log.FromContext(ctx).Error(err, "This pod keeps the priority of the start guard", "pod", pod)
 		}
 	}
 }

@@ -34,7 +34,7 @@ type ParkedSet struct {
 	Masters    []Master
 	// MasterHasData is set when a master has keys.
 	MasterHasData bool
-	// Unpicked are replicas with a full copy that Sentinel still must not pick.
+	// Unpicked are replicas with a full copy that still have the priority of the start guard.
 	Unpicked []string
 }
 
@@ -104,7 +104,7 @@ func (s *PodState) emptyReplica() bool {
 	return (s.Read || len(s.IDs) > 0) && !s.Busy && !s.Master && s.Keys == 0
 }
 
-// leftUnpicked is true for a replica with a full copy that still has the priority of a parked pod.
+// leftUnpicked is true for a replica with a full copy that still has the priority of a parked or a preferred pod.
 func (s *PodState) leftUnpicked() bool { return s.Read && s.Linked && s.Unpicked }
 
 // cannotHoldData is true when Redis does not run in the pod, so that what was in its memory is gone. The state of a

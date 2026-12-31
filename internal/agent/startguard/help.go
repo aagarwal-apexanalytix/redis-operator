@@ -31,12 +31,15 @@ type Helper struct {
 
 	waits
 	alarm string
-	// raised is the pod that got the normal priority for a promotion that did not come yet.
-	raised string
+	// raised is the pod that got its priority for a promotion that did not come yet, unshown since when a Sentinel
+	// shows an old one.
+	raised  string
+	unshown time.Time
 	// promoted is the pod that this helper made the master, led when it was last seen as one.
 	promoted string
 	led      time.Time
 	repeated time.Time
+	ahead    time.Time // since when a Sentinel would choose another pod than the promoted one
 	unnamed  time.Time // since when the Sentinels do not name the master that this helper looks after
 }
 
@@ -146,7 +149,7 @@ func (h *Helper) reportUnnamed(view *View, pod string) {
 
 // startAgain leaves since as it is: count keeps it right all the time.
 func (h *Helper) startAgain() {
-	h.promoted, h.asked, h.refused, h.unnamed = "", time.Time{}, false, time.Time{}
+	h.promoted, h.asked, h.refused, h.unnamed, h.ahead = "", time.Time{}, false, time.Time{}, time.Time{}
 }
 
 func (h *Helper) state() Parked {
@@ -168,15 +171,21 @@ func (h *Helper) settle(ctx context.Context) bool {
 		log.Printf("start guard: cannot put the priority back: %v, trying again", err)
 		return false
 	}
+	if !h.unprefer(ctx, false) {
+		return false
+	}
 	log.Print("start guard: this pod has its place in the set, done")
 	return true
 }
 
 func (h *Helper) act(ctx context.Context, view *View, step Step) error {
+	if step.Act != Stay {
+		h.unprefer(ctx, true) // each helper has its own time to act, so this is from one that is gone
+	}
 	switch step.Act {
 	case Ask:
 		h.asked = h.now()
-		if err := h.failover(ctx, func() error { return h.look(ctx).stillParked() }); err != nil {
+		if err := h.failover(ctx, func() error { return h.look(ctx).stillParked() }, nil); err != nil {
 			var stop stopError
 			h.refused = !errors.As(err, &stop)
 			return fmt.Errorf("a Sentinel refuses the failover: %w", err)
@@ -189,16 +198,11 @@ func (h *Helper) act(ctx context.Context, view *View, step Step) error {
 }
 
 // promote makes pod the master and lets the Sentinels learn it before the other pods follow. A pod that the
-// Sentinels name already is accepted at once. For another one they must have seen the normal priority while it is
-// still a replica: a master does not show it.
+// Sentinels name already is accepted at once.
 func (h *Helper) promote(ctx context.Context, view *View, pod string) error {
 	if view.Named != pod {
-		h.raised = pod // also when the answer is lost
-		if err := h.Server.SetPriority(ctx, h.Set.at(pod), normalPriority); err != nil {
-			return fmt.Errorf("set the priority of %s: %w", pod, err)
-		}
-		if view.Majority && !h.until(ctx, func() bool { return h.prioritySeen(ctx, pod) }) {
-			log.Printf("start guard: no Sentinel shows the priority of %s yet", pod)
+		if err := h.raise(ctx, view, pod); err != nil {
+			return h.giveUp(ctx, err)
 		}
 	}
 	// Only a pod that is alone goes on without an answer, and only while it still is.
@@ -222,6 +226,7 @@ func (h *Helper) lead(ctx context.Context, pod string) error {
 	}
 	log.Printf("start guard: promoted %s", pod)
 	h.promoted, h.led, h.since, h.raised = pod, h.now(), h.now(), ""
+	h.unshown, h.ahead = time.Time{}, time.Time{}
 	return nil
 }
 
@@ -229,15 +234,15 @@ func (h *Helper) giveUp(ctx context.Context, why error) error {
 	return errors.Join(why, h.lower(ctx, h.look(ctx)))
 }
 
-// lower takes the normal priority back from an empty pod that was not promoted, else Sentinel can pick it. When the
-// pod does not answer, the next round does it.
+// lower takes the priority back from a pod that was not promoted, else Sentinel can pick an empty one, or goes on to
+// prefer one with data. When the pod does not answer, the next round does it.
 func (h *Helper) lower(ctx context.Context, view *View) error {
 	p := view.pod(h.raised)
 	if h.raised == "" || !p.Answered || p.Busy {
 		return nil
 	}
-	if p.empty() && !p.Master && !p.copied() {
-		if err := h.Server.SetPriority(ctx, h.Set.at(p.Name), parkedPriority); err != nil {
+	if priority := p.restPriority(); priority == parkedPriority || p.hasData() {
+		if err := h.Server.SetPriority(ctx, h.Set.at(p.Name), priority); err != nil {
 			return fmt.Errorf("take the priority of %s back: %w", p.Name, err)
 		}
 	}
@@ -245,10 +250,20 @@ func (h *Helper) lower(ctx context.Context, view *View) error {
 	return nil
 }
 
-// announce asks for a failover only when the Sentinels name another pod: else it would move the master away.
+// announce asks for a failover only when the Sentinels name another pod: else it would move the master away. A
+// Sentinel can choose the pod only after its next look at it, so a refusal is repeated for a while. The other pods get
+// their link after that: with it a second pod with data can be chosen too.
 func (h *Helper) announce(ctx context.Context, pod string) error {
-	mayAsk := func() error { return h.mayAnnounce(ctx, h.look(ctx), pod) }
-	err := h.failover(ctx, mayAsk)
+	var err error
+	h.until(ctx, func() bool {
+		again := false
+		err = h.failover(ctx, func() error { return h.mayAnnounce(ctx, h.look(ctx), pod) }, func(info redis.ConnectionInfo) error {
+			again = true
+			return h.wouldChoose(ctx, info, pod)
+		})
+		var stop stopError
+		return err == nil || !again || errors.As(err, &stop)
+	})
 	if errors.Is(err, errNamed) {
 		return nil
 	}
@@ -342,22 +357,17 @@ func (h *Helper) until(ctx context.Context, done func() bool) bool {
 	return false
 }
 
-func (h *Helper) prioritySeen(ctx context.Context, pod string) bool {
-	return h.eachSentinel(ctx, func(info redis.ConnectionInfo) error {
-		seen, err := h.Server.SeenPriority(ctx, info, h.Set.Group, func(host string) bool { return h.Set.isPod(ctx, pod, host) })
-		if err == nil && seen != normalPriority {
-			err = errors.New("still the old priority")
-		}
-		return err
-	}) == nil
-}
-
 // failover asks the next Sentinel only when the last one did not start a failover for sure: a second one could move
-// the master away again. It looks again before each of them.
-func (h *Helper) failover(ctx context.Context, mayAsk func() error) error {
+// the master away again. It looks again before each of them, and leaves out one that does not fit.
+func (h *Helper) failover(ctx context.Context, mayAsk func() error, fits func(redis.ConnectionInfo) error) error {
 	return h.eachSentinel(ctx, func(info redis.ConnectionInfo) error {
 		if err := mayAsk(); err != nil {
 			return stopError{err}
+		}
+		if fits != nil {
+			if err := fits(info); err != nil {
+				return err
+			}
 		}
 		err := h.Set.Client.Connect(&info).SentinelFailover(ctx, h.Set.Group)
 		if err != nil && canRun(err) {
