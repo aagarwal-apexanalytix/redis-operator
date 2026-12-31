@@ -69,11 +69,27 @@ After a promotion the helper goes on until a majority of the Sentinels names the
 first or are back only later.
 
 A promoted pod with data has `replica-priority` 1 from shortly before its promotion until a majority names it, so that the
-failover that announces it does not choose another pod. The helper asks only a Sentinel that sees this pod as a master and
-prefers it to all others. When there is none, the new master stays without a name for clients that ask the Sentinels: the
-helper looks again every 10 seconds and gives an alarm after a minute, the operator tells the Sentinels in its normal round.
-Until then a Sentinel can start a failover by itself and choose another pod by its offset; what was written to the new
-master is then lost. The same can happen when the pod drops out between the check and the request.
+failover that announces it does not choose another pod. The helper waits up to 10 seconds until the Sentinels show the 1.
+Directly before each request it reads the Sentinel that it asks: that one must see the pod as a master, must not show it with
+priority 0, and must prefer it to all others that it can choose. Else it is not asked, however long that takes. When an empty
+pod is promoted it keeps 100, and the other empty pods stay at 0. A copy of a master that the Sentinels do not name stays at 0
+too, at most as long as the limit in the table: with all pods at 0 no Sentinel could ever choose one.
+
+When no Sentinel fits, the new master stays without a name, and clients that ask the Sentinels find no master. The helper
+looks again every 10 seconds and gives an alarm after a minute. The operator tells the Sentinels in its normal round.
+
+A Sentinel can still move the new master to another pod by itself, when it never saw the priority 1. The guard cannot prevent
+that. The same can happen when the new master drops out between the check and the request. What is lost then depends on the
+other pod:
+
+- It has its link to the new master and its copy is complete: lost are the writes that it had not received yet, and those
+  that the old one still takes until the Sentinel makes it a replica. That is normally about 1 to 2 seconds of writes. In a
+  test it was 0.8 seconds and 5 confirmed writes. It takes longer when the Sentinel does not reach the old one: there is no
+  fixed limit.
+- It still copies, or has no link: everything written since the promotion is lost.
+
+In a set of four or more pods the helper of another pod can take the 1 back while a promotion runs, when that takes longer
+than the 30 seconds between two helpers. The check before each request holds then too: the new master stays without a name.
 
 Each helper puts a 1 that is left over back to 100 before it ends. The operator does so after a minute for a replica with its
 copy, it does not see the 1 of a master. The start of a pod writes the priority new, but not when it finds a file in the data

@@ -98,7 +98,7 @@ func (h *Helper) once(ctx context.Context) bool {
 	case view.Me.Master:
 		return h.finish(ctx, view, view.Self)
 	case view.Me.copied() && !h.emptyChain(ctx, view):
-		return h.settle(ctx)
+		return !h.mustStayParked(view) && h.settle(ctx)
 	}
 	step := Next(view, h.state())
 	h.report(step.Alarm)
@@ -162,6 +162,18 @@ func (h *Helper) report(alarm string) {
 		log.Printf("start guard: ALARM: %s", alarm)
 	}
 	h.alarm = alarm
+}
+
+// mustStayParked is true while there is a master that the Sentinels do not name: a copy of it would be chosen instead.
+// It ends after the limit, with all pods parked no Sentinel could ever choose one.
+func (h *Helper) mustStayParked(view *View) bool {
+	pods := view.pods()
+	at := slices.IndexFunc(pods, func(p Peer) bool { return p.leads() })
+	if at < 0 || view.Majority && view.pod(view.Named).leads() {
+		return false
+	}
+	h.reportUnnamed(view, pods[at].Name)
+	return h.now().Sub(h.unnamed) < Limit(h.DownAfter, h.FailoverTimeout)
 }
 
 // settle lets Sentinel pick this pod again: it has a full copy, or it is the master that the Sentinels name.

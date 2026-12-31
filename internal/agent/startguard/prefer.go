@@ -98,16 +98,16 @@ func (h *Helper) showsOther(ctx context.Context, pod string, priority int) bool 
 }
 
 // wouldChoose returns nil when this Sentinel can only choose pod: it sees it as a master and prefers it to each other
-// one that it reaches. Offsets do not count, it knows none of a master.
+// one that it reaches. Offsets do not count, it knows none of a master. It never chooses one that it shows as parked.
 func (h *Helper) wouldChoose(ctx context.Context, sentinel redis.ConnectionInfo, pod string) error {
 	replicas, err := h.Server.Replicas(ctx, sentinel, h.Set.Group)
 	if err != nil {
 		return err
 	}
 	isPod := func(r Replica) bool { return h.Set.isPod(ctx, pod, r.Host) }
-	at := slices.IndexFunc(replicas, func(r Replica) bool { return r.Master && !r.Down && isPod(r) })
+	at := slices.IndexFunc(replicas, func(r Replica) bool { return r.Master && r.canBeChosen() && isPod(r) })
 	if at < 0 {
-		return fmt.Errorf("the Sentinel does not see %s as a master yet", pod)
+		return fmt.Errorf("the Sentinel does not see %s as a master that it can choose", pod)
 	}
 	ahead := slices.IndexFunc(replicas, func(r Replica) bool {
 		return r.canBeChosen() && r.Priority <= replicas[at].Priority && !isPod(r)
