@@ -33,6 +33,8 @@ func (r *Replica) before(other *Replica) bool {
 	return r.Offset > other.Offset
 }
 
+func (r *Replica) canBeChosen() bool { return !r.Down && r.Priority != parkedPriority }
+
 // restPriority is the priority of a pod that nobody is about to promote.
 func (p *Peer) restPriority() int {
 	if p.empty() && !p.Master && !p.copied() {
@@ -96,7 +98,7 @@ func (h *Helper) wouldChoose(ctx context.Context, sentinel redis.ConnectionInfo,
 		return fmt.Errorf("the Sentinel does not see %s as a master yet", pod)
 	}
 	ahead := slices.IndexFunc(replicas, func(r Replica) bool {
-		return !r.Down && r.Priority != parkedPriority && !replicas[at].before(&r) && !isPod(r)
+		return r.canBeChosen() && !replicas[at].before(&r) && !isPod(r)
 	})
 	if ahead < 0 {
 		return nil
