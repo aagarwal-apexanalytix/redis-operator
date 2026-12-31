@@ -312,13 +312,14 @@ func (h *healer) forceFailover(ctx context.Context, req failoverRequest) (runnin
 	if view.running || !view.lost {
 		return view.running, nil
 	}
-	master := view.host
 	states, err := h.masters.readSet(ctx, h.k8s, h.redis, req.rr, req.pods)
 	if err != nil {
 		return false, err
 	}
-	if state := stateOf(states, master); state != nil && state.Read && state.Master && state.Keys > 0 {
-		logger.Info("The Sentinels do not reach the master, but it answers with data, no failover", "master", state.Pod.Name)
+	// Also when it is another pod than the one that the Sentinels name: they do not know it yet, and a failover can
+	// choose a third one by its offset. What was written to this master would be lost. The normal round names it.
+	if at := slices.IndexFunc(states, func(state PodState) bool { return state.Read && state.Master && state.Keys > 0 }); at >= 0 {
+		logger.Info("The Sentinels name no master that they reach, but a pod is a master with data, no failover", "named", view.host, "master", states[at].Pod.Name)
 		return false, nil
 	}
 	asked, started, running, err = req.ask(ctx, fitForFailover(ctx, req, states, last))

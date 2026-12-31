@@ -58,6 +58,12 @@ var lostAfterReset = []struct {
 	{name: "the master answers with data", setup: func(f *goneFixture) {
 		f.data[lostMaster] = redisservice.DataState{Master: true, Keys: 500}
 	}},
+	{name: "another pod is a working master already", setup: func(f *goneFixture) {
+		f.data["10.0.0.12"] = redisservice.DataState{Master: true, Keys: 500}
+	}},
+	{name: "another pod is an empty master", setup: func(f *goneFixture) {
+		f.data["10.0.0.12"] = redisservice.DataState{Master: true}
+	}},
 	{name: "the master came back empty", want: []string{goneSentinels[1]}, setup: func(f *goneFixture) {
 		f.data[lostMaster] = redisservice.DataState{Master: true}
 	}},
