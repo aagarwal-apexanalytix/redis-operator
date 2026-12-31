@@ -316,9 +316,12 @@ func (h *Helper) linkAll(ctx context.Context, master string) error {
 }
 
 // link looks again first. It leaves a pod alone that is a master, that has its link, or that has data which master
-// does not have.
+// does not have. It links nothing while the Sentinels reach another master: the pod belongs to that one.
 func (h *Helper) link(ctx context.Context, pod, master string) error {
 	view := h.look(ctx)
+	if named := view.reached(); named != "" {
+		return fmt.Errorf("the Sentinels name %s and reach it, not linking %s to %s", named, pod, master)
+	}
 	if err := h.dataWins(ctx, view, master); err != nil {
 		return err
 	}

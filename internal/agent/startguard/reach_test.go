@@ -106,3 +106,18 @@ func TestOperatorDoesNotWaitForTheSentinels(t *testing.T) {
 	assert.NoError(t, h.LeadEmptySet(context.Background(), []string{"r-2"}))
 	assert.Equal(t, []string{"r-0"}, w.masters())
 }
+
+func TestNoLinkWhenTheSentinelsReachTheOldMaster(t *testing.T) {
+	for name, keys := range map[string]int64{"the new master is empty": 0, "the new master has a key": 1} {
+		t.Run(name, func(t *testing.T) {
+			w := silentHolder()
+			w.then = map[time.Duration]func(){3 * time.Minute: func() {
+				assert.Equal(t, []string{"r-0"}, w.masters())
+				w.pods["r-0"].Keys, w.pods["r-1"] = keys, replica(0)
+				w.up, w.log = 3, nil
+			}}
+			help(w, 5*time.Minute)
+			assert.NotContains(t, w.log, "r-1 follows r-0")
+		})
+	}
+}
