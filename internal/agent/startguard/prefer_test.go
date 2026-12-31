@@ -75,6 +75,41 @@ func TestNoRequestWhileThePromotedPodCannotBeChosen(t *testing.T) {
 	assert.Equal(t, []string{"r-1"}, w.masters())
 }
 
+// Sentinel never chooses a pod with the priority 0. It still shows it for a parked pod that was promoted meanwhile.
+func TestNoRequestWhileThePromotedPodIsShownAsParked(t *testing.T) {
+	w, h := promotedPod(nil)
+	for _, replicas := range w.seen {
+		replicas["r-1"] = look{Replica: Replica{Host: "r-1." + domain, Priority: parkedPriority}}
+	}
+	require.Error(t, h.announce(context.Background(), "r-1"))
+	assert.Empty(t, w.asked)
+	assert.Equal(t, []string{"r-1"}, w.masters())
+}
+
+// The copy of a master without a name stays parked, else Sentinel could choose it instead.
+func TestCopyStaysParkedUntilTheMasterIsNamed(t *testing.T) {
+	unnamed := func() *world {
+		w := &world{
+			pods:     map[string]*redis.DataState{"r-0": replica(0), "r-1": {Master: true, Keys: 7}},
+			priority: map[string]int{"r-0": parkedPriority, "r-1": preferredPriority}, named: "r-2",
+		}
+		w.follow("r-0", "r-1")
+		return w
+	}
+	w := unnamed()
+	w.then = map[time.Duration]func(){time.Minute: func() {
+		assert.Equal(t, parkedPriority, w.priority["r-0"])
+		w.named = "r-1"
+	}}
+	assert.GreaterOrEqual(t, help(w, 5*time.Minute), time.Minute)
+	assert.Equal(t, normalPriority, w.priority["r-0"])
+
+	w = unnamed()
+	help(w, 5*time.Minute)
+	assert.Equal(t, normalPriority, w.priority["r-0"], "not for ever: with all pods parked no Sentinel can ever choose one")
+	assert.Empty(t, w.asked)
+}
+
 func TestSentinelWithTheOldPriorityIsNotAsked(t *testing.T) {
 	w := twoWithData()
 	w.info()
