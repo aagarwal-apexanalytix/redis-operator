@@ -70,7 +70,7 @@ func (w *waits) countNames(view *View, now time.Time) {
 	if !view.Names {
 		return
 	}
-	if now.Sub(w.named) > gapLimit {
+	if now.Sub(w.named) > 4*time.Second {
 		w.able, w.back = now, now
 	}
 	w.named = now

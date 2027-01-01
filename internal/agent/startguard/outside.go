@@ -11,7 +11,7 @@ import (
 // taken while another one shows data. A pod that sees nobody needs "no such
 // name" from DNS for every other pod.
 func (v *View) stillFits(pod string) bool {
-	if v.Failover || v.anyPod((*Peer).leads) || v.reached() != "" || (v.blind() && !v.Gone) {
+	if v.Failover || v.anyPod((*Peer).leads) || v.reached() != "" || (v.blind() && !v.Names) {
 		return false
 	}
 	chosen := v.pod(pod)
