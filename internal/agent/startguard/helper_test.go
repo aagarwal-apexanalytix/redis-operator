@@ -22,10 +22,10 @@ func refused(s *Parked)                   { s.Asked, s.Refused = time.Second, tr
 
 func blind(s *Parked) { s.Blind = true }
 
-func nameless(s *Parked) { s.Nameless = true }
+func nameless(s *Parked) { s.Names = NamesBack }
 
-// resolves is a look in which DNS answers.
-func resolves(v *View) *View { v.Names = true; return v }
+// gone is a look in which DNS knows no other pod.
+func gone(v *View) *View { v.Names, v.Gone = true, true; return v }
 
 func running(v *View) *View { v.Failover = true; return v }
 
@@ -59,8 +59,9 @@ var nextTests = []struct {
 	{"data, no majority", self0("", pod(1), pod(2, keys(5))), parked(limit), Promote, "r-2", true},
 	{"data that can be read wins over a silent pod", self0("", pod(1, silent), pod(2, keys(5))), parked(limit), Promote, "r-2", true},
 	{"sees nobody", self0("", pod(1, silent), pod(2, silent)), parked(9 * time.Minute), Stay, "", true},
-	{"sees nobody for 10 minutes", resolves(self0("", pod(1, silent), pod(2, silent))), parked(10 * time.Minute), Promote, "r-0", true},
-	{"sees nobody, DNS was away", resolves(self0("", pod(1, silent), pod(2, silent))), parked(10*time.Minute, nameless, func(s *Parked) { s.Able-- }), Stay, "", true},
+	{"sees nobody for 10 minutes", gone(self0("", pod(1, silent), pod(2, silent))), parked(10 * time.Minute), Promote, "r-0", true},
+	{"sees nobody, DNS was away", gone(self0("", pod(1, silent), pod(2, silent))), parked(10*time.Minute, nameless, func(s *Parked) { s.Able-- }), Stay, "", true},
+	{"sees nobody, DNS does not answer for one of them", func(v *View) *View { v.Names = true; return v }(self0("", pod(1, silent), pod(2, silent))), parked(20 * time.Minute), Stay, "", true},
 	{"sees nobody, DNS does not answer now", self0("", pod(1, silent), pod(2, silent)), parked(20 * time.Minute), Stay, "", true},
 }
 

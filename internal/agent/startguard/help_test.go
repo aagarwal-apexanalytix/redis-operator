@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,8 +32,10 @@ type world struct {
 	late       func(sentinel, pod string) bool // is true while a Sentinel does not look at a pod
 	asked      []string                        // the Sentinels that got a request for a failover
 	own        ownRedis
-	dnsFault   error // what each lookup says, except that of the own name. No pod is reached then
-	hidden     bool  // no pod reaches another one, DNS says that there is none
+	dnsFault   error                 // what each lookup says, except that of the own name. No pod is reached then
+	hidden     bool                  // no pod reaches another one, DNS says that there is none
+	listed     func(pod string) bool // is true when DNS has an address for a pod
+	unanswered string                // a pod whose name alone gets no answer
 }
 
 // look is what one Sentinel saw last of a replica.
@@ -224,6 +227,10 @@ func helperOf(w *world, number int) (*Helper, *clock) {
 			return []string{"10.0.0.1"}, nil // from the hosts file
 		case w.dnsFault != nil:
 			return nil, w.dnsFault
+		case w.unanswered != "" && host == w.unanswered+"."+domain+".":
+			return nil, errDNSSilent
+		case w.listed != nil && host != "sentinels" && w.listed(strings.TrimSuffix(host, "."+domain+".")):
+			return []string{"10.0.0.9"}, nil
 		case host == "sentinels" && !w.noSentinel:
 			return []string{"s-0", "s-1", "s-2"}, nil
 		}

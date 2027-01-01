@@ -1,10 +1,13 @@
 package startguard
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 const (
-	// aloneLimit is how long a pod that sees nobody stays parked, while DNS answers. Without DNS it is cut off itself
-	// and never leads.
+	// aloneLimit is how long a pod that sees nobody stays parked, while DNS says that there is no other pod. Without DNS,
+	// or when DNS has an address of another pod, it is probably cut off itself and never leads.
 	aloneLimit = 10 * time.Minute
 	// turn keeps the helpers of two pods apart: each number acts that much later than the one before.
 	turn = 30 * time.Second
@@ -16,7 +19,25 @@ const (
 	seesNobody = "this pod sees no other pod and no Sentinel, it stays parked"
 	noNames    = "this pod sees no other pod and no Sentinel, and DNS does not answer or did not a short time ago: it waits and does not " +
 		"become the master, the 10 minutes start when DNS is back"
+	unsure = "this pod sees no other pod and no Sentinel, and DNS does not say of each other pod whether it exists: it waits and does " +
+		"not become the master. Check DNS, and ask each cache pod for its role and its keys"
 )
+
+// Names is how DNS works, as far as a pod that sees nobody can tell.
+type Names int
+
+const (
+	NamesWork Names = iota
+	// NamesAway is set when no lookup had an answer for a while, NamesBack for the 10 minutes after that.
+	NamesAway
+	NamesBack
+)
+
+func listed(pods []string) string {
+	return "DNS still lists other cache pods (" + strings.Join(pods, ", ") + "), but none answers: this pod is probably cut off. It waits " +
+		"for a person and does not become the master. Delete and restart no cache pod, check the nodes, the network and DNS, and ask " +
+		"each cache pod for its role and its keys. The steps are in the guide, Start Guard, 'When a pod waits for a person'"
+}
 
 // Limit is how long a pod stays parked before its helper acts: longer than a normal failover can take.
 func Limit(downAfter, failoverTimeout time.Duration) time.Duration {
@@ -48,9 +69,11 @@ type Parked struct {
 	For, Limit time.Duration
 	// Alone is how long no other pod and no Sentinel answers, Unled when a master was last seen.
 	Alone, Unled time.Duration
-	// Able is the part of Alone that counts for a promotion, Nameless is set when DNS is or was the reason to wait.
-	Able     time.Duration
-	Nameless bool
+	// Able is the part of Alone that counts for a promotion, Names and Listed are why it is shorter: how DNS works, and
+	// the other pods that it had an address for a moment ago.
+	Able   time.Duration
+	Names  Names
+	Listed []string
 	// Blind is set when a look a moment ago had no answer at all.
 	Blind bool
 	// Asked is how long ago a Sentinel was asked for a failover, 0 when it was not. Refused is true when it said no.
@@ -106,15 +129,22 @@ func alone(v *View, s Parked, alarm string) Step {
 	if s.Alone < alarmAfter {
 		return Step{Alarm: alarm}
 	}
-	if v.Names && s.Able >= aloneLimit {
-		return Step{Act: Promote, Pod: v.Self, Alarm: "this pod sees nobody for 10 minutes and becomes an empty master"}
+	if v.Gone && s.Able >= aloneLimit {
+		return Step{Act: Promote, Pod: v.Self, Alarm: "this pod sees nobody for 10 minutes, DNS knows no other pod, and it becomes an empty master"}
 	}
 	return Step{Alarm: s.lonely()}
 }
 
 func (s Parked) lonely() string {
-	if s.Nameless {
+	switch {
+	case s.Names == NamesAway:
 		return noNames
+	case len(s.Listed) > 0:
+		return listed(s.Listed)
+	case s.Names == NamesBack:
+		return noNames
+	case s.Able >= aloneLimit+alarmAfter:
+		return unsure
 	}
 	return seesNobody
 }

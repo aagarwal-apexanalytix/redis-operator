@@ -54,7 +54,7 @@ type vote struct {
 // Look asks all Sentinels and all other pods at the same time.
 func (s *Set) Look(ctx context.Context) *View {
 	view := &View{Number: s.Number}
-	found := make([]bool, s.Size) // DNS gave an answer
+	lookups := make([]error, s.Size)
 	if s.Number >= 0 {
 		view.Self = s.pod(s.Number)
 	}
@@ -68,10 +68,8 @@ func (s *Set) Look(ctx context.Context) *View {
 			defer wait.Done()
 			ctx, cancel := context.WithTimeout(ctx, askLimit)
 			defer cancel()
-			var err error
-			addresses[number], err = s.find(ctx, s.fullName(s.pod(number)))
-			if number != s.Number { // the own name is in the hosts file, it says nothing about DNS
-				found[number] = isAnswer(err)
+			addresses[number], lookups[number] = s.find(ctx, s.fullName(s.pod(number)))
+			if number != s.Number {
 				peers[number] = s.askPod(ctx, number)
 			}
 		}()
@@ -82,13 +80,28 @@ func (s *Set) Look(ctx context.Context) *View {
 		votes = s.askSentinels(ctx)
 	}()
 	wait.Wait()
-	view.Names = slices.Contains(found, true)
+	s.names(view, addresses, lookups)
 	view.Peers = peers
 	if s.Number >= 0 {
 		view.Peers = slices.Delete(peers, s.Number, s.Number+1)
 	}
 	view.count(votes, func(host string) string { return s.podWith(host, addresses) })
 	return view
+}
+
+// names reads what DNS says about the other pods. The own name is in the hosts file, it says nothing about DNS.
+func (s *Set) names(view *View, addresses [][]string, lookups []error) {
+	view.Gone = true
+	for number, err := range lookups {
+		if number == s.Number {
+			continue
+		}
+		view.Names = view.Names || err == nil || noSuchName(err)
+		view.Gone = view.Gone && noSuchName(err)
+		if len(addresses[number]) > 0 {
+			view.Listed = append(view.Listed, s.pod(number))
+		}
+	}
 }
 
 func (s *Set) askPod(ctx context.Context, number int) Peer {
@@ -107,10 +120,10 @@ func (s *Set) askPod(ctx context.Context, number int) Peer {
 // fullName ends with a dot, so that the search domains are not tried: a slow one would hide the answer.
 func (s *Set) fullName(pod string) string { return s.Host(pod) + "." }
 
-// isAnswer is true when DNS works: that a name does not exist is an answer, and the usual one for a pod that is gone.
-func isAnswer(err error) bool {
+// noSuchName is an answer of DNS, and the usual one for a pod that is gone. A time-out or a fault is none.
+func noSuchName(err error) bool {
 	var fault *net.DNSError
-	return err == nil || errors.As(err, &fault) && fault.IsNotFound
+	return errors.As(err, &fault) && fault.IsNotFound
 }
 
 // find looks up a name. Without DNS a lookup takes up to a minute when nothing ends it.

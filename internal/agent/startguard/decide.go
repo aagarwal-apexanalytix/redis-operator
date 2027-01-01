@@ -70,7 +70,11 @@ type View struct {
 	Failover bool
 	// Names is true when DNS gave an answer for the name of another pod, also that there is none.
 	Names bool
-	Peers []Peer
+	// Listed are the other pods that DNS has an address for. Gone is true when it says of every other pod that there is
+	// no such name. A lookup without an answer says neither.
+	Listed []string
+	Gone   bool
+	Peers  []Peer
 	// Me is this pod, for the helper.
 	Me *Peer
 }

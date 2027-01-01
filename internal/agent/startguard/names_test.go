@@ -58,7 +58,9 @@ func TestAnswerOfDNS(t *testing.T) {
 				t.Error("asked for " + host)
 				return nil, errDNSSilent
 			}
-			assert.Equal(t, tt.works, set.Look(context.Background()).Names)
+			view := set.Look(context.Background())
+			assert.Equal(t, tt.works, view.Names)
+			assert.Equal(t, errors.Is(tt.first, errNoSuchName) && errors.Is(tt.second, errNoSuchName), view.Gone, "an unanswered lookup is not gone")
 		})
 	}
 }
@@ -118,6 +120,75 @@ func TestOneLookWithoutDNSDoesNotCount(t *testing.T) {
 	}
 	help(w, 10*time.Minute+20*time.Second)
 	assert.Equal(t, []string{"r-0"}, w.masters())
+}
+
+// alone0 is a pod that is cut off from everything but DNS.
+func alone0() *world {
+	w := slowCopy(0)
+	w.cutOff("r-0")
+	return w
+}
+
+func TestNeverTheMasterWhileDNSListsAnother(t *testing.T) {
+	lookups := 0
+	for name, has := range map[string]func(pod string) bool{
+		"old address is kept": func(pod string) bool { return pod == "r-1" },
+		"two DNS servers that differ": func(pod string) bool {
+			if pod == "r-1" {
+				lookups++
+			}
+			return pod == "r-1" && lookups%2 == 0
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			text, w := logged(t), alone0()
+			w.listed = has
+			w.then = map[time.Duration]func(){
+				50 * time.Second: func() { assert.NotContains(t, text.String(), "ALARM") },
+				90 * time.Second: func() { assert.Contains(t, text.String(), "ALARM: "+listed([]string{"r-1"})) },
+			}
+			help(w, 30*time.Minute)
+			assert.Empty(t, w.log)
+			assert.Equal(t, 3, strings.Count(text.String(), "ALARM: "+listed([]string{"r-1"})), "again every 10 minutes")
+			assert.Equal(t, 3, strings.Count(text.String(), "ALARM: "), "no other alarm")
+		})
+	}
+}
+
+func TestTenMinutesFromTheLastAddress(t *testing.T) {
+	w := alone0()
+	w.listed = func(string) bool { return true }
+	w.then = map[time.Duration]func(){
+		2 * time.Minute:                 func() { w.listed = nil },
+		11*time.Minute + 50*time.Second: func() { assert.Empty(t, w.log) },
+	}
+	help(w, 12*time.Minute+20*time.Second)
+	assert.Equal(t, []string{"r-0"}, w.masters())
+}
+
+func TestOneNameWithoutAnAnswerIsNotGone(t *testing.T) {
+	text, w := logged(t), alone0()
+	w.unanswered = "r-2"
+	w.then = map[time.Duration]func(){20 * time.Minute: func() {
+		assert.Empty(t, w.log)
+		assert.Contains(t, text.String(), "ALARM: "+unsure)
+		w.unanswered = ""
+	}}
+	help(w, 20*time.Minute+20*time.Second)
+	assert.Equal(t, []string{"r-0"}, w.masters())
+}
+
+func TestAnAddressDuringThePromotion(t *testing.T) {
+	w := alone0()
+	w.after = func(command string) {
+		if command == "priority r-0" {
+			w.after, w.listed = nil, func(pod string) bool { return pod == "r-2" }
+		}
+	}
+	help(w, 15*time.Minute)
+	assert.Empty(t, w.masters(), "%v", w.log)
+	assert.Equal(t, []string{"priority r-0", "priority r-0"}, w.log)
+	assert.Equal(t, parkedPriority, w.priority["r-0"])
 }
 
 func TestDNSFailsDuringThePromotion(t *testing.T) {

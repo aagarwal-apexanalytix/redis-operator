@@ -55,8 +55,8 @@ acts by itself, so that the set does not stay down:
 | a pod with data | Sentinel is asked for a failover, else that pod is promoted | 20 s + down-after + 20 s + 2 x failover timeout + 15 s |
 | only empty pods | one of them is promoted | the same |
 | empty pods and a silent one | an empty pod is promoted; **data that only the silent pod has is lost** | the same |
-| nobody, but DNS answers | it promotes itself; **if it was only cut off, its writes are lost later** | 10 minutes |
-| nobody, and DNS does not answer | it gives an alarm and waits | |
+| nobody, and DNS says "no such name" for every other pod | it promotes itself; the cache starts empty | 10 minutes |
+| nobody, and DNS still lists another pod, or does not answer | it gives an alarm and waits; **a person may have to act** | |
 
 A pod that does not answer, while a majority of the Sentinels names it as the master and does not see it down, is not silent:
 only the path between the two pods is broken. The wait starts again as long as that is so, no pod is promoted and no failover
@@ -66,16 +66,25 @@ The times count from the last look that found a master, and the 10 minutes from 
 Time in which a pod gets no answer from anybody does not count; with a network that keeps dropping out the set can stay
 without a master, `NoMaster` says it.
 
-**Without DNS a pod that sees nobody never becomes the master.** A pod or a node that is cut off from everything has no DNS
-either, as a rule. After a minute the log of the pod has an alarm that names DNS as the reason. When DNS is back, the pod copies
-from the master, or the set gets one master in the normal way. That a name does not exist is an answer of DNS, and the usual one
-for a pod that is gone. A time-out, a refused connection or a server with a fault is none, and the own name does not count,
-because it is in the hosts file. When DNS was away for more than 15 seconds, the 10 minutes start again at its first answer.
+**A pod that sees nobody starts alone only when DNS says that there is no other pod.** DNS lists a pod while it is Ready. So an
+address of another pod that does not answer means that this pod is probably cut off itself:
 
-**A node that is cut off together with a DNS pod still has DNS.** A cache pod there becomes an empty master after 10 minutes. There
-are two masters until the cut is over, and the writes to the one that was cut off are lost.
+- Each address of another pod starts the 10 minutes again. At the end, and again directly before the promotion, DNS must say
+  "no such name" for every other pod. A time-out, a refused connection or a server with a fault is not "no such name".
+- When DNS gives no answer at all for more than 15 seconds, the 10 minutes start again at its first answer. The own name does
+  not count, because it is in the hosts file.
+- After a minute the log of the pod has an alarm that names the reason: the pods that DNS still lists, or DNS itself.
+- When the network or DNS is back, the pod copies from the master, or the set gets one master in the normal way.
 
-When DNS is away for the whole set and all its pods restart, the set has no master until DNS is back.
+What this means:
+
+- In rare failures, for example a broken pod network, the set stays without a master until a person acts.
+- When DNS is away for the whole set and all its pods restart, the set has no master until DNS is back.
+- A small gap stays: a node that is cut off together with a DNS pod, at a moment when no other pod of the set was Ready. DNS there
+  says "no such name", so the pod starts empty after 10 minutes. There can be two masters until the cut is over, and the writes
+  to the one that the Sentinels do not name are lost.
+- **Do not set `publishNotReadyAddresses` on the service of the pods.** DNS would go on listing a dead pod, and a pod that is left
+  alone would never start.
 
 While a parked Redis looks for its master without DNS, it hangs for 5 seconds at each try and answers for about 1 second in 6. The
 helper waits up to 7 seconds for it. When the own Redis gives no answer at all for a minute, the log has an alarm of its own.
@@ -146,3 +155,24 @@ master with data gives the alarm, whether it was promoted or started as the mast
   with the data is back after the alarm, before the switch is complete.
 
 `NoMaster` can also come at the first start of a set, when its pods need more than a minute.
+
+## When a pod waits for a person
+
+The alarm "DNS still lists other cache pods" means that the pod is probably cut off. Use `kubectl exec`: it does not need the pod
+network. Give passwords through the environment (`REDISCLI_AUTH`), never in the command line.
+
+1. **Delete and restart no pod.** The set has no storage, a pod that is deleted loses its data for good.
+2. Look at the nodes, at where the pods run, at DNS, and at changed network rules.
+3. Ask every pod on its own for its role and its number of keys (`ROLE`, `DBSIZE`), and every Sentinel which master it names.
+   Without DNS Redis can hang for 5 of 6 seconds, so try several times.
+4. **If another pod is a master or has keys, do not promote the waiting pod.** Repair the network or DNS, then it joins by itself.
+5. A pod that cannot be read counts as a master with data that still takes writes. Repair its node, or make sure that the node is
+   really switched off. `NotReady` is no proof.
+6. Only when every other pod is proven to be empty or not running, and the repair takes too long: choose **one** pod, never two,
+   and run in it first `CONFIG SET replica-priority 100`, then `REPLICAOF NO ONE`. The cache starts empty.
+7. Check that there is one master, that a majority of the Sentinels names it, that the others follow it and that the alarm is over.
+   The helper of that pod tells the Sentinels, do not ask them for a failover by hand.
+8. When the network is back, look again for a second master. The Sentinels make the one that they do not name a replica, and its
+   writes are lost.
+
+Steps 6 and 7 are not tested in a cluster yet.

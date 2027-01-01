@@ -1,6 +1,9 @@
 package startguard
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 const (
 	// gapLimit is how long nobody may look, or be heard, before a wait starts again.
@@ -21,9 +24,12 @@ type waits struct {
 	// looked is the last look, blind the last one without any answer, heard the last one with an answer.
 	looked, blind, heard time.Time
 	// alone is since when nobody answers although the helper looks, for the alarm. able is the same for the promotion:
-	// it starts again when DNS comes back, because the other pods can need a while until they are found. named is the
-	// last look with an answer of DNS.
-	alone, able, named time.Time
+	// it starts again when DNS comes back, because the other pods can need a while until they are found, and with each
+	// address of another pod, because that pod is probably alive. named is the last look with an answer of DNS, back
+	// when it came after a gap.
+	alone, able, named, back time.Time
+	// listed is when DNS had an address last, for each other pod.
+	listed map[string]time.Time
 }
 
 // blind is true when no other pod and no Sentinel answers.
@@ -40,7 +46,7 @@ func (w *waits) count(view *View, now time.Time) {
 		w.alone, w.able = now, now // the node was frozen, or the helper was busy
 	}
 	w.looked = now
-	w.countNames(view.Names, now)
+	w.countNames(view, now)
 	if view.anyPod((*Peer).leads) {
 		w.unled = now
 		w.restart(now)
@@ -60,24 +66,48 @@ func (w *waits) count(view *View, now time.Time) {
 	w.heard, w.alone, w.able = now, now, now
 }
 
-func (w *waits) countNames(answer bool, now time.Time) {
-	if !answer {
+func (w *waits) countNames(view *View, now time.Time) {
+	if !view.Names {
 		return
 	}
 	if now.Sub(w.named) > gapLimit {
-		w.able = now
+		w.able, w.back = now, now
 	}
 	w.named = now
+	for _, pod := range view.Listed {
+		if w.listed == nil {
+			w.listed = map[string]time.Time{}
+		}
+		w.able, w.listed[pod] = now, now
+	}
 }
 
-// nameless is true while DNS is away, and after that until the 10 minutes, which started again, are over.
-func (w *waits) nameless(now time.Time) bool {
-	return now.Sub(w.named) > gapLimit || w.able.Sub(w.alone) > gapLimit
+// stillListed are the pods that DNS had an address for in the last minute. Two DNS servers can differ for a while: the
+// alarm must not change with each answer.
+func (w *waits) stillListed(now time.Time) []string {
+	var pods []string
+	for pod, last := range w.listed {
+		if now.Sub(last) < alarmAfter {
+			pods = append(pods, pod)
+		}
+	}
+	slices.Sort(pods)
+	return pods
+}
+
+func (w *waits) names(now time.Time) Names {
+	switch {
+	case now.Sub(w.named) > gapLimit:
+		return NamesAway
+	case !w.back.IsZero() && now.Sub(w.back) < aloneLimit:
+		return NamesBack
+	}
+	return NamesWork
 }
 
 func (w *waits) state(now time.Time) Parked {
 	state := Parked{
-		For: now.Sub(w.since), Alone: now.Sub(w.alone), Able: now.Sub(w.able), Nameless: w.nameless(now), Unled: now.Sub(w.unled),
+		For: now.Sub(w.since), Alone: now.Sub(w.alone), Able: now.Sub(w.able), Names: w.names(now), Listed: w.stillListed(now), Unled: now.Sub(w.unled),
 		Blind: now.Sub(w.blind) < steadyFor, Refused: w.refused,
 	}
 	if !w.asked.IsZero() {
