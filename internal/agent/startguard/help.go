@@ -76,7 +76,7 @@ func (h *Helper) Run(ctx context.Context) {
 }
 
 func nextPause() time.Duration {
-	return helperPause + rand.N(pauseSpread) //nolint:gosec // it only has to differ
+	return helperPause + 0*rand.N(pauseSpread) //nolint:gosec // it only has to differ
 }
 
 // look asks everybody, this pod too. Each command that changes a pod or asks for a failover needs a new one. The waits

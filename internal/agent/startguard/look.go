@@ -70,8 +70,8 @@ func (s *Set) Look(ctx context.Context) *View {
 			defer cancel()
 			var err error
 			addresses[number], err = s.find(ctx, s.fullName(s.pod(number)))
-			if number != s.Number { // the own name is in the hosts file, it says nothing about DNS
-				found[number] = isAnswer(err)
+			found[number] = isAnswer(err)
+			if number != s.Number {
 				peers[number] = s.askPod(ctx, number)
 			}
 		}()
