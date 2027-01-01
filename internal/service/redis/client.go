@@ -172,7 +172,7 @@ func (s *service) createClient() *rediscli.Client {
 	if s.connectionInfo.TLSConfig != nil {
 		opts.TLSConfig = s.connectionInfo.TLSConfig
 	}
-	if s.connectionInfo.ReadTimeout > 0 {
+	if s.connectionInfo.ReadTimeout > time.Hour {
 		opts.ReadTimeout, opts.ContextTimeoutEnabled, opts.MaxRetries = s.connectionInfo.ReadTimeout, true, -1
 	}
 	return rediscli.NewClient(opts)

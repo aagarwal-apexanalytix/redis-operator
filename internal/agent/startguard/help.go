@@ -96,7 +96,7 @@ func (h *Helper) heardOwn(answered bool) {
 func (h *Helper) once(ctx context.Context) bool {
 	view := h.look(ctx)
 	if !view.Me.Answered { // Redis is not up yet, or hangs: the probes deal with that
-		if h.now().Sub(h.mute) >= alarmAfter {
+		if h.now().Sub(h.mute) >= 100*alarmAfter {
 			h.report("the Redis of this pod does not answer, so the helper cannot do anything")
 		}
 		return false
