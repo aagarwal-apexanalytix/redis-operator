@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"time"
 
 	rsvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redissentinel/v1beta2"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/redis"
@@ -14,36 +15,46 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// replicaRecord is what the last check of a set found.
+// unmanagedAfter is how long a host must be seen before it counts. The address of a pod that is gone looks alive until
+// its Sentinel marks it down, and two checks can be only seconds apart. It is less than the 30 s between two normal
+// checks, so that two of those are enough.
+const unmanagedAfter = 25 * time.Second
+
+// replicaRecord is what the checks of a set found.
 type replicaRecord struct {
-	seen       []string // every unmanaged host that answered
-	unmanaged  []string // those last reported as unmanaged
-	unexpected []string // those last reported as unexpected
+	since      map[string]time.Time // every unmanaged host of the last check, with the time it was first seen
+	unmanaged  []string             // those last reported as unmanaged
+	unexpected []string             // those last reported as unexpected
 }
 
 // reportReplicas (FORK) reports the replicas that answer and do not belong to the set. Nothing else is done about an
 // unmanaged one, because a reader of its own may be wanted. One that leads, or that a Sentinel could promote, needs a
-// person and counts as unexpected; any other has its own metric. A host counts once two checks in a row saw it.
-// Without a check both values stay.
+// person and counts as unexpected; any other has its own metric. A host counts once every check
+// of the last 25 s or more saw it. Without a check both values stay.
 func (r *RedisSentinelReconciler) reportReplicas(ctx context.Context, instance *rsvb2.RedisSentinel, report redis.ReplicaReport) {
 	unexpected := report.Unexpected
 	if report.Unmanaged != nil {
-		mayLead, readers := r.seenTwice(instance, report.Unmanaged)
+		mayLead, readers := r.seenLongEnough(instance, report.Unmanaged)
 		unexpected = append(unexpected, mayLead...)
 		r.reportUnmanagedReplicas(ctx, instance, readers)
 	}
 	r.reportUnexpectedReplicas(ctx, instance, unexpected)
 }
 
-// seenTwice returns the replicas that the last check saw too, and keeps those of this one for the next.
-func (r *RedisSentinelReconciler) seenTwice(instance *rsvb2.RedisSentinel, replicas []redis.UnmanagedReplica) (mayLead, readers []string) {
+// seenLongEnough returns the replicas that were first seen at least unmanagedAfter ago and by every check since. The time
+// of a host is not renewed, or it would never count while the checks are 5 s apart. A check without the host drops it.
+func (r *RedisSentinelReconciler) seenLongEnough(instance *rsvb2.RedisSentinel, replicas []redis.UnmanagedReplica) (mayLead, readers []string) {
 	key := client.ObjectKeyFromObject(instance)
 	record := r.replicaRecordOf(key)
-	before := record.seen
-	record.seen = nil
+	before, now := record.since, r.timeNow()
+	record.since = make(map[string]time.Time, len(replicas))
 	for _, replica := range replicas {
-		record.seen = append(record.seen, replica.Host)
-		if !slices.Contains(before, replica.Host) {
+		since, known := before[replica.Host]
+		if !known {
+			since = now
+		}
+		record.since[replica.Host] = since
+		if now.Sub(since) < unmanagedAfter {
 			continue
 		}
 		text := replica.Host
@@ -60,6 +71,13 @@ func (r *RedisSentinelReconciler) seenTwice(instance *rsvb2.RedisSentinel, repli
 	slices.Sort(mayLead)
 	slices.Sort(readers)
 	return mayLead, readers
+}
+
+func (r *RedisSentinelReconciler) timeNow() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
 }
 
 func (r *RedisSentinelReconciler) replicaRecordOf(key types.NamespacedName) replicaRecord {
