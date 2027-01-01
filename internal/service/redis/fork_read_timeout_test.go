@@ -16,7 +16,8 @@ import (
 // slowRedis gives its first answer on each connection late, as a server that hangs. It knows INFO only.
 func slowRedis(t *testing.T, late time.Duration) ConnectionInfo {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	var network net.ListenConfig
+	listener, err := network.Listen(context.Background(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = listener.Close() })
 	go func() {

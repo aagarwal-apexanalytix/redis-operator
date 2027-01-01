@@ -83,6 +83,12 @@ func (h *Helper) look(ctx context.Context) *View {
 	return view
 }
 
+func (h *Helper) reportMute() {
+	if h.now().Sub(h.mute) >= alarmAfter {
+		h.report("the Redis of this pod does not answer, so the helper cannot do anything")
+	}
+}
+
 func (h *Helper) heardOwn(answered bool) {
 	switch {
 	case answered:
@@ -96,9 +102,7 @@ func (h *Helper) heardOwn(answered bool) {
 func (h *Helper) once(ctx context.Context) bool {
 	view := h.look(ctx)
 	if !view.Me.Answered { // Redis is not up yet, or hangs: the probes deal with that
-		if h.now().Sub(h.mute) >= alarmAfter {
-			h.report("the Redis of this pod does not answer, so the helper cannot do anything")
-		}
+		h.reportMute()
 		return false
 	}
 	if err := h.lower(ctx, view); err != nil {
