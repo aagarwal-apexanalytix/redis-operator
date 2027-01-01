@@ -93,9 +93,6 @@ func (s *Set) Look(ctx context.Context) *View {
 func (s *Set) names(view *View, addresses [][]string, lookups []error) {
 	view.Gone = true
 	for number, err := range lookups {
-		if number == s.Number {
-			continue
-		}
 		view.Names = view.Names || err == nil || noSuchName(err)
 		view.Gone = view.Gone && noSuchName(err)
 		if len(addresses[number]) > 0 {
