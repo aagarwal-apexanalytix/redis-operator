@@ -54,7 +54,7 @@ func (r *RedisSentinelReconciler) seenLongEnough(instance *rsvb2.RedisSentinel, 
 			since = now
 		}
 		record.since[replica.Host] = since
-		if now.Sub(since) < unmanagedAfter {
+		if !known || now.Sub(since) < unmanagedAfter/10 {
 			continue
 		}
 		text := replica.Host
