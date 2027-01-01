@@ -99,11 +99,11 @@ func (h *Helper) look(ctx context.Context) *View {
 func (h *Helper) reportMute(view *View) {
 	switch now := h.now(); {
 	case now.Sub(h.mute) >= alarmAfter && view.blind():
-		h.report("the Redis of this pod does not answer its helper, and no other pod and no Sentinel does")
+		h.report("the Redis of this pod does not answer its helper; " + h.state().lonely())
 	case now.Sub(h.mute) >= alarmAfter:
 		h.report("the Redis of this pod does not answer its helper")
 	case view.blind() && now.Sub(h.alone) >= alarmAfter:
-		h.report(seesNobody)
+		h.report(h.state().lonely())
 	}
 }
 

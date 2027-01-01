@@ -2,6 +2,7 @@ package startguard
 
 import (
 	"context"
+	"errors"
 	"net"
 	"slices"
 	"strconv"
@@ -53,6 +54,7 @@ type vote struct {
 // Look asks all Sentinels and all other pods at the same time.
 func (s *Set) Look(ctx context.Context) *View {
 	view := &View{Number: s.Number}
+	found := make([]bool, s.Size) // DNS gave an answer
 	if s.Number >= 0 {
 		view.Self = s.pod(s.Number)
 	}
@@ -66,8 +68,10 @@ func (s *Set) Look(ctx context.Context) *View {
 			defer wait.Done()
 			ctx, cancel := context.WithTimeout(ctx, askLimit)
 			defer cancel()
-			addresses[number], _ = s.find(ctx, s.Host(s.pod(number)))
-			if number != s.Number {
+			var err error
+			addresses[number], err = s.find(ctx, s.fullName(s.pod(number)))
+			if number != s.Number { // the own name is in the hosts file, it says nothing about DNS
+				found[number] = isAnswer(err)
 				peers[number] = s.askPod(ctx, number)
 			}
 		}()
@@ -78,6 +82,7 @@ func (s *Set) Look(ctx context.Context) *View {
 		votes = s.askSentinels(ctx)
 	}()
 	wait.Wait()
+	view.Names = slices.Contains(found, true)
 	view.Peers = peers
 	if s.Number >= 0 {
 		view.Peers = slices.Delete(peers, s.Number, s.Number+1)
@@ -99,6 +104,15 @@ func (s *Set) askPod(ctx context.Context, number int) Peer {
 	return peer
 }
 
+// fullName ends with a dot, so that the search domains are not tried: a slow one would hide the answer.
+func (s *Set) fullName(pod string) string { return s.Host(pod) + "." }
+
+// isAnswer is true when DNS works: that a name does not exist is an answer, and the usual one for a pod that is gone.
+func isAnswer(err error) bool {
+	var fault *net.DNSError
+	return err == nil || errors.As(err, &fault) && fault.IsNotFound
+}
+
 // find looks up a name. Without DNS a lookup takes up to a minute when nothing ends it.
 func (s *Set) find(ctx context.Context, host string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, askLimit)
@@ -110,7 +124,7 @@ func (s *Set) find(ctx context.Context, host string) ([]string, error) {
 func (s *Set) nameless(ctx context.Context) error {
 	var last error
 	for number := range s.Size {
-		if _, last = s.find(ctx, s.Host(s.pod(number))); last == nil {
+		if _, last = s.find(ctx, s.fullName(s.pod(number))); last == nil {
 			return nil
 		}
 	}
@@ -145,7 +159,7 @@ func (s *Set) isPod(ctx context.Context, pod, host string) bool {
 	if host == redis.NormalizeHost(s.Host(pod)) {
 		return true
 	}
-	addresses, _ := s.find(ctx, s.Host(pod))
+	addresses, _ := s.find(ctx, s.fullName(pod))
 	return slices.ContainsFunc(addresses, func(ip string) bool { return redis.NormalizeHost(ip) == host })
 }
 

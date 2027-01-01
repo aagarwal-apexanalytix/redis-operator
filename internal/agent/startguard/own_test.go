@@ -7,7 +7,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 	"time"
 
@@ -34,7 +33,7 @@ type fromPod struct {
 
 func (f fromPod) reach(to redis.ConnectionInfo) (redis.ConnectionInfo, error) {
 	if to.Host != f.self+"."+domain {
-		if f.noDNS {
+		if f.dnsFault != nil || f.hidden {
 			return to, errOwn
 		}
 		return to, nil
@@ -135,88 +134,6 @@ func TestOwnRedisNeverAnswers(t *testing.T) {
 	assert.Equal(t, 1, bytes.Count(text.Bytes(), []byte(alarm)))
 	help(w, 15*time.Minute)
 	assert.Empty(t, w.log, "nothing is promoted")
-}
-
-func TestDNSComesBack(t *testing.T) {
-	text, w := logged(t), slowCopy(0)
-	back := w.cutOff("r-0")
-	w.own = ownRedis{hangs: true}
-	w.then = map[time.Duration]func(){5 * time.Minute: func() {
-		back()
-		w.own = ownRedis{}
-		w.follow("r-0", "r-2")
-	}}
-	done := help(w, 11*time.Minute)
-	assert.GreaterOrEqual(t, done, 5*time.Minute)
-	assert.Less(t, done, 5*time.Minute+30*time.Second)
-	assert.Equal(t, []string{"r-2"}, w.masters())
-	assert.Equal(t, normalPriority, w.priority["r-0"], "it has its copy, Sentinel may pick it")
-	assert.Contains(t, text.String(), "no alarm any more")
-}
-
-// together runs the helpers of all pods, each with its own clock, until the time. It tells which ones are done.
-type together struct {
-	helpers []*Helper
-	clocks  []*clock
-	done    []bool
-}
-
-func allOf(w *world) *together {
-	all := &together{done: make([]bool, len(names))}
-	for number := range names {
-		h, c := helperOf(w, number)
-		all.helpers, all.clocks = append(all.helpers, h), append(all.clocks, c)
-	}
-	return all
-}
-
-func (a *together) until(at time.Duration) {
-	for {
-		next := -1
-		for i, c := range a.clocks {
-			if !a.done[i] && (next < 0 || c.now().Before(a.clocks[next].now())) {
-				next = i
-			}
-		}
-		if next < 0 || a.clocks[next].since(newClock().now()) >= at {
-			return
-		}
-		a.done[next] = a.helpers[next].once(context.Background())
-		a.clocks[next].sleep(context.Background(), helperPause)
-	}
-}
-
-func TestWholeSetWithoutDNS(t *testing.T) {
-	for name, written := range map[string]int64{"nobody writes": 0, "clients write to one that is not named": 3} {
-		t.Run(name, func(t *testing.T) {
-			text := logged(t)
-			w := &world{
-				pods:     map[string]*redis.DataState{"r-0": replica(0), "r-1": replica(0), "r-2": replica(0)},
-				priority: map[string]int{}, named: "r-0", noSentinel: true, noDNS: true, own: ownRedis{hangs: true},
-			}
-			all := allOf(w)
-			all.until(9*time.Minute + 50*time.Second)
-			assert.Empty(t, w.log)
-			assert.Equal(t, 3, bytes.Count(text.Bytes(), []byte("ALARM: "+seesNobody)), "each pod says it")
-			all.until(12 * time.Minute)
-			assert.Equal(t, names, w.masters(), "the rule for a pod that is cut off")
-
-			w.noDNS, w.noSentinel, w.own = false, false, ownRedis{}
-			w.pods["r-1"].Keys = written
-			all.until(12*time.Minute + 30*time.Second)
-			for _, pod := range names[1:] { // a Sentinel makes each master that it does not name a replica
-				w.follow(pod, "r-0")
-			}
-			all.until(20 * time.Minute)
-			assert.Equal(t, []string{"r-0"}, w.masters())
-			assert.Equal(t, "r-0", w.named)
-			assert.NotContains(t, w.log, "failover", "the master is not moved: %v", w.log)
-			promoted := slices.DeleteFunc(slices.Clone(w.log), func(did string) bool { return !bytes.HasPrefix([]byte(did), []byte("promote ")) })
-			assert.Len(t, promoted, 3, "no change again and again")
-			assert.Equal(t, []bool{true, true, true}, all.done)
-			assert.Equal(t, map[string]int{"r-0": normalPriority, "r-1": normalPriority, "r-2": normalPriority}, w.priority)
-		})
-	}
 }
 
 func TestOnlyTheOwnPodHasTheLongLimit(t *testing.T) {

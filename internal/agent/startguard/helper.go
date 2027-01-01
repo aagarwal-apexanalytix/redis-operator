@@ -3,7 +3,8 @@ package startguard
 import "time"
 
 const (
-	// aloneLimit is how long a pod that sees nobody stays parked. It is probably cut off itself.
+	// aloneLimit is how long a pod that sees nobody stays parked, while DNS answers. Without DNS it is cut off itself
+	// and never leads.
 	aloneLimit = 10 * time.Minute
 	// turn keeps the helpers of two pods apart: each number acts that much later than the one before.
 	turn = 30 * time.Second
@@ -11,7 +12,11 @@ const (
 	alarmAfter = time.Minute
 )
 
-const seesNobody = "this pod sees no other pod and no Sentinel, it stays parked"
+const (
+	seesNobody = "this pod sees no other pod and no Sentinel, it stays parked"
+	noNames    = "this pod sees no other pod and no Sentinel, and DNS does not answer or did not a short time ago: it waits and does not " +
+		"become the master, the 10 minutes start when DNS is back"
+)
 
 // Limit is how long a pod stays parked before its helper acts: longer than a normal failover can take.
 func Limit(downAfter, failoverTimeout time.Duration) time.Duration {
@@ -43,6 +48,9 @@ type Parked struct {
 	For, Limit time.Duration
 	// Alone is how long no other pod and no Sentinel answers, Unled when a master was last seen.
 	Alone, Unled time.Duration
+	// Able is the part of Alone that counts for a promotion, Nameless is set when DNS is or was the reason to wait.
+	Able     time.Duration
+	Nameless bool
 	// Blind is set when a look a moment ago had no answer at all.
 	Blind bool
 	// Asked is how long ago a Sentinel was asked for a failover, 0 when it was not. Refused is true when it said no.
@@ -98,10 +106,17 @@ func alone(v *View, s Parked, alarm string) Step {
 	if s.Alone < alarmAfter {
 		return Step{Alarm: alarm}
 	}
-	if s.Alone < aloneLimit {
-		return Step{Alarm: seesNobody}
+	if v.Names && s.Able >= aloneLimit {
+		return Step{Act: Promote, Pod: v.Self, Alarm: "this pod sees nobody for 10 minutes and becomes an empty master"}
 	}
-	return Step{Act: Promote, Pod: v.Self, Alarm: "this pod sees nobody for 10 minutes and becomes an empty master"}
+	return Step{Alarm: s.lonely()}
+}
+
+func (s Parked) lonely() string {
+	if s.Nameless {
+		return noNames
+	}
+	return seesNobody
 }
 
 func (s Parked) gaveUpOnSentinel() bool {

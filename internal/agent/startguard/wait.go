@@ -20,8 +20,10 @@ type waits struct {
 	unled time.Time
 	// looked is the last look, blind the last one without any answer, heard the last one with an answer.
 	looked, blind, heard time.Time
-	// alone is since when nobody answers although the helper looks.
-	alone time.Time
+	// alone is since when nobody answers although the helper looks, for the alarm. able is the same for the promotion:
+	// it starts again when DNS comes back, because the other pods can need a while until they are found. named is the
+	// last look with an answer of DNS.
+	alone, able, named time.Time
 }
 
 // blind is true when no other pod and no Sentinel answers.
@@ -32,11 +34,13 @@ func (w *waits) restart(now time.Time) { w.since, w.asked, w.refused = now, time
 // count is called after each look.
 func (w *waits) count(view *View, now time.Time) {
 	if w.looked.IsZero() {
-		w.unled, w.heard, w.alone = now, now, now
+		w.unled, w.heard, w.named = now, now, now
+		w.alone, w.able = now, now
 	} else if now.Sub(w.looked) > gapLimit {
-		w.alone = now // the node was frozen, or the helper was busy
+		w.alone, w.able = now, now // the node was frozen, or the helper was busy
 	}
 	w.looked = now
+	w.countNames(view.Names, now)
 	if view.anyPod((*Peer).leads) {
 		w.unled = now
 		w.restart(now)
@@ -53,12 +57,27 @@ func (w *waits) count(view *View, now time.Time) {
 	case !w.blind.Before(w.heard):
 		w.since = w.since.Add(gap)
 	}
-	w.heard, w.alone = now, now
+	w.heard, w.alone, w.able = now, now, now
+}
+
+func (w *waits) countNames(answer bool, now time.Time) {
+	if !answer {
+		return
+	}
+	if now.Sub(w.named) > gapLimit {
+		w.able = now
+	}
+	w.named = now
+}
+
+// nameless is true while DNS is away, and after that until the 10 minutes, which started again, are over.
+func (w *waits) nameless(now time.Time) bool {
+	return now.Sub(w.named) > gapLimit || w.able.Sub(w.alone) > gapLimit
 }
 
 func (w *waits) state(now time.Time) Parked {
 	state := Parked{
-		For: now.Sub(w.since), Alone: now.Sub(w.alone), Unled: now.Sub(w.unled),
+		For: now.Sub(w.since), Alone: now.Sub(w.alone), Able: now.Sub(w.able), Nameless: w.nameless(now), Unled: now.Sub(w.unled),
 		Blind: now.Sub(w.blind) < steadyFor, Refused: w.refused,
 	}
 	if !w.asked.IsZero() {

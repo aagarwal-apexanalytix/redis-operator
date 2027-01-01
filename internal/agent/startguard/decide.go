@@ -68,7 +68,9 @@ type View struct {
 	Up bool
 	// Failover is true while a Sentinel says that a failover runs.
 	Failover bool
-	Peers    []Peer
+	// Names is true when DNS gave an answer for the name of another pod, also that there is none.
+	Names bool
+	Peers []Peer
 	// Me is this pod, for the helper.
 	Me *Peer
 }

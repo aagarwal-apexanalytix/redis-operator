@@ -10,7 +10,7 @@ import (
 const limit = 2 * time.Minute
 
 func parked(d time.Duration, change ...func(*Parked)) Parked {
-	s := Parked{For: d, Alone: d, Unled: d, Limit: limit, FailoverTimeout: 30 * time.Second}
+	s := Parked{For: d, Alone: d, Able: d, Unled: d, Limit: limit, FailoverTimeout: 30 * time.Second}
 	for _, c := range change {
 		c(&s)
 	}
@@ -21,6 +21,11 @@ func asked(d time.Duration) func(*Parked) { return func(s *Parked) { s.Asked = d
 func refused(s *Parked)                   { s.Asked, s.Refused = time.Second, true }
 
 func blind(s *Parked) { s.Blind = true }
+
+func nameless(s *Parked) { s.Nameless = true }
+
+// resolves is a look in which DNS answers.
+func resolves(v *View) *View { v.Names = true; return v }
 
 func running(v *View) *View { v.Failover = true; return v }
 
@@ -54,7 +59,9 @@ var nextTests = []struct {
 	{"data, no majority", self0("", pod(1), pod(2, keys(5))), parked(limit), Promote, "r-2", true},
 	{"data that can be read wins over a silent pod", self0("", pod(1, silent), pod(2, keys(5))), parked(limit), Promote, "r-2", true},
 	{"sees nobody", self0("", pod(1, silent), pod(2, silent)), parked(9 * time.Minute), Stay, "", true},
-	{"sees nobody for 10 minutes", self0("", pod(1, silent), pod(2, silent)), parked(10 * time.Minute), Promote, "r-0", true},
+	{"sees nobody for 10 minutes", resolves(self0("", pod(1, silent), pod(2, silent))), parked(10 * time.Minute), Promote, "r-0", true},
+	{"sees nobody, DNS was away", resolves(self0("", pod(1, silent), pod(2, silent))), parked(10*time.Minute, nameless, func(s *Parked) { s.Able-- }), Stay, "", true},
+	{"sees nobody, DNS does not answer now", self0("", pod(1, silent), pod(2, silent)), parked(20 * time.Minute), Stay, "", true},
 }
 
 func TestNext(t *testing.T) {

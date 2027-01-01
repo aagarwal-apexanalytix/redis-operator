@@ -12,6 +12,8 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+var errNoSuchName = &net.DNSError{Err: "no such host", IsNotFound: true}
+
 // world is a set of three pods with three Sentinels that agree. All of it changes by the commands of the helper only.
 type world struct {
 	pods       map[string]*redis.DataState
@@ -29,7 +31,8 @@ type world struct {
 	late       func(sentinel, pod string) bool // is true while a Sentinel does not look at a pod
 	asked      []string                        // the Sentinels that got a request for a failover
 	own        ownRedis
-	noDNS      bool // no pod reaches another one by its name
+	dnsFault   error // what each lookup says, except that of the own name. No pod is reached then
+	hidden     bool  // no pod reaches another one, DNS says that there is none
 }
 
 // look is what one Sentinel saw last of a replica.
@@ -216,10 +219,15 @@ func helperOf(w *world, number int) (*Helper, *clock) {
 	from := fromPod{world: w, self: set.pod(number), clock: c, began: c.now()}
 	set.Client, set.Number = from, number
 	set.Resolve = func(_ context.Context, host string) ([]string, error) {
-		if host == "sentinels" && !w.noSentinel {
+		switch {
+		case host == set.pod(number)+"."+domain+".":
+			return []string{"10.0.0.1"}, nil // from the hosts file
+		case w.dnsFault != nil:
+			return nil, w.dnsFault
+		case host == "sentinels" && !w.noSentinel:
 			return []string{"s-0", "s-1", "s-2"}, nil
 		}
-		return nil, errors.New("unknown")
+		return nil, errNoSuchName
 	}
 	h := NewHelper(set, 5*time.Second, 30*time.Second)
 	h.Server, h.now, h.sleep, h.since = from, c.now, c.sleep, c.now()

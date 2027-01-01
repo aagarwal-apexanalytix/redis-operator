@@ -3,6 +3,7 @@ package startguard
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
@@ -64,7 +65,9 @@ func setFor(network fakeNet, sentinels ...string) *Set {
 	}
 	return &Set{
 		Base: "r", Size: 3, Domain: domain, Service: "sentinels", Group: "g", Client: network, Redis: redis.ConnectionInfo{Port: "6379"},
-		Resolve: func(_ context.Context, host string) ([]string, error) { return addresses[host], nil },
+		Resolve: func(_ context.Context, host string) ([]string, error) {
+			return addresses[strings.TrimSuffix(host, ".")], nil
+		},
 	}
 }
 
