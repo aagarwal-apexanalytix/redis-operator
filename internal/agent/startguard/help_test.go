@@ -217,6 +217,15 @@ func (w *world) Replicas(_ context.Context, sentinel redis.ConnectionInfo, _ str
 	return replicas, nil
 }
 
+func (w *world) confirm(set *Set) func(ctx context.Context, host string) ([]string, error) {
+	return func(ctx context.Context, host string) ([]string, error) {
+		if w.half != nil {
+			return nil, w.half
+		}
+		return set.Resolve(ctx, host)
+	}
+}
+
 func helperOf(w *world, number int) (*Helper, *clock) {
 	c := newClock()
 	set := setFor(fakeNet{})
@@ -237,12 +246,7 @@ func helperOf(w *world, number int) (*Helper, *clock) {
 		}
 		return nil, errNoSuchName
 	}
-	set.Confirm = func(ctx context.Context, host string) ([]string, error) {
-		if w.half != nil {
-			return nil, w.half
-		}
-		return set.Resolve(ctx, host)
-	}
+	set.Confirm = w.confirm(set)
 	h := NewHelper(set, 5*time.Second, 30*time.Second)
 	h.Server, h.now, h.sleep, h.since = from, c.now, c.sleep, c.now()
 	return h, c
