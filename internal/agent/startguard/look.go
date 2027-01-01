@@ -15,6 +15,14 @@ import (
 // askLimit bounds one question to one pod, with the lookup of its name.
 const askLimit = time.Second
 
+const (
+	// ownHost reaches the Redis beside the helper without a name: a pod that is cut off often has no DNS.
+	ownHost = "127.0.0.1"
+	// ownLimit bounds one question to it. Without DNS a replica hangs for 5 s at each try to find its master, and
+	// answers nobody in that time. One look must stay shorter than gapLimit.
+	ownLimit = 7 * time.Second
+)
+
 // Set is what a pod knows about its own set and its Sentinels.
 type Set struct {
 	// Base is the name of the set, Number the place of this pod in it, Size the number of pods. Number is negative for
@@ -95,18 +103,22 @@ func (s *Set) askPod(ctx context.Context, number int) Peer {
 	return peer
 }
 
-// at returns how to reach a pod of the set.
+// at returns how to reach a pod of the set. The operator has no own pod.
 func (s *Set) at(pod string) redis.ConnectionInfo {
 	info := s.Redis
+	if s.Number >= 0 && pod == s.pod(s.Number) {
+		info.Host, info.ReadTimeout = ownHost, ownLimit
+		return info
+	}
 	info.Host = s.Host(pod)
 	return info
 }
 
 // askPodState returns nil when the pod does not answer.
 func (s *Set) askPodState(ctx context.Context, number int) *redis.DataState {
-	ctx, cancel := context.WithTimeout(ctx, askLimit)
-	defer cancel()
 	info := s.at(s.pod(number))
+	ctx, cancel := context.WithTimeout(ctx, max(askLimit, info.ReadTimeout))
+	defer cancel()
 	state, err := s.Client.Connect(&info).DataState(ctx)
 	if err != nil {
 		return nil

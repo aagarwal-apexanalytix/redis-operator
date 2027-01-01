@@ -41,6 +41,7 @@ type Helper struct {
 	led      time.Time
 	repeated time.Time
 	unnamed  time.Time // since when the Sentinels do not name the master that this helper looks after
+	mute     time.Time // since when the own Redis does not answer
 }
 
 // NewHelper returns the helper of this pod.
@@ -67,22 +68,38 @@ func (h *Helper) Run(ctx context.Context) {
 }
 
 // look asks everybody, this pod too. Each command that changes a pod or asks for a failover needs a new one. The waits
-// count from what was seen last: a helper can run for long beside a working master, when its copy is slow.
+// count from what was seen last: a helper can run for long beside a working master, when its copy is slow. This pod
+// comes first, because its answer can take ownLimit: what the others say is not older than it has to be.
 func (h *Helper) look(ctx context.Context) *View {
-	view := h.Set.Look(ctx)
+	var me *Peer
 	if h.Set.Number >= 0 {
-		me := h.Set.askPod(ctx, h.Set.Number)
-		view.Me = &me
+		own := h.Set.askPod(ctx, h.Set.Number)
+		me = &own
+		h.heardOwn(own.Answered)
 	}
+	view := h.Set.Look(ctx)
+	view.Me = me
 	h.count(view, h.now())
 	return view
+}
+
+func (h *Helper) heardOwn(answered bool) {
+	switch {
+	case answered:
+		h.mute = time.Time{}
+	case h.mute.IsZero():
+		h.mute = h.now()
+	}
 }
 
 // once returns true when the work is done.
 func (h *Helper) once(ctx context.Context) bool {
 	view := h.look(ctx)
-	if !view.Me.Answered {
-		return false // Redis is not up yet, or hangs: the probes deal with that
+	if !view.Me.Answered { // Redis is not up yet, or hangs: the probes deal with that
+		if h.now().Sub(h.mute) >= alarmAfter {
+			h.report("the Redis of this pod does not answer, so the helper cannot do anything")
+		}
+		return false
 	}
 	if err := h.lower(ctx, view); err != nil {
 		log.Printf("start guard: %v, trying again", err)

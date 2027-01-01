@@ -65,6 +65,13 @@ The times count from the last look that found a master, and the 10 minutes from 
 Time in which a pod gets no answer from anybody does not count; with a network that keeps dropping out the set can stay
 without a master, `NoMaster` says it.
 
+**A pod that is cut off has no DNS either, as a rule.** A parked Redis then hangs for 5 seconds at each try to find its
+master, and answers for about 1 second in 6. The helper reaches it through `127.0.0.1` and waits up to 7 seconds for it, so
+the table holds without DNS too: after a minute the log of the pod has the alarm that it sees nobody, after 10 minutes the pod
+becomes a master. Clients that look for it by name do not find it before DNS is back. When DNS is back earlier, the pod
+copies from the master as usual. When the own Redis gives no answer at all for a minute, the log has an alarm of its own, and
+this pod is not promoted.
+
 After a promotion the helper goes on until a majority of the Sentinels names the new master, also when they refuse at
 first or are back only later.
 

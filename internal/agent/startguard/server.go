@@ -82,7 +82,7 @@ func dial(to redis.ConnectionInfo) *rediscli.Client { return rediscli.NewClient(
 func options(to redis.ConnectionInfo) *rediscli.Options {
 	return &rediscli.Options{
 		Addr: net.JoinHostPort(to.Host, to.Port), Password: to.Password, TLSConfig: to.TLSConfig,
-		DialTimeout: askLimit, ReadTimeout: 2 * time.Second, WriteTimeout: askLimit,
+		DialTimeout: askLimit, ReadTimeout: max(2*time.Second, to.ReadTimeout), WriteTimeout: askLimit,
 		MaxRetries: -1, Protocol: 2, DisableIdentity: true,
 	}
 }

@@ -28,6 +28,9 @@ type ConnectionInfo struct {
 	Password string
 	// TLSConfig configuration, nil means TLS is disabled
 	TLSConfig *tls.Config
+	// ReadTimeout (FORK) is how long to wait for one answer, 0 means the default. When it is set there is one try only,
+	// and the deadline of the context counts too.
+	ReadTimeout time.Duration
 }
 
 // ClusterStatus cluster status information, including the number of assigned slots
@@ -168,6 +171,9 @@ func (s *service) createClient() *rediscli.Client {
 	}
 	if s.connectionInfo.TLSConfig != nil {
 		opts.TLSConfig = s.connectionInfo.TLSConfig
+	}
+	if s.connectionInfo.ReadTimeout > 0 {
+		opts.ReadTimeout, opts.ContextTimeoutEnabled, opts.MaxRetries = s.connectionInfo.ReadTimeout, true, -1
 	}
 	return rediscli.NewClient(opts)
 }
