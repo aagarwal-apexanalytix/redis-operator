@@ -10,7 +10,7 @@ import (
 // stillFits is asked right before pod becomes the master: there is none, no failover runs, and an empty pod is not
 // taken while another one shows data. A pod that sees nobody needs an answer of DNS.
 func (v *View) stillFits(pod string) bool {
-	if v.Failover || v.anyPod((*Peer).leads) || v.reached() != "" || (v.blind() && !v.Names) {
+	if v.Failover || v.anyPod((*Peer).leads) || v.reached() != "" {
 		return false
 	}
 	chosen := v.pod(pod)
