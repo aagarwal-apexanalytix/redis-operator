@@ -78,7 +78,7 @@ func (s *Set) Look(whole context.Context) *View {
 				wait.Add(1)
 				go func() {
 					defer wait.Done()
-					addresses[number], lookups[number] = s.confirm(whole, s.fullName(s.pod(number)))
+					_, _ = s.confirm(whole, s.fullName(s.pod(number)))
 				}()
 			}
 			peers[number] = s.askPod(ctx, number)
