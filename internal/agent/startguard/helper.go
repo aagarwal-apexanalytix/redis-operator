@@ -129,7 +129,7 @@ func alone(v *View, s Parked, alarm string) Step {
 	if s.Alone < alarmAfter {
 		return Step{Alarm: alarm}
 	}
-	if v.Gone && s.Able >= aloneLimit {
+	if s.Alone >= aloneLimit {
 		return Step{Act: Promote, Pod: v.Self, Alarm: "this pod sees nobody for 10 minutes, DNS knows no other pod, and it becomes an empty master"}
 	}
 	return Step{Alarm: s.lonely()}
