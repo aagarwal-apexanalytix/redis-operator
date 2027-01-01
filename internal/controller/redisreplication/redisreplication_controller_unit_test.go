@@ -1414,8 +1414,8 @@ func (f *fakeHealer) SentinelReset(context.Context, *rsvb2.RedisSentinel, *rrvb2
 	return nil
 }
 
-func (f *fakeHealer) SentinelForgetGoneReplicas(context.Context, *rsvb2.RedisSentinel, *rrvb2.RedisReplication) ([]string, bool, error) {
-	return nil, false, nil
+func (f *fakeHealer) SentinelForgetGoneReplicas(context.Context, *rsvb2.RedisSentinel, *rrvb2.RedisReplication) (redischecker.ReplicaReport, bool, error) {
+	return redischecker.ReplicaReport{}, false, nil
 }
 
 func (f *fakeHealer) WatchMaster(context.Context, *rrvb2.RedisReplication, *redischecker.SentinelVoters) (time.Duration, bool, error) {

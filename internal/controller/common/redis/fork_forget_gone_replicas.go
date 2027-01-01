@@ -33,6 +33,33 @@ const (
 	twiceKeyPrefix = "twice/"
 )
 
+// ReplicaReport holds the replicas that the Sentinels list and that are no pod of the set.
+type ReplicaReport struct {
+	// Unexpected are the running caches of another set that cannot be removed now, or that the resets did not
+	// remove. It is nil when that was not checked, and empty when it was and there is none.
+	Unexpected []string
+	// Unmanaged are the others that answer. Nothing is reset for them. It is nil when the entries were not checked.
+	Unmanaged []UnmanagedReplica
+}
+
+// UnmanagedReplica answers, but is neither a pod of the set nor known as a cache of another one.
+type UnmanagedReplica struct {
+	Host string
+	// MayLead is set when a Sentinel sees it as a master, or could promote it.
+	MayLead bool
+	// Unsure is set when the operator may not look whether it is a cache of another set.
+	Unsure bool
+}
+
+// owner is what the operator knows about a replica that is no pod of the set.
+type owner int
+
+const (
+	ownerNone    owner = iota // no managed cache has the address
+	ownerOther                // a cache of another set has it
+	ownerUnknown              // the pods of all namespaces may not be listed
+)
+
 type sentinelView struct {
 	service  redis.Service
 	pod      string
@@ -58,43 +85,43 @@ type sentinelView struct {
 // promoted, Sentinel marks only one of the entries and tells the other one, so the same pod, to replicate
 // from itself.
 //
-// It returns the entries that need a person: they answer, do not belong to the set and cannot be removed
-// now, or the resets did not remove them. The result is nil when the entries were not checked, and empty
-// when they were and there is none. The second result asks for the next call soon: a cache of another set
-// is connected now, and only the time after its own operator took it back is of use, or a reset failed, or another
-// Sentinel still lists a pod twice.
-func (h *healer) SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) ([]string, bool, error) {
+// It returns the entries that answer and do not belong to the set, see ReplicaReport. The second result asks for
+// the next call soon: a cache of another set is connected now, and only the time after its own operator took it
+// back is of use, or a reset failed, or another Sentinel still lists a pod twice.
+func (h *healer) SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) (ReplicaReport, bool, error) {
 	logger := log.FromContext(ctx)
 	h.restoreInfoPeriod(ctx, rs)
 	pods, err := PodsOfStatefulSet(ctx, h.k8s, rr.Namespace, rr.RedisStatefulSet())
 	if err != nil {
-		return nil, false, fmt.Errorf("pods of %s: %w", rr.RedisStatefulSet(), err)
+		return ReplicaReport{}, false, fmt.Errorf("pods of %s: %w", rr.RedisStatefulSet(), err)
 	}
 	h.dropRecords(rs, func(host string) bool { return podWithHost(pods, host) != nil })
 	if !allReady(pods, int(rr.Spec.GetReplicationCounts("replication"))) {
 		logger.Info("Not checking the entries of the Sentinels: a pod of the set is missing or not ready", "statefulset", rr.RedisStatefulSet())
-		return nil, h.mustRepeat(rs), nil
+		return ReplicaReport{}, h.mustRepeat(rs), nil
 	}
 	views, unsettled, err := h.settledSentinels(ctx, rs, pods)
 	if err != nil {
-		return nil, h.mustRepeat(rs), err
+		return ReplicaReport{}, h.mustRepeat(rs), err
 	}
 	if unsettled != "" {
 		logger.Info("Not checking the entries of the Sentinels: they are not settled", "reason", unsettled)
-		return nil, h.mustRepeat(rs), nil
+		return ReplicaReport{}, h.mustRepeat(rs), nil
 	}
 
 	h.dropListedOnce(rs, pods, views)
 	stale, err := h.staleEntries(ctx, pods, views)
 	if err != nil {
-		return nil, h.mustRepeat(rs), err
+		return ReplicaReport{}, h.mustRepeat(rs), err
 	}
+	report := ReplicaReport{Unmanaged: stale.unmanaged}
 	if err := h.dropAttached(ctx, rr, pods, views[0].master, &stale); err != nil {
 		// nil when none is held: not checked.
-		return append([]string(nil), stale.held...), h.mustRepeat(rs), err
+		report.Unexpected = append([]string(nil), stale.held...)
+		return report, h.mustRepeat(rs), err
 	}
 	gaveUp, reset, err := h.forgetForeign(ctx, rs, pods, stale.foreign)
-	report := append(stale.held, gaveUp...)
+	report.Unexpected = append(stale.held, gaveUp...)
 	if err != nil || reset {
 		return report, err != nil, err
 	}
@@ -170,10 +197,12 @@ type staleSet struct {
 	// held are the hosts of running caches of another set that must wait: they are connected to the master
 	// of this set, which would report them again after a reset, or a replica of this set is not.
 	held []string
+	// unmanaged are only reported. They are in no other list, so that nothing is reset for them.
+	unmanaged []UnmanagedReplica
 }
 
 func (h *healer) staleEntries(ctx context.Context, pods []corev1.Pod, views []sentinelView) (staleSet, error) {
-	stale := staleSet{held: []string{}}
+	stale := staleSet{held: []string{}, unmanaged: []UnmanagedReplica{}}
 	foreign, err := h.foreignHosts(ctx, pods, views)
 	if err != nil {
 		return staleSet{}, err
@@ -228,29 +257,31 @@ func (h *healer) dropListedOnce(rs *rsvb2.RedisSentinel, pods []corev1.Pod, view
 	}
 }
 
-// foreignHosts tells for every running replica that is no pod of the set whether another set has it.
-func (h *healer) foreignHosts(ctx context.Context, pods []corev1.Pod, views []sentinelView) (map[string]bool, error) {
-	foreign := map[string]bool{}
+// foreignHosts tells for every running replica that is no pod of the set who has it.
+func (h *healer) foreignHosts(ctx context.Context, pods []corev1.Pod, views []sentinelView) (map[string]owner, error) {
+	foreign := map[string]owner{}
 	// What one Sentinel sees running counts for all: another one may not see yet that it came up.
 	for _, view := range views {
 		for _, replica := range view.replicas {
 			if _, known := foreign[replica.Host]; known || replica.Down || podWithHost(pods, replica.Host) != nil {
 				continue
 			}
-			isForeign, err := h.managedElsewhere(ctx, replica.Host)
+			found, err := h.managedElsewhere(ctx, replica.Host)
 			if err != nil {
 				return nil, err
 			}
-			foreign[replica.Host] = isForeign
+			foreign[replica.Host] = found
 		}
 	}
 	return foreign, nil
 }
 
-func (s *staleSet) add(entry staleEntry, replica redis.SentinelReplicaState, foreign bool, pods []corev1.Pod) {
+func (s *staleSet) add(entry staleEntry, replica redis.SentinelReplicaState, has owner, pods []corev1.Pod) {
 	switch {
-	case !foreign:
-		if replica.Down && replica.DownFor >= goneReplicaGrace {
+	case has != ownerOther:
+		if !replica.Down {
+			s.addUnmanaged(UnmanagedReplica{Host: entry.host, MayLead: !replica.NeverMaster, Unsure: has == ownerUnknown})
+		} else if replica.DownFor >= goneReplicaGrace {
 			s.down = append(s.down, entry)
 		}
 	case !replica.Down && replica.MasterHost != "" && podWithHost(pods, replica.MasterHost) != nil:
@@ -258,6 +289,16 @@ func (s *staleSet) add(entry staleEntry, replica redis.SentinelReplicaState, for
 	default:
 		s.foreign = append(s.foreign, entry)
 	}
+}
+
+// addUnmanaged keeps one entry for each host. When the Sentinels do not see the same, the worse counts.
+func (s *staleSet) addUnmanaged(replica UnmanagedReplica) {
+	at := slices.IndexFunc(s.unmanaged, func(known UnmanagedReplica) bool { return known.Host == replica.Host })
+	if at < 0 {
+		s.unmanaged = append(s.unmanaged, replica)
+		return
+	}
+	s.unmanaged[at].MayLead = s.unmanaged[at].MayLead || replica.MayLead
 }
 
 func (s *staleSet) hold(host string) {
@@ -437,10 +478,10 @@ func otherPeers(sentinels []corev1.Pod, peers []redis.SentinelReplicaState) (old
 	return old, talking
 }
 
-// managedElsewhere reports whether a Redis pod outside the set has the address. Other replicas that
+// managedElsewhere tells whether a Redis pod outside the set has the address. Other replicas that
 // answer, such as a reader that is not managed here, are left alone. An operator that may not list
 // pods in all namespaces cannot tell, so it leaves the entry too.
-func (h *healer) managedElsewhere(ctx context.Context, host string) (bool, error) {
+func (h *healer) managedElsewhere(ctx context.Context, host string) (owner, error) {
 	// status.podIP selects by the first address only. When it finds no pod, host can be the second one.
 	for _, options := range []metav1.ListOptions{
 		{FieldSelector: fields.OneTermEqualSelector("status.podIP", host).String()},
@@ -449,10 +490,10 @@ func (h *healer) managedElsewhere(ctx context.Context, host string) (bool, error
 		pods, err := h.k8s.CoreV1().Pods(metav1.NamespaceAll).List(ctx, options)
 		if apierrors.IsForbidden(err) {
 			log.FromContext(ctx).Info("Cannot tell whether a tracked replica belongs to another set: the pods of all namespaces may not be listed", "entry", host)
-			return false, nil
+			return ownerUnknown, nil
 		}
 		if err != nil {
-			return false, fmt.Errorf("look up the pod of a tracked replica: %w", err)
+			return ownerNone, fmt.Errorf("look up the pod of a tracked replica: %w", err)
 		}
 		found := false
 		for i := range pods.Items {
@@ -462,14 +503,14 @@ func (h *healer) managedElsewhere(ctx context.Context, host string) (bool, error
 			}
 			found = true
 			if !pod.Spec.HostNetwork && pod.Labels[redisSetupTypeLabel] != "" {
-				return true, nil
+				return ownerOther, nil
 			}
 		}
 		if found {
-			return false, nil
+			return ownerNone, nil
 		}
 	}
-	return false, nil
+	return ownerNone, nil
 }
 
 func allReady(pods []corev1.Pod, want int) bool {

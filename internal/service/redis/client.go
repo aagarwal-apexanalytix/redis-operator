@@ -122,6 +122,8 @@ type SentinelReplicaState struct {
 	MasterHost string
 	// Silent is the time since the last hello of another Sentinel, negative when unknown; 0 for a replica.
 	Silent time.Duration
+	// NeverMaster is set for a replica that says so itself and has priority 0, which no Sentinel promotes.
+	NeverMaster bool
 }
 
 type InfoSentinelResult struct {
@@ -530,6 +532,7 @@ func parseSentinelState(replica map[string]string) (SentinelReplicaState, error)
 	if replica["role-reported"] == "slave" && replica["master-link-status"] == "ok" {
 		state.MasterHost = NormalizeHost(replica["master-host"])
 	}
+	state.NeverMaster = replica["role-reported"] == "slave" && replica["slave-priority"] == "0"
 	for _, flag := range strings.Split(replica["flags"], ",") {
 		state.Down = state.Down || flag == "s_down"
 	}
