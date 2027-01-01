@@ -97,7 +97,7 @@ func (s *Set) names(view *View, addresses [][]string, lookups []error) {
 			continue
 		}
 		view.Names = view.Names || err == nil || noSuchName(err)
-		view.Gone = view.Gone && noSuchName(err)
+		view.Gone = view.Gone && err != nil
 		if len(addresses[number]) > 0 {
 			view.Listed = append(view.Listed, s.pod(number))
 		}
