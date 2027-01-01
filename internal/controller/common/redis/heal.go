@@ -36,9 +36,8 @@ type Healer interface {
 	SentinelSet(ctx context.Context, rs *rsvb2.RedisSentinel, master string) error
 	SentinelReset(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) error
 	// SentinelForgetGoneReplicas (FORK) removes entries that no longer belong to the set from the
-	// Sentinels. It returns the entries that need a person, nil when it did not check, and whether to call
-	// it again soon.
-	SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) ([]string, bool, error)
+	// Sentinels. It returns the entries that answer, see ReplicaReport, and whether to call it again soon.
+	SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) (ReplicaReport, bool, error)
 
 	// WatchMaster (FORK) asks for a failover when the master is lost and nobody starts one.
 	WatchMaster(ctx context.Context, rr *rrvb2.RedisReplication, voters *SentinelVoters) (again time.Duration, skip bool, err error)
