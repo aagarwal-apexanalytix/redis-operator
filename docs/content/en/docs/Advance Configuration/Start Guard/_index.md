@@ -72,6 +72,9 @@ from the master, or the set gets one master in the normal way. That a name does 
 for a pod that is gone. A time-out, a refused connection or a server with a fault is none, and the own name does not count,
 because it is in the hosts file. When DNS was away for more than 15 seconds, the 10 minutes start again at its first answer.
 
+**A node that is cut off together with a DNS pod still has DNS.** A cache pod there becomes an empty master after 10 minutes. There
+are two masters until the cut is over, and the writes to the one that was cut off are lost.
+
 When DNS is away for the whole set and all its pods restart, the set has no master until DNS is back.
 
 While a parked Redis looks for its master without DNS, it hangs for 5 seconds at each try and answers for about 1 second in 6. The
