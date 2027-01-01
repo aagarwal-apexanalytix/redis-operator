@@ -137,7 +137,7 @@ func TestNeverTheMasterWhileDNSListsAnother(t *testing.T) {
 			if pod == "r-1" {
 				lookups++
 			}
-			return pod == "r-1" && lookups%2 == 0
+			return pod == "r-1" && lookups%3 == 0 // one look finds none, the next one finds it
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -70,7 +70,8 @@ without a master, `NoMaster` says it.
 address of another pod that does not answer means that this pod is probably cut off itself:
 
 - Each address of another pod starts the 10 minutes again. At the end, and again directly before the promotion, DNS must say
-  "no such name" for every other pod. A time-out, a refused connection or a server with a fault is not "no such name".
+  "no such name" for every other pod, in an own question about IPv4 and one about IPv6. A time-out, a refused connection or a
+  server with a fault is not "no such name". Where DNS cannot answer about IPv6 at all, the pod waits for a person.
 - When DNS gives no answer at all for more than 15 seconds, the 10 minutes start again at its first answer. The own name does
   not count, because it is in the hosts file.
 - After a minute the log of the pod has an alarm that names the reason: the pods that DNS still lists, or DNS itself.

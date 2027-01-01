@@ -73,6 +73,7 @@ func setOf(name string, env func(string) string) (*Set, error) {
 		Sentinel: redis.ConnectionInfo{Port: orElse(env(EnvSentinelPort), "26379"), Password: trimmed(env(EnvSentinelPassword))},
 		Service:  env(EnvSentinelService), Group: env(EnvSentinelGroup),
 		Client: redis.NewClient(), Resolve: net.DefaultResolver.LookupHost,
+		Confirm: eachFamily(&net.Resolver{PreferGo: true, StrictErrors: true}),
 	}, nil
 }
 

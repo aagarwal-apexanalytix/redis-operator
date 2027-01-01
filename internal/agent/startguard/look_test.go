@@ -63,12 +63,14 @@ func setFor(network fakeNet, sentinels ...string) *Set {
 	addresses := map[string][]string{
 		"r-0." + domain: {"10.0.0.10"}, "r-1." + domain: {"10.0.0.11"}, "r-2." + domain: {"10.0.0.12"}, "sentinels": sentinels,
 	}
-	return &Set{
+	set := &Set{
 		Base: "r", Size: 3, Domain: domain, Service: "sentinels", Group: "g", Client: network, Redis: redis.ConnectionInfo{Port: "6379"},
 		Resolve: func(_ context.Context, host string) ([]string, error) {
 			return addresses[strings.TrimSuffix(host, ".")], nil
 		},
 	}
+	set.Confirm = func(ctx context.Context, host string) ([]string, error) { return set.Resolve(ctx, host) }
+	return set
 }
 
 func TestLookCountsAllSentinels(t *testing.T) {

@@ -35,6 +35,8 @@ type Set struct {
 
 	Client  redis.Client
 	Resolve func(ctx context.Context, host string) ([]string, error)
+	// Confirm looks a name up again after "no such name". Without it that answer never counts.
+	Confirm func(ctx context.Context, host string) ([]string, error)
 }
 
 func (s *Set) pod(number int) string { return s.Base + "-" + strconv.Itoa(number) }
@@ -52,7 +54,7 @@ type vote struct {
 }
 
 // Look asks all Sentinels and all other pods at the same time.
-func (s *Set) Look(ctx context.Context) *View {
+func (s *Set) Look(whole context.Context) *View {
 	view := &View{Number: s.Number}
 	lookups := make([]error, s.Size)
 	if s.Number >= 0 {
@@ -66,18 +68,26 @@ func (s *Set) Look(ctx context.Context) *View {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			ctx, cancel := context.WithTimeout(ctx, askLimit)
+			ctx, cancel := context.WithTimeout(whole, askLimit)
 			defer cancel()
 			addresses[number], lookups[number] = s.find(ctx, s.fullName(s.pod(number)))
-			if number != s.Number {
-				peers[number] = s.askPod(ctx, number)
+			if number == s.Number {
+				return
 			}
+			if noSuchName(lookups[number]) {
+				wait.Add(1)
+				go func() {
+					defer wait.Done()
+					addresses[number], lookups[number] = s.confirm(whole, s.fullName(s.pod(number)))
+				}()
+			}
+			peers[number] = s.askPod(ctx, number)
 		}()
 	}
 	wait.Add(1)
 	go func() {
 		defer wait.Done()
-		votes = s.askSentinels(ctx)
+		votes = s.askSentinels(whole)
 	}()
 	wait.Wait()
 	s.names(view, addresses, lookups)
@@ -124,6 +134,39 @@ func (s *Set) fullName(pod string) string { return s.Host(pod) + "." }
 func noSuchName(err error) bool {
 	var fault *net.DNSError
 	return errors.As(err, &fault) && fault.IsNotFound
+}
+
+// confirm asks again for a name that a lookup did not find.
+func (s *Set) confirm(ctx context.Context, host string) ([]string, error) {
+	if s.Confirm == nil {
+		return nil, errors.New("nothing confirms that there is no such name")
+	}
+	ctx, cancel := context.WithTimeout(ctx, askLimit)
+	defer cancel()
+	return s.Confirm(ctx, host)
+}
+
+// eachFamily looks up a name and says "no such name" only when DNS says so for both kinds of addresses. Go asks for both
+// at the same time and can keep the first error: for a pod without an IPv6 address that hides a lost answer about IPv4.
+func eachFamily(resolver *net.Resolver) func(ctx context.Context, host string) ([]string, error) {
+	return func(ctx context.Context, host string) ([]string, error) {
+		var last error
+		for _, network := range []string{"ip4", "ip6"} {
+			found, err := resolver.LookupIP(ctx, network, host)
+			if err == nil {
+				addresses := make([]string, 0, len(found))
+				for _, ip := range found {
+					addresses = append(addresses, ip.String())
+				}
+				return addresses, nil
+			}
+			if !noSuchName(err) {
+				return nil, err
+			}
+			last = err
+		}
+		return nil, last
+	}
 }
 
 // find looks up a name. Without DNS a lookup takes up to a minute when nothing ends it.
