@@ -12,13 +12,14 @@ import (
 
 // reportUnexpectedReplicas (FORK) reports replicas that do not belong to this set but are connected to its
 // master, or that the resets of the Sentinels did not remove. A person has to look when that stays. Without a check
-// (nil) the last value stays, so that an alert does not clear by itself.
+// (nil) the last value stays, so that an alert does not clear by itself. The log line and the event come only when the
+// list is another one; the metric says that it goes on.
 func (r *RedisSentinelReconciler) reportUnexpectedReplicas(ctx context.Context, instance *rsvb2.RedisSentinel, hosts []string) {
 	if hosts == nil {
 		return
 	}
 	monitoring.RedisSentinelUnexpectedReplicas.WithLabelValues(instance.Namespace, instance.Name).Set(float64(len(hosts)))
-	if len(hosts) == 0 {
+	if !r.listChanged(instance, func(record *replicaRecord) *[]string { return &record.unexpected }, hosts) || len(hosts) == 0 {
 		return
 	}
 	message := "Replicas that do not belong to this set: " + strings.Join(hosts, ", ")

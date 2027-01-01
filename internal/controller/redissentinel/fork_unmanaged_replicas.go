@@ -14,10 +14,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// unmanagedRecord is what the last check of a set found.
-type unmanagedRecord struct {
-	seen     []string // every host that answered
-	reported []string // those of the last event
+// replicaRecord is what the last check of a set found.
+type replicaRecord struct {
+	seen       []string // every unmanaged host that answered
+	unmanaged  []string // those last reported as unmanaged
+	unexpected []string // those last reported as unexpected
 }
 
 // reportReplicas (FORK) reports the replicas that answer and do not belong to the set. Nothing else is done about an
@@ -37,7 +38,7 @@ func (r *RedisSentinelReconciler) reportReplicas(ctx context.Context, instance *
 // seenTwice returns the replicas that the last check saw too, and keeps those of this one for the next.
 func (r *RedisSentinelReconciler) seenTwice(instance *rsvb2.RedisSentinel, replicas []redis.UnmanagedReplica) (mayLead, readers []string) {
 	key := client.ObjectKeyFromObject(instance)
-	record := r.unmanagedRecordOf(key)
+	record := r.replicaRecordOf(key)
 	before := record.seen
 	record.seen = nil
 	for _, replica := range replicas {
@@ -55,29 +56,39 @@ func (r *RedisSentinelReconciler) seenTwice(instance *rsvb2.RedisSentinel, repli
 			readers = append(readers, text)
 		}
 	}
-	r.unmanaged.Store(key, record)
+	r.replicas.Store(key, record)
 	slices.Sort(mayLead)
 	slices.Sort(readers)
 	return mayLead, readers
 }
 
-func (r *RedisSentinelReconciler) unmanagedRecordOf(key types.NamespacedName) unmanagedRecord {
-	if value, ok := r.unmanaged.Load(key); ok {
-		return value.(unmanagedRecord)
+func (r *RedisSentinelReconciler) replicaRecordOf(key types.NamespacedName) replicaRecord {
+	if value, ok := r.replicas.Load(key); ok {
+		return value.(replicaRecord)
 	}
-	return unmanagedRecord{}
+	return replicaRecord{}
+}
+
+// listChanged keeps the list that the field names, and reports whether it is another one than before. The order of the
+// hosts does not count.
+func (r *RedisSentinelReconciler) listChanged(instance *rsvb2.RedisSentinel, field func(*replicaRecord) *[]string, hosts []string) bool {
+	key := client.ObjectKeyFromObject(instance)
+	record := r.replicaRecordOf(key)
+	last, sorted := field(&record), slices.Sorted(slices.Values(hosts))
+	if slices.Equal(*last, sorted) {
+		return false
+	}
+	*last = sorted
+	r.replicas.Store(key, record)
+	return true
 }
 
 // reportUnmanagedReplicas sets the metric, and writes a log line and an event only when the list is another one.
 func (r *RedisSentinelReconciler) reportUnmanagedReplicas(ctx context.Context, instance *rsvb2.RedisSentinel, hosts []string) {
 	monitoring.RedisSentinelUnmanagedReplicas.WithLabelValues(instance.Namespace, instance.Name).Set(float64(len(hosts)))
-	key := client.ObjectKeyFromObject(instance)
-	record := r.unmanagedRecordOf(key)
-	if slices.Equal(record.reported, hosts) {
+	if !r.listChanged(instance, func(record *replicaRecord) *[]string { return &record.unmanaged }, hosts) {
 		return
 	}
-	record.reported = hosts
-	r.unmanaged.Store(key, record)
 	if len(hosts) == 0 {
 		log.FromContext(ctx).Info("No replica that is not managed here any more")
 		return
@@ -91,7 +102,7 @@ func (r *RedisSentinelReconciler) reportUnmanagedReplicas(ctx context.Context, i
 
 // dropReplicaReport drops all that is kept for a set that is deleted.
 func (r *RedisSentinelReconciler) dropReplicaReport(key types.NamespacedName) {
-	r.unmanaged.Delete(key)
+	r.replicas.Delete(key)
 	monitoring.RedisSentinelUnexpectedReplicas.DeleteLabelValues(key.Namespace, key.Name)
 	monitoring.RedisSentinelUnmanagedReplicas.DeleteLabelValues(key.Namespace, key.Name)
 }
