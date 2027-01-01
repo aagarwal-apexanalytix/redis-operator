@@ -15,13 +15,9 @@ import (
 // askLimit bounds one question to one pod, with the lookup of its name.
 const askLimit = time.Second
 
-const (
-	// ownHost reaches the Redis beside the helper without a name: a pod that is cut off often has no DNS.
-	ownHost = "127.0.0.1"
-	// ownLimit bounds one question to it. Without DNS a replica hangs for 5 s at each try to find its master, and
-	// answers nobody in that time. One look must stay shorter than gapLimit.
-	ownLimit = 7 * time.Second
-)
+// ownLimit bounds one question to the Redis beside the helper. Without DNS a replica hangs for 5 s at each try to find
+// its master, and answers nobody in that time. One look and one pause must stay shorter than gapLimit.
+const ownLimit = 7 * time.Second
 
 // Set is what a pod knows about its own set and its Sentinels.
 type Set struct {
@@ -70,7 +66,7 @@ func (s *Set) Look(ctx context.Context) *View {
 			defer wait.Done()
 			ctx, cancel := context.WithTimeout(ctx, askLimit)
 			defer cancel()
-			addresses[number], _ = s.Resolve(ctx, s.Host(s.pod(number)))
+			addresses[number], _ = s.find(ctx, s.Host(s.pod(number)))
 			if number != s.Number {
 				peers[number] = s.askPod(ctx, number)
 			}
@@ -103,14 +99,31 @@ func (s *Set) askPod(ctx context.Context, number int) Peer {
 	return peer
 }
 
+// find looks up a name. Without DNS a lookup takes up to a minute when nothing ends it.
+func (s *Set) find(ctx context.Context, host string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(ctx, askLimit)
+	defer cancel()
+	return s.Resolve(ctx, host)
+}
+
+// nameless returns an error when no pod of the set has an address.
+func (s *Set) nameless(ctx context.Context) error {
+	var last error
+	for number := range s.Size {
+		if _, last = s.find(ctx, s.Host(s.pod(number))); last == nil {
+			return nil
+		}
+	}
+	return last
+}
+
 // at returns how to reach a pod of the set. The operator has no own pod.
 func (s *Set) at(pod string) redis.ConnectionInfo {
 	info := s.Redis
-	if s.Number >= 0 && pod == s.pod(s.Number) {
-		info.Host, info.ReadTimeout = ownHost, ownLimit
-		return info
-	}
 	info.Host = s.Host(pod)
+	if s.Number >= 0 && pod == s.pod(s.Number) {
+		info.ReadTimeout = ownLimit
+	}
 	return info
 }
 
@@ -132,14 +145,12 @@ func (s *Set) isPod(ctx context.Context, pod, host string) bool {
 	if host == redis.NormalizeHost(s.Host(pod)) {
 		return true
 	}
-	addresses, _ := s.Resolve(ctx, s.Host(pod))
+	addresses, _ := s.find(ctx, s.Host(pod))
 	return slices.ContainsFunc(addresses, func(ip string) bool { return redis.NormalizeHost(ip) == host })
 }
 
 func (s *Set) askSentinels(ctx context.Context) []vote {
-	find, cancel := context.WithTimeout(ctx, askLimit)
-	defer cancel()
-	hosts, err := s.Resolve(find, s.Service)
+	hosts, err := s.find(ctx, s.Service)
 	if err != nil {
 		return nil
 	}

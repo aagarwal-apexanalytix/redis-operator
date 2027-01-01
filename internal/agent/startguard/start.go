@@ -17,11 +17,14 @@ const (
 	waitFor = 20 * time.Second
 )
 
+// ErrNotEmpty is no fault: the pod needs no guard.
+var ErrNotEmpty = errors.New("the data directory holds a file, this pod is not empty")
+
 // Prepare asks, writes the configuration file and returns how Redis starts. It has a result after waitFor at the
 // latest. An error means that nothing was changed: Redis then starts as it did without the guard.
 func Prepare(ctx context.Context, conf, dataDir string) (Start, error) {
 	if HoldsFile(dataDir) {
-		return Start{}, errors.New("the data directory holds a file, this pod is not empty")
+		return Start{}, ErrNotEmpty
 	}
 	set, err := SetFromEnv()
 	if err != nil {

@@ -3,6 +3,7 @@ package startguard
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log"
 	"os"
@@ -63,8 +64,10 @@ func run(ctx context.Context, prepare prepareFunc, conf string, server []string)
 	}
 	start, err := prepare(ctx, conf, util.CoalesceEnv1("DATA_DIR", "/data"))
 	switch {
-	case err != nil:
+	case errors.Is(err, startguard.ErrNotEmpty):
 		log.Printf("start guard: %v, Redis starts as without the guard", err)
+	case err != nil:
+		log.Printf("start guard: ALARM: %v, Redis starts as without the guard and can be an empty master", err)
 	case start.Way == startguard.Follow || start.Way == startguard.Park:
 		startHelper()
 	}

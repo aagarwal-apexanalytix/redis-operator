@@ -87,6 +87,7 @@ func startServer(t *testing.T, env ...string) (pid int, output, conf string) {
 
 func TestRunStartsTheServerWhateverHappens(t *testing.T) {
 	pid, output, conf := startServer(t)
+	assert.Contains(t, output, "ALARM: ")
 	assert.Contains(t, output, "Redis starts as without the guard")
 	assert.Contains(t, output, "server "+strconv.Itoa(pid)+" "+conf, "the same process, with its configuration")
 	assert.NotContains(t, output, "help-out", "no helper")

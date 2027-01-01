@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net"
 	"slices"
 	"strings"
@@ -15,6 +16,11 @@ import (
 
 const (
 	helperPause = 2 * time.Second
+	// pauseSpread is the most that is added to a pause, by chance. A Redis that hangs has a beat of its own, 6 s without
+	// DNS: in step with it every question would come at the same bad moment.
+	pauseSpread = time.Second
+	// alarmAgain is when an alarm that goes on is written again.
+	alarmAgain = 10 * time.Minute
 	// seenLimit bounds the wait for a Sentinel or a pod to show what was just changed.
 	seenLimit = 10 * time.Second
 )
@@ -31,7 +37,8 @@ type Helper struct {
 	sleep func(context.Context, time.Duration)
 
 	waits
-	alarm string
+	alarm   string
+	alarmed time.Time // when it was written last
 	// raised is the pod that got its priority for a promotion that did not come yet, parked are the empty ones that
 	// lost theirs for it.
 	raised string
@@ -42,6 +49,7 @@ type Helper struct {
 	repeated time.Time
 	unnamed  time.Time // since when the Sentinels do not name the master that this helper looks after
 	mute     time.Time // since when the own Redis does not answer
+	settling time.Time // since when only a priority keeps this helper from its end
 }
 
 // NewHelper returns the helper of this pod.
@@ -63,8 +71,12 @@ func (h *Helper) Run(ctx context.Context) {
 		if h.once(ctx) {
 			return
 		}
-		h.sleep(ctx, helperPause)
+		h.sleep(ctx, nextPause())
 	}
+}
+
+func nextPause() time.Duration {
+	return helperPause + rand.N(pauseSpread) //nolint:gosec // it only has to differ
 }
 
 // look asks everybody, this pod too. Each command that changes a pod or asks for a failover needs a new one. The waits
@@ -83,9 +95,15 @@ func (h *Helper) look(ctx context.Context) *View {
 	return view
 }
 
-func (h *Helper) reportMute() {
-	if h.now().Sub(h.mute) >= alarmAfter {
-		h.report("the Redis of this pod does not answer, so the helper cannot do anything")
+// reportMute is for a round without an answer of the own Redis. Nothing can be done then, but it is never silent.
+func (h *Helper) reportMute(view *View) {
+	switch now := h.now(); {
+	case now.Sub(h.mute) >= alarmAfter && view.blind():
+		h.report("the Redis of this pod does not answer its helper, and no other pod and no Sentinel does")
+	case now.Sub(h.mute) >= alarmAfter:
+		h.report("the Redis of this pod does not answer its helper")
+	case view.blind() && now.Sub(h.alone) >= alarmAfter:
+		h.report(seesNobody)
 	}
 }
 
@@ -102,7 +120,7 @@ func (h *Helper) heardOwn(answered bool) {
 func (h *Helper) once(ctx context.Context) bool {
 	view := h.look(ctx)
 	if !view.Me.Answered { // Redis is not up yet, or hangs: the probes deal with that
-		h.reportMute()
+		h.reportMute(view)
 		return false
 	}
 	if err := h.lower(ctx, view); err != nil {
@@ -122,6 +140,7 @@ func (h *Helper) once(ctx context.Context) bool {
 	case view.Me.copied() && !h.emptyChain(ctx, view):
 		return h.settle(ctx)
 	}
+	h.settling = time.Time{}
 	step := Next(view, h.state())
 	h.report(step.Alarm)
 	if err := h.act(ctx, view, step); err != nil {
@@ -160,7 +179,10 @@ func (h *Helper) finish(ctx context.Context, view *View, pod string) bool {
 func (h *Helper) reportUnnamed(view *View, pod string) {
 	switch {
 	case view.names(pod):
-		h.unnamed = time.Time{}
+		if !h.unnamed.IsZero() {
+			h.unnamed = time.Time{}
+			h.report("")
+		}
 	case h.unnamed.IsZero():
 		h.unnamed = h.now()
 	case h.now().Sub(h.unnamed) >= alarmAfter:
@@ -179,9 +201,14 @@ func (h *Helper) state() Parked {
 	return state
 }
 
+// report writes an alarm when it is new, again while it goes on, and one line when there is none any more.
 func (h *Helper) report(alarm string) {
-	if alarm != "" && alarm != h.alarm {
+	switch {
+	case alarm != "" && (alarm != h.alarm || h.now().Sub(h.alarmed) >= alarmAgain):
 		log.Printf("start guard: ALARM: %s", alarm)
+		h.alarmed = h.now()
+	case alarm == "" && h.alarm != "":
+		log.Printf("start guard: no alarm any more, the last one was: %s", h.alarm)
 	}
 	h.alarm = alarm
 }
@@ -208,8 +235,15 @@ func (h *Helper) settle(ctx context.Context) bool {
 		return false
 	}
 	if !h.unprefer(ctx, false) || !h.unpark(ctx, h.look(ctx)) {
+		if h.settling.IsZero() {
+			h.settling = h.now()
+		}
+		if h.now().Sub(h.settling) >= alarmAfter {
+			h.report("the priority of a pod cannot be put back yet: no master is named, or a pod still copies")
+		}
 		return false
 	}
+	h.report("")
 	log.Print("start guard: this pod has its place in the set, done")
 	return true
 }
@@ -422,7 +456,7 @@ func canRun(err error) bool {
 
 // eachSentinel stops at the first one that has no error, or a stopError.
 func (h *Helper) eachSentinel(ctx context.Context, ask func(redis.ConnectionInfo) error) error {
-	hosts, err := h.Set.Resolve(ctx, h.Set.Service)
+	hosts, err := h.Set.find(ctx, h.Set.Service)
 	if err != nil {
 		return err
 	}

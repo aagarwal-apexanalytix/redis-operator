@@ -11,6 +11,8 @@ const (
 	alarmAfter = time.Minute
 )
 
+const seesNobody = "this pod sees no other pod and no Sentinel, it stays parked"
+
 // Limit is how long a pod stays parked before its helper acts: longer than a normal failover can take.
 func Limit(downAfter, failoverTimeout time.Duration) time.Duration {
 	return 20*time.Second + downAfter + 20*time.Second + 2*failoverTimeout + 15*time.Second
@@ -97,7 +99,7 @@ func alone(v *View, s Parked, alarm string) Step {
 		return Step{Alarm: alarm}
 	}
 	if s.Alone < aloneLimit {
-		return Step{Alarm: "this pod sees no other pod and no Sentinel, it stays parked"}
+		return Step{Alarm: seesNobody}
 	}
 	return Step{Act: Promote, Pod: v.Self, Alarm: "this pod sees nobody for 10 minutes and becomes an empty master"}
 }

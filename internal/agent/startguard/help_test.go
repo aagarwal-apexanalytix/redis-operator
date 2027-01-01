@@ -29,6 +29,7 @@ type world struct {
 	late       func(sentinel, pod string) bool // is true while a Sentinel does not look at a pod
 	asked      []string                        // the Sentinels that got a request for a failover
 	own        ownRedis
+	noDNS      bool // no pod reaches another one by its name
 }
 
 // look is what one Sentinel saw last of a replica.
