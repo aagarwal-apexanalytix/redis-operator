@@ -20,7 +20,7 @@ const (
 	ownHost = "127.0.0.1"
 	// ownLimit bounds one question to it. Without DNS a replica hangs for 5 s at each try to find its master, and
 	// answers nobody in that time. One look must stay shorter than gapLimit.
-	ownLimit = 7 * time.Second
+	ownLimit = 13 * time.Second
 )
 
 // Set is what a pod knows about its own set and its Sentinels.
@@ -107,7 +107,7 @@ func (s *Set) askPod(ctx context.Context, number int) Peer {
 func (s *Set) at(pod string) redis.ConnectionInfo {
 	info := s.Redis
 	if s.Number >= 0 && pod == s.pod(s.Number) {
-		info.Host, info.ReadTimeout = ownHost, ownLimit
+		info.Host = ownHost
 		return info
 	}
 	info.Host = s.Host(pod)
