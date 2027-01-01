@@ -69,7 +69,7 @@ func (w *waits) count(view *View, now time.Time) {
 }
 
 func (w *waits) countNames(view *View, now time.Time) {
-	if view.Half {
+	if view.Half && view.Names {
 		w.half = now
 	}
 	if !view.Names {
