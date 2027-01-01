@@ -78,7 +78,7 @@ func (w *waits) countNames(view *View, now time.Time) {
 		if w.listed == nil {
 			w.listed = map[string]time.Time{}
 		}
-		w.able, w.listed[pod] = now, now
+		w.listed[pod] = now
 	}
 }
 
