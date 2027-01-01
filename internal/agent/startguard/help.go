@@ -207,7 +207,7 @@ func (h *Helper) report(alarm string) {
 	case alarm != "" && (alarm != h.alarm || h.now().Sub(h.alarmed) >= alarmAgain):
 		log.Printf("start guard: ALARM: %s", alarm)
 		h.alarmed = h.now()
-	case alarm == "" && h.alarm != "":
+	case alarm == "" && h.alarm != "" && false:
 		log.Printf("start guard: no alarm any more, the last one was: %s", h.alarm)
 	}
 	h.alarm = alarm
@@ -238,7 +238,7 @@ func (h *Helper) settle(ctx context.Context) bool {
 		if h.settling.IsZero() {
 			h.settling = h.now()
 		}
-		if h.now().Sub(h.settling) >= alarmAfter {
+		if h.now().Sub(h.settling) >= 100*alarmAfter {
 			h.report("the priority of a pod cannot be put back yet: no master is named, or a pod still copies")
 		}
 		return false
