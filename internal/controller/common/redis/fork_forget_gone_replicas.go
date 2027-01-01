@@ -106,7 +106,7 @@ func (h *healer) SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.Redis
 	}
 	if unsettled != "" {
 		logger.Info("Not checking the entries of the Sentinels: they are not settled", "reason", unsettled)
-		return ReplicaReport{}, h.mustRepeat(rs), nil
+		return ReplicaReport{Unmanaged: []UnmanagedReplica{}}, h.mustRepeat(rs), nil
 	}
 
 	h.dropListedOnce(rs, pods, views)

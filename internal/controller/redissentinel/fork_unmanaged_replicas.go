@@ -29,7 +29,9 @@ func (r *RedisSentinelReconciler) reportReplicas(ctx context.Context, instance *
 	unexpected := report.Unexpected
 	if report.Unmanaged != nil {
 		mayLead, readers := r.seenTwice(instance, report.Unmanaged)
-		unexpected = append(unexpected, mayLead...)
+		if unexpected != nil {
+			unexpected = append(unexpected, mayLead...)
+		}
 		r.reportUnmanagedReplicas(ctx, instance, readers)
 	}
 	r.reportUnexpectedReplicas(ctx, instance, unexpected)
@@ -47,7 +49,7 @@ func (r *RedisSentinelReconciler) seenTwice(instance *rsvb2.RedisSentinel, repli
 			continue
 		}
 		text := replica.Host
-		if replica.Unsure {
+		if replica.Unsure && replica.MayLead {
 			text += " (can be a cache of another set: the pods of all namespaces may not be listed)"
 		}
 		if replica.MayLead {
