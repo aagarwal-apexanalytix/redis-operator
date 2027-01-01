@@ -28,6 +28,7 @@ type world struct {
 	seen       map[string]map[string]look
 	late       func(sentinel, pod string) bool // is true while a Sentinel does not look at a pod
 	asked      []string                        // the Sentinels that got a request for a failover
+	own        ownRedis
 }
 
 // look is what one Sentinel saw last of a replica.
@@ -211,7 +212,8 @@ func (w *world) Replicas(_ context.Context, sentinel redis.ConnectionInfo, _ str
 func helperOf(w *world, number int) (*Helper, *clock) {
 	c := newClock()
 	set := setFor(fakeNet{})
-	set.Client, set.Number = w, number
+	from := fromPod{world: w, self: set.pod(number), clock: c, began: c.now()}
+	set.Client, set.Number = from, number
 	set.Resolve = func(_ context.Context, host string) ([]string, error) {
 		if host == "sentinels" && !w.noSentinel {
 			return []string{"s-0", "s-1", "s-2"}, nil
@@ -219,7 +221,7 @@ func helperOf(w *world, number int) (*Helper, *clock) {
 		return nil, errors.New("unknown")
 	}
 	h := NewHelper(set, 5*time.Second, 30*time.Second)
-	h.Server, h.now, h.sleep, h.since = w, c.now, c.sleep, c.now()
+	h.Server, h.now, h.sleep, h.since = from, c.now, c.sleep, c.now()
 	return h, c
 }
 
