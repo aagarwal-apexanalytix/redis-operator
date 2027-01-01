@@ -120,6 +120,32 @@ func TestReportKeepsTheValuesWithoutACheck(t *testing.T) {
 	require.Equal(t, [2]int{1, 1}, f.reconcile(t))
 }
 
+func TestReportUnexpectedReplicaOnceForEachList(t *testing.T) {
+	f := newReportFixture(t)
+	for _, step := range []struct {
+		hosts  []string
+		events int
+	}{
+		{[]string{"10.0.0.96", "10.0.0.97"}, 1},
+		{[]string{"10.0.0.96", "10.0.0.97"}, 0},
+		{[]string{"10.0.0.97", "10.0.0.96"}, 0},
+		{nil, 0},
+		{[]string{"10.0.0.96"}, 1},
+		{[]string{}, 0},
+		{[]string{"10.0.0.96"}, 1},
+	} {
+		f.healer.connected, f.healer.unmanaged = step.hosts, nil
+		values := f.reconcile(t)
+		require.Len(t, f.events.Events, step.events, "%v", step.hosts)
+		if step.hosts != nil {
+			require.Equal(t, len(step.hosts), values[0])
+		}
+		for range step.events {
+			require.Contains(t, <-f.events.Events, "Warning UnexpectedReplica")
+		}
+	}
+}
+
 // The caches of other sets are not always checked when the rest is.
 func TestReportReplicaThatCanLeadBesideAPartialCheck(t *testing.T) {
 	f := newReportFixture(t)
