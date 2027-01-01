@@ -107,7 +107,7 @@ func (s *Set) askPod(ctx context.Context, number int) Peer {
 func (s *Set) at(pod string) redis.ConnectionInfo {
 	info := s.Redis
 	if s.Number >= 0 && pod == s.pod(s.Number) {
-		info.Host, info.ReadTimeout = ownHost, ownLimit
+		info.Host, info.ReadTimeout = s.Host(pod), ownLimit
 		return info
 	}
 	info.Host = s.Host(pod)
