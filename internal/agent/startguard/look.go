@@ -149,24 +149,7 @@ func (s *Set) confirm(ctx context.Context, host string) ([]string, error) {
 // eachFamily looks up a name and says "no such name" only when DNS says so for both kinds of addresses. Go asks for both
 // at the same time and can keep the first error: for a pod without an IPv6 address that hides a lost answer about IPv4.
 func eachFamily(resolver *net.Resolver) func(ctx context.Context, host string) ([]string, error) {
-	return func(ctx context.Context, host string) ([]string, error) {
-		var last error
-		for _, network := range []string{"ip4", "ip6"} {
-			found, err := resolver.LookupIP(ctx, network, host)
-			if err == nil {
-				addresses := make([]string, 0, len(found))
-				for _, ip := range found {
-					addresses = append(addresses, ip.String())
-				}
-				return addresses, nil
-			}
-			if !noSuchName(err) {
-				return nil, err
-			}
-			last = err
-		}
-		return nil, last
-	}
+	return (&net.Resolver{PreferGo: true, Dial: resolver.Dial}).LookupHost
 }
 
 // find looks up a name. Without DNS a lookup takes up to a minute when nothing ends it.
