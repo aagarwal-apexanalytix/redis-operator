@@ -71,7 +71,7 @@ func (w *waits) countNames(view *View, now time.Time) {
 		return
 	}
 	if now.Sub(w.named) > gapLimit {
-		w.able, w.back = now, now
+		w.back = now
 	}
 	w.named = now
 	for _, pod := range view.Listed {
