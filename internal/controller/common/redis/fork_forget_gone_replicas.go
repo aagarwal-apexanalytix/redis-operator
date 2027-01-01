@@ -117,12 +117,13 @@ func (h *healer) SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.Redis
 	report := ReplicaReport{Unmanaged: stale.unmanaged}
 	if err := h.dropAttached(ctx, rr, pods, views[0].master, &stale); err != nil {
 		// nil when none is held: not checked.
-		report.Unexpected = append([]string(nil), stale.held...)
+		report.Unexpected, report.Unmanaged = append([]string(nil), stale.held...), nil
 		return report, h.mustRepeat(rs), err
 	}
 	gaveUp, reset, err := h.forgetForeign(ctx, rs, pods, stale.foreign)
 	report.Unexpected = append(stale.held, gaveUp...)
 	if err != nil || reset {
+		report.Unmanaged = nil
 		return report, err != nil, err
 	}
 	soon := slices.ContainsFunc(stale.held, func(host string) bool { return h.huntForeign(rs, host) })
@@ -280,7 +281,7 @@ func (s *staleSet) add(entry staleEntry, replica redis.SentinelReplicaState, has
 	switch {
 	case has != ownerOther:
 		if !replica.Down {
-			s.addUnmanaged(UnmanagedReplica{Host: entry.host, MayLead: !replica.NeverMaster, Unsure: has == ownerUnknown})
+			s.addUnmanaged(UnmanagedReplica{Host: entry.host, MayLead: !replica.NeverMaster, Unsure: has == ownerOther})
 		} else if replica.DownFor >= goneReplicaGrace {
 			s.down = append(s.down, entry)
 		}
@@ -298,7 +299,7 @@ func (s *staleSet) addUnmanaged(replica UnmanagedReplica) {
 		s.unmanaged = append(s.unmanaged, replica)
 		return
 	}
-	s.unmanaged[at].MayLead = s.unmanaged[at].MayLead || replica.MayLead
+	s.unmanaged[at].MayLead = s.unmanaged[at].MayLead && replica.MayLead
 }
 
 func (s *staleSet) hold(host string) {

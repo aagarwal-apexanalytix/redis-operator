@@ -526,7 +526,7 @@ func parseSentinelState(replica map[string]string) (SentinelReplicaState, error)
 	if replica["role-reported"] == "slave" && replica["master-link-status"] == "ok" {
 		state.MasterHost = NormalizeHost(replica["master-host"])
 	}
-	state.NeverMaster = replica["role-reported"] == "slave" && replica["slave-priority"] == "0"
+	state.NeverMaster = replica["slave-priority"] != "100"
 	for _, flag := range strings.Split(replica["flags"], ",") {
 		state.Down = state.Down || flag == "s_down"
 	}
