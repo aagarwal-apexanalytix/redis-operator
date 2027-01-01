@@ -41,6 +41,8 @@ type RedisSentinelReconciler struct {
 	Recorder           record.EventRecorder // FORK
 	// replicas (FORK) holds the replicaRecord of each set.
 	replicas sync.Map
+	// now (FORK) is the clock of a test, nil for the real one.
+	now func() time.Time
 }
 
 func (r *RedisSentinelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {

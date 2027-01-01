@@ -2,6 +2,7 @@ package redissentinel
 
 import (
 	"testing"
+	"time"
 
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
 	rsvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redissentinel/v1beta2"
@@ -22,6 +23,8 @@ type reportFixture struct {
 	instance *rsvb2.RedisSentinel
 	registry *prometheus.Registry
 	events   *record.FakeRecorder
+	start    time.Time
+	clock    time.Time
 }
 
 func newReportFixture(t *testing.T) *reportFixture {
@@ -29,6 +32,9 @@ func newReportFixture(t *testing.T) *reportFixture {
 	f := &reportFixture{healer: &fakeHealer{}, registry: prometheus.NewRegistry(), events: record.NewFakeRecorder(10)}
 	f.r, f.instance = failoverInProgressSentinelReconciler(t, &fakeChecker{}, f.healer)
 	f.r.Recorder = f.events
+	f.start = time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	f.clock = f.start
+	f.r.now = func() time.Time { return f.clock }
 	f.registry.MustRegister(monitoring.RedisSentinelUnexpectedReplicas, monitoring.RedisSentinelUnmanagedReplicas)
 	f.drop()
 	return f
@@ -52,8 +58,21 @@ func (f *reportFixture) values(t *testing.T) [2]int {
 	return values
 }
 
-// pass is one reconcile after a check that found these replicas.
+// at is a check at this many seconds after the start that found these replicas.
+func (f *reportFixture) at(t *testing.T, seconds int, replicas ...redischecker.UnmanagedReplica) [2]int {
+	t.Helper()
+	f.clock = f.start.Add(time.Duration(seconds) * time.Second)
+	return f.check(t, replicas...)
+}
+
+// pass is a check that found these replicas, 30 s after the one before.
 func (f *reportFixture) pass(t *testing.T, replicas ...redischecker.UnmanagedReplica) [2]int {
+	t.Helper()
+	f.clock = f.clock.Add(30 * time.Second)
+	return f.check(t, replicas...)
+}
+
+func (f *reportFixture) check(t *testing.T, replicas ...redischecker.UnmanagedReplica) [2]int {
 	t.Helper()
 	f.healer.connected, f.healer.unmanaged = []string{}, append([]redischecker.UnmanagedReplica{}, replicas...)
 	return f.reconcile(t)
@@ -90,6 +109,31 @@ func TestReportReaderOnceTwoChecksSawIt(t *testing.T) {
 	require.Equal(t, [2]int{0, 0}, f.pass(t, reader))
 	require.Equal(t, [2]int{0, 1}, f.pass(t, reader))
 	require.Len(t, f.events.Events, 1)
+}
+
+// The address of a pod that is gone looks alive until its Sentinel marks it down.
+func TestReportNotAfterTwoChecksInAShortTime(t *testing.T) {
+	f := newReportFixture(t)
+	require.Equal(t, [2]int{0, 0}, f.at(t, 0, reader, stranger))
+	require.Equal(t, [2]int{0, 0}, f.at(t, 5, reader, stranger))
+	require.Empty(t, f.events.Events)
+}
+
+func TestReportWhileTheChecksAreCloseTogether(t *testing.T) {
+	f := newReportFixture(t)
+	for seconds := 0; seconds <= 20; seconds += 5 {
+		require.Equal(t, [2]int{0, 0}, f.at(t, seconds, reader, stranger), "%d s", seconds)
+	}
+	require.Equal(t, [2]int{1, 1}, f.at(t, 25, reader, stranger))
+	require.Len(t, f.events.Events, 2)
+}
+
+func TestReportStartsAgainAfterACheckWithoutIt(t *testing.T) {
+	f := newReportFixture(t)
+	require.Equal(t, [2]int{0, 0}, f.at(t, 0, reader, stranger))
+	require.Equal(t, [2]int{0, 0}, f.at(t, 10))
+	require.Equal(t, [2]int{0, 0}, f.at(t, 30, reader, stranger))
+	require.Empty(t, f.events.Events)
 }
 
 func TestReportReplicaThatCanLeadAsUnexpected(t *testing.T) {
@@ -151,11 +195,13 @@ func TestReportReplicaThatCanLeadBesideAPartialCheck(t *testing.T) {
 	f := newReportFixture(t)
 	f.pass(t, stranger)
 	f.healer.connected = nil
+	f.clock = f.clock.Add(30 * time.Second)
 	require.Equal(t, [2]int{1, 0}, f.reconcile(t))
 	f.healer.unmanaged = []redischecker.UnmanagedReplica{}
 	require.Equal(t, [2]int{1, 0}, f.reconcile(t), "the value stays")
 	f.healer.connected, f.healer.unmanaged = []string{"10.0.0.97"}, []redischecker.UnmanagedReplica{stranger}
 	f.reconcile(t)
+	f.clock = f.clock.Add(30 * time.Second)
 	require.Equal(t, [2]int{2, 0}, f.reconcile(t))
 }
 
