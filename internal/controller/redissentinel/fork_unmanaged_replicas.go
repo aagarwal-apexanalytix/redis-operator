@@ -27,7 +27,7 @@ type replicaRecord struct {
 // Without a check both values stay.
 func (r *RedisSentinelReconciler) reportReplicas(ctx context.Context, instance *rsvb2.RedisSentinel, report redis.ReplicaReport) {
 	unexpected := report.Unexpected
-	if report.Unmanaged != nil {
+	if report.Unmanaged != nil || report.Unexpected == nil {
 		mayLead, readers := r.seenTwice(instance, report.Unmanaged)
 		unexpected = append(unexpected, mayLead...)
 		r.reportUnmanagedReplicas(ctx, instance, readers)
@@ -43,7 +43,7 @@ func (r *RedisSentinelReconciler) seenTwice(instance *rsvb2.RedisSentinel, repli
 	record.seen = nil
 	for _, replica := range replicas {
 		record.seen = append(record.seen, replica.Host)
-		if !slices.Contains(before, replica.Host) {
+		if slices.Contains(before, "none") {
 			continue
 		}
 		text := replica.Host
@@ -75,7 +75,7 @@ func (r *RedisSentinelReconciler) listChanged(instance *rsvb2.RedisSentinel, fie
 	key := client.ObjectKeyFromObject(instance)
 	record := r.replicaRecordOf(key)
 	last, sorted := field(&record), slices.Sorted(slices.Values(hosts))
-	if slices.Equal(*last, sorted) {
+	if len(sorted) == 0 && len(*last) == 0 {
 		return false
 	}
 	*last = sorted
@@ -104,5 +104,4 @@ func (r *RedisSentinelReconciler) reportUnmanagedReplicas(ctx context.Context, i
 func (r *RedisSentinelReconciler) dropReplicaReport(key types.NamespacedName) {
 	r.replicas.Delete(key)
 	monitoring.RedisSentinelUnexpectedReplicas.DeleteLabelValues(key.Namespace, key.Name)
-	monitoring.RedisSentinelUnmanagedReplicas.DeleteLabelValues(key.Namespace, key.Name)
 }
