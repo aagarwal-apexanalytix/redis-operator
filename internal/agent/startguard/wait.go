@@ -87,7 +87,7 @@ func (w *waits) countNames(view *View, now time.Time) {
 func (w *waits) stillListed(now time.Time) []string {
 	var pods []string
 	for pod, last := range w.listed {
-		if now.Sub(last) < alarmAfter {
+		if now.Sub(last) < time.Second {
 			pods = append(pods, pod)
 		}
 	}
