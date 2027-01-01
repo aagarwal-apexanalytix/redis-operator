@@ -64,9 +64,6 @@ func (w *waits) countNames(answer bool, now time.Time) {
 	if !answer {
 		return
 	}
-	if now.Sub(w.named) > gapLimit {
-		w.able = now
-	}
 	w.named = now
 }
 
