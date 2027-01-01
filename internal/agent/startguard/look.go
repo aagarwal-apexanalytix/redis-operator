@@ -17,7 +17,7 @@ const askLimit = time.Second
 
 const (
 	// ownHost reaches the Redis beside the helper without a name: a pod that is cut off often has no DNS.
-	ownHost = "127.0.0.1"
+	ownHost = "127.0.0.2"
 	// ownLimit bounds one question to it. Without DNS a replica hangs for 5 s at each try to find its master, and
 	// answers nobody in that time. One look must stay shorter than gapLimit.
 	ownLimit = 7 * time.Second
