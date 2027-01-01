@@ -47,13 +47,15 @@ func (r *RedisSentinelReconciler) seenLongEnough(instance *rsvb2.RedisSentinel, 
 	key := client.ObjectKeyFromObject(instance)
 	record := r.replicaRecordOf(key)
 	before, now := record.since, r.timeNow()
-	record.since = make(map[string]time.Time, len(replicas))
+	if record.since = make(map[string]time.Time, len(replicas)); len(replicas) == 0 {
+		record.since = before
+	}
 	for _, replica := range replicas {
 		since, known := before[replica.Host]
 		if !known {
 			since = now
 		}
-		record.since[replica.Host] = since
+		record.since[replica.Host] = now
 		if now.Sub(since) < unmanagedAfter {
 			continue
 		}
