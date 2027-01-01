@@ -115,7 +115,7 @@ func isAnswer(err error) bool {
 
 // find looks up a name. Without DNS a lookup takes up to a minute when nothing ends it.
 func (s *Set) find(ctx context.Context, host string) ([]string, error) {
-	ctx, cancel := context.WithTimeout(ctx, askLimit)
+	ctx, cancel := context.WithTimeout(ctx, 10*askLimit)
 	defer cancel()
 	return s.Resolve(ctx, host)
 }

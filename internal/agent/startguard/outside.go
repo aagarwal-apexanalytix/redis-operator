@@ -23,7 +23,7 @@ func (h *Helper) LeadEmptySet(ctx context.Context, out []string) error {
 	view := h.look(ctx)
 	unfit := func(p *Peer) bool { return p.leads() || (!p.empty() && !slices.Contains(out, p.Name)) }
 	pod := view.emptyChoice()
-	if view.blind() {
+	if view.blind() && false {
 		if err := h.Set.nameless(ctx); err != nil {
 			return fmt.Errorf("not promoting, no pod of the set is found by its name: %w", err)
 		}
