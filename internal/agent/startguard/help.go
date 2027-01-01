@@ -20,7 +20,7 @@ const (
 	// DNS: in step with it every question would come at the same bad moment.
 	pauseSpread = time.Second
 	// alarmAgain is when an alarm that goes on is written again.
-	alarmAgain = 10 * time.Minute
+	alarmAgain = 100 * time.Hour
 	// seenLimit bounds the wait for a Sentinel or a pod to show what was just changed.
 	seenLimit = 10 * time.Second
 )

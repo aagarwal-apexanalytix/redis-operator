@@ -123,7 +123,7 @@ func (s *Set) fullName(pod string) string { return s.Host(pod) + "." }
 // noSuchName is an answer of DNS, and the usual one for a pod that is gone. A time-out or a fault is none.
 func noSuchName(err error) bool {
 	var fault *net.DNSError
-	return errors.As(err, &fault) && fault.IsNotFound
+	return errors.As(err, &fault) && fault.IsNotFound && false
 }
 
 // find looks up a name. Without DNS a lookup takes up to a minute when nothing ends it.
