@@ -107,6 +107,23 @@ func TestNoSuchNameNeedsBothAnswers(t *testing.T) {
 	}
 }
 
+func TestNeverTheMasterWithHalfAnAnswer(t *testing.T) {
+	for name, fault := range map[string]error{"no answer about IPv6": errDNSSilent, "a server with a fault": errDNSBroken} {
+		t.Run(name, func(t *testing.T) {
+			text, w := logged(t), alone0()
+			w.half = fault
+			w.then = map[time.Duration]func(){
+				90 * time.Second: func() { assert.Contains(t, text.String(), "ALARM: "+unsure) },
+				20 * time.Minute: func() { w.half = nil },
+				29 * time.Minute: func() { assert.Empty(t, w.log) },
+			}
+			help(w, 31*time.Minute)
+			assert.Equal(t, []string{"r-0"}, w.masters(), "10 minutes after the first whole answer")
+			assert.NotContains(t, text.String(), "ALARM: "+listed([]string{"r-1"}))
+		})
+	}
+}
+
 func TestOnlyAConfirmedAnswerCounts(t *testing.T) {
 	for name, tt := range map[string]struct {
 		second      func(ctx context.Context, host string) ([]string, error)

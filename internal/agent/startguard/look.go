@@ -56,7 +56,7 @@ type vote struct {
 // Look asks all Sentinels and all other pods at the same time.
 func (s *Set) Look(whole context.Context) *View {
 	view := &View{Number: s.Number}
-	lookups := make([]error, s.Size)
+	lookups, half := make([]error, s.Size), make([]bool, s.Size)
 	if s.Number >= 0 {
 		view.Self = s.pod(s.Number)
 	}
@@ -79,6 +79,7 @@ func (s *Set) Look(whole context.Context) *View {
 				go func() {
 					defer wait.Done()
 					addresses[number], lookups[number] = s.confirm(whole, s.fullName(s.pod(number)))
+					half[number] = lookups[number] != nil && !noSuchName(lookups[number])
 				}()
 			}
 			peers[number] = s.askPod(ctx, number)
@@ -91,6 +92,7 @@ func (s *Set) Look(whole context.Context) *View {
 	}()
 	wait.Wait()
 	s.names(view, addresses, lookups)
+	view.Half = slices.Contains(half, true)
 	view.Peers = peers
 	if s.Number >= 0 {
 		view.Peers = slices.Delete(peers, s.Number, s.Number+1)

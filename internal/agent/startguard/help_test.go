@@ -36,6 +36,7 @@ type world struct {
 	hidden     bool                  // no pod reaches another one, DNS says that there is none
 	listed     func(pod string) bool // is true when DNS has an address for a pod
 	unanswered string                // a pod whose name alone gets no answer
+	half       error                 // what the second question about a name says when the first one found none
 }
 
 // look is what one Sentinel saw last of a replica.
@@ -235,6 +236,12 @@ func helperOf(w *world, number int) (*Helper, *clock) {
 			return []string{"s-0", "s-1", "s-2"}, nil
 		}
 		return nil, errNoSuchName
+	}
+	set.Confirm = func(ctx context.Context, host string) ([]string, error) {
+		if w.half != nil {
+			return nil, w.half
+		}
+		return set.Resolve(ctx, host)
 	}
 	h := NewHelper(set, 5*time.Second, 30*time.Second)
 	h.Server, h.now, h.sleep, h.since = from, c.now, c.sleep, c.now()

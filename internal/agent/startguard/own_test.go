@@ -150,7 +150,7 @@ func TestOnlyTheOwnPodHasTheLongLimit(t *testing.T) {
 
 func TestOneLookIsNoGap(t *testing.T) {
 	assert.Greater(t, ownLimit, 5*time.Second, "longer than Redis hangs without DNS")
-	assert.Less(t, ownLimit+askLimit+helperPause+pauseSpread, gapLimit)
+	assert.Less(t, ownLimit+2*askLimit+helperPause+pauseSpread, gapLimit)
 }
 
 func TestPausesDiffer(t *testing.T) {

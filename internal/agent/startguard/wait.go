@@ -28,6 +28,8 @@ type waits struct {
 	// address of another pod, because that pod is probably alive. named is the last look with an answer of DNS, back
 	// when it came after a gap.
 	alone, able, named, back time.Time
+	// half is the last look in which DNS answered only a part of the questions about a name.
+	half time.Time
 	// listed is when DNS had an address last, for each other pod.
 	listed map[string]time.Time
 }
@@ -67,6 +69,9 @@ func (w *waits) count(view *View, now time.Time) {
 }
 
 func (w *waits) countNames(view *View, now time.Time) {
+	if view.Half {
+		w.half = now
+	}
 	if !view.Names {
 		return
 	}
@@ -97,6 +102,8 @@ func (w *waits) stillListed(now time.Time) []string {
 
 func (w *waits) names(now time.Time) Names {
 	switch {
+	case now.Sub(w.named) > gapLimit && !w.half.IsZero() && now.Sub(w.half) <= gapLimit:
+		return NamesHalf
 	case now.Sub(w.named) > gapLimit:
 		return NamesAway
 	case !w.back.IsZero() && now.Sub(w.back) < aloneLimit:

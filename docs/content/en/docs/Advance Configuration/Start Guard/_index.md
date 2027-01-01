@@ -74,7 +74,8 @@ address of another pod that does not answer means that this pod is probably cut 
   server with a fault is not "no such name". Where DNS cannot answer about IPv6 at all, the pod waits for a person.
 - When DNS gives no answer at all for more than 15 seconds, the 10 minutes start again at its first answer. The own name does
   not count, because it is in the hosts file.
-- After a minute the log of the pod has an alarm that names the reason: the pods that DNS still lists, or DNS itself.
+- After a minute the log of the pod has an alarm that names the reason: the pods that DNS still lists, DNS that does not answer,
+  or DNS that does not say of each other pod whether it exists.
 - When the network or DNS is back, the pod copies from the master, or the set gets one master in the normal way.
 
 What this means:

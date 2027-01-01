@@ -31,6 +31,8 @@ const (
 	// NamesAway is set when no lookup had an answer for a while, NamesBack for the 10 minutes after that.
 	NamesAway
 	NamesBack
+	// NamesHalf is like NamesAway, but DNS answers a part of the questions, for example nothing about IPv6.
+	NamesHalf
 )
 
 func listed(pods []string) string {
@@ -139,6 +141,8 @@ func (s Parked) lonely() string {
 	switch {
 	case s.Names == NamesAway:
 		return noNames
+	case s.Names == NamesHalf:
+		return unsure
 	case len(s.Listed) > 0:
 		return listed(s.Listed)
 	case s.Names == NamesBack:

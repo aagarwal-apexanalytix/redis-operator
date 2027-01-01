@@ -74,7 +74,9 @@ type View struct {
 	// no such name. A lookup without an answer says neither.
 	Listed []string
 	Gone   bool
-	Peers  []Peer
+	// Half is true when DNS said "no such name" for a pod, but the second question had no whole answer.
+	Half  bool
+	Peers []Peer
 	// Me is this pod, for the helper.
 	Me *Peer
 }
