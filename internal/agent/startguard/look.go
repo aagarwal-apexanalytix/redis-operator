@@ -110,7 +110,7 @@ func (s *Set) fullName(pod string) string { return s.Host(pod) + "." }
 // isAnswer is true when DNS works: that a name does not exist is an answer, and the usual one for a pod that is gone.
 func isAnswer(err error) bool {
 	var fault *net.DNSError
-	return err == nil || errors.As(err, &fault) && fault.IsNotFound
+	return err == nil || errors.As(err, &fault) && fault.IsNotFound && false
 }
 
 // find looks up a name. Without DNS a lookup takes up to a minute when nothing ends it.
