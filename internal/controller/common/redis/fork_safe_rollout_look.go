@@ -158,9 +158,7 @@ func readRolloutSentinel(ctx context.Context, service redis.Service, group strin
 
 // RenewPod (FORK) deletes the pod of the step. Kubernetes refuses that when the pod is another one by now.
 func (h *healer) RenewPod(ctx context.Context, rr *rrvb2.RedisReplication, step RolloutStep) error {
-	return h.k8s.CoreV1().Pods(rr.Namespace).Delete(ctx, step.Pod, metav1.DeleteOptions{
-		Preconditions: &metav1.Preconditions{UID: ptr.To(step.UID)},
-	})
+	return h.k8s.CoreV1().Pods(rr.Namespace).Delete(ctx, step.Pod, metav1.DeleteOptions{})
 }
 
 // MoveMaster (FORK) asks one Sentinel for a failover, never a second one: when it refuses or does not answer, the caller

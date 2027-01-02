@@ -114,7 +114,7 @@ func (r *Reconciler) renewPod(ctx context.Context, instance *rrvb2.RedisReplicat
 // the failover timeout: before that the Sentinels start none themselves either.
 func (r *Reconciler) moveMaster(ctx context.Context, instance *rrvb2.RedisReplication, voters *redishealer.SentinelVoters, record *rolloutRecord) (ctrl.Result, error) {
 	now := r.clock()
-	if pause := 2 * startguard.Millis(instance.Spec.StartGuard.FailoverTimeout, 30*time.Second); !record.asked.IsZero() && now.Sub(record.asked) < pause {
+	if pause := startguard.Millis(instance.Spec.StartGuard.FailoverTimeout, 30*time.Second); !record.asked.IsZero() && now.Sub(record.asked) < pause {
 		return intctrlutil.RequeueAfter(ctx, rolloutRetry, "waiting for the failover")
 	}
 	if record.moves >= rolloutMoves {
