@@ -36,7 +36,9 @@ warning event `StartGuardIgnored` with the reason, again every hour.
 A set without own liveness times gets fixed ones while the option is on: a delay of 10 seconds, then every 10 seconds, a
 timeout of 5 seconds and 5 failures.
 
-- The init container image must contain this version of the operator, else the pods do not start.
+- The init container image must contain this version of the operator, else the pods do not start. The chart has its own value for
+  it, `redisOperator.initContainerImageTag`. Its default `v0.28.1` is the original project without the guard, so set it to the
+  version of the operator that runs.
 - Turning it on, and every change of `clusterSize` while it is on, changes the pod template.
 - Do not change `clusterSize` while pods are held back from an update (`OnDelete`, a partition): held pods keep the old
   number and can take a part of the set for all of it.
@@ -139,6 +141,53 @@ replica that still has the old data lost its link, that replica becomes the mast
 The helper looks at all pods directly before each command. Two small windows stay: the time between that look and the
 command, 1 to 2 seconds, and a failover that a Sentinel runs already.
 
+## A rolling update can lose data
+
+**A normal rolling update of a set without storage can lose writes, or the whole cache. That is so with and without the
+guard.** In three tests without it writes were lost each time, and once the whole cache. In three tests with it writes were lost
+once. The guard keeps an empty pod from becoming the master beside a pod with data, it does not make the rolling update safe.
+
+Kubernetes deletes the next pod as soon as the one before is Ready. At that moment the Sentinels can still see the renewed pod
+as down. When the next pod is the master, the Sentinels choose a new one, and their order to the renewed pod to copy from it can
+get lost. It is repeated only some seconds later. Until then the new master can be the only pod with the data, and the
+rolling update deletes that one next.
+
+Everything that changes the pod template starts such an update:
+
+- a new image, other resources, a changed annotation, turning `startGuard` on or off, a changed redis configuration;
+- **every write to a Secret that the set uses** for its password, TLS or ACL, also when only a label of the Secret changes: the
+  template holds the resource version of these Secrets;
+- a new version of the operator, when it writes the template differently.
+
+The safe way is by hand, **copies first, the master last, and wait for each pod**. It has two conditions:
+
+- **The new template must have the guard on.** Turning the guard on in this way is fine. Without the guard each renewed pod starts
+  as an empty master beside the pod with the data, in tests for 8 to 36 seconds. Clients that use the plain service of the pods or
+  the name of a pod can write to it, and those writes are lost, also with copies first. When a set stays without the guard, or
+  the guard is **turned off again**, stop such clients first. Clients that ask the Sentinels for the master lost nothing when the
+  guard was turned off in this way in a test.
+- **Do not use it for a changed password.** A renewed pod has the new password and the old master the old one, so the copy cannot
+  log in and gets no data. Both passwords must work at the same time first, on all running pods and Sentinels. That way is not
+  tested.
+
+1. Before the change set `spec.kubernetesConfig.updateStrategy.type` of the `RedisReplication` to `OnDelete`. Check that the
+   StatefulSet has it too. Then make the change. No pod restarts.
+2. Ask every Sentinel for the master. All must name the same pod.
+3. Delete one copy. Wait until it is Ready **and** all Sentinels see it without `s_down`, **and** it says
+   `master_link_status:up` and `master_sync_in_progress:0`, **and** it has the keys. Only then delete the next copy.
+4. When all copies are renewed: ask one Sentinel for `SENTINEL FAILOVER`. Wait until all Sentinels name the new master, and
+   every other pod, also the old master, follows it with the link up.
+   When the set has its Sentinels in `spec.sentinel`, the operator moves the service of the master only when all pods are
+   renewed. Writes through that service are refused until step 5 is done, so do not wait longer than these checks need. With a
+   separate `RedisSentinel` the service follows by itself.
+5. Delete the old master as the last one, and wait for it as in step 3.
+6. Check that **every** pod has the new template: its label `controller-revision-hash` must be the same as
+   `status.updateRevision` of the StatefulSet. Only then set the update strategy back, and no pod restarts. When one pod was
+   missed, setting it back starts the very update that this section warns of.
+
+If one of these points does not come true, stop and delete no further pod. The failover of step 4 is a short break for the
+clients, and writes that no copy had received yet can be lost. For a node drain the same holds: one pod of the set at a time.
+
 ## Alarms
 
 | Metric | Event | Meaning |
@@ -155,8 +204,17 @@ master with data gives the alarm, whether it was promoted or started as the mast
 - It can be missed when the first data was written after the last look of the operator.
 - It also comes, without a loss, when the master changed twice or more between two looks of the operator, and when the pod
   with the data is back after the alarm, before the switch is complete.
+- It also comes for a second master that a person made by hand. The data of the old master is then not lost, although the text of
+  the alarm says so.
 
 `NoMaster` can also come at the first start of a set, when its pods need more than a minute.
+
+The log of a pod can say "the Sentinels do not name the master", although they do. That alarm also comes when the Sentinels refuse
+the login of the guard, so check `sentinelPasswordSecret` first. After a change of that password renew one pod, look in its log
+for "this pod has its place in the set, done", and only then go on.
+
+After a cut of two Sentinels from the rest is over, they can start one failover that nobody needs. There are then two masters for
+about 11 seconds, and writes to the old one are lost for clients that do not ask the Sentinels.
 
 ## When a pod waits for a person
 
@@ -176,5 +234,3 @@ network. Give passwords through the environment (`REDISCLI_AUTH`), never in the 
    The helper of that pod tells the Sentinels, do not ask them for a failover by hand.
 8. When the network is back, look again for a second master. The Sentinels make the one that they do not name a replica, and its
    writes are lost.
-
-Steps 6 and 7 are not tested in a cluster yet.
