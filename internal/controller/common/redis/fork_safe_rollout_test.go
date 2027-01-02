@@ -105,7 +105,7 @@ func TestSafeRolloutGoesOnWithAMajority(t *testing.T) {
 	view.Sentinels[1] = rolloutSentinel{Name: "sentinel-1"}
 	step := view.next()
 	assert.Equal(t, RolloutDelete, step.Action)
-	assert.Contains(t, step.Alarm, "sentinel-1")
+	assert.Equal(t, "only 2 of 3 Sentinels answer", step.Alarm)
 }
 
 func TestSafeRolloutBrokenPods(t *testing.T) {

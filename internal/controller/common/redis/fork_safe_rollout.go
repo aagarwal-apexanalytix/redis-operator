@@ -107,30 +107,38 @@ func (v *rolloutView) agreedMaster() (master *rolloutPod, alarm string, stop *Ro
 	if v.SentinelsRolling {
 		return nil, "", wait("the Sentinels are being renewed")
 	}
-	name, agree, silent := "", 0, []string(nil)
-	for _, sentinel := range v.Sentinels {
-		switch {
-		case !sentinel.Read:
-			silent = append(silent, sentinel.Name)
-			continue
-		case sentinel.Tilt:
-			return nil, "", wait("the Sentinel %s is in tilt", sentinel.Name)
-		case !sentinel.Healthy || sentinel.Master == "" || name != "" && name != sentinel.Master:
-			return nil, "", wait("the Sentinels do not agree on a healthy master")
-		}
-		name = sentinel.Master
-		agree++
+	name, agree, stop := v.namedMaster()
+	if stop != nil {
+		return nil, "", stop
 	}
 	if agree < v.SentinelSize/2+1 {
 		return nil, "", wait("only %d of %d Sentinels answer", agree, v.SentinelSize)
 	}
 	if agree < v.SentinelSize {
-		alarm = fmt.Sprintf("only %d of %d Sentinels answer, silent: %v", agree, v.SentinelSize, silent)
+		alarm = fmt.Sprintf("only %d of %d Sentinels answer", agree, v.SentinelSize)
 	}
 	if at := slices.IndexFunc(v.Pods, func(pod rolloutPod) bool { return pod.Pod.Name == name }); at >= 0 {
 		return &v.Pods[at], alarm, nil
 	}
 	return nil, alarm, wait("the master %s is no pod of the set", name)
+}
+
+// namedMaster returns the name that every Sentinel gives that answers, and how many those are.
+func (v *rolloutView) namedMaster() (name string, agree int, stop *RolloutStep) {
+	for _, sentinel := range v.Sentinels {
+		if !sentinel.Read {
+			continue
+		}
+		if sentinel.Tilt {
+			return "", 0, wait("the Sentinel %s is in tilt", sentinel.Name)
+		}
+		if !sentinel.Healthy || sentinel.Master == "" || agree > 0 && name != sentinel.Master {
+			return "", 0, wait("the Sentinels do not agree on a healthy master")
+		}
+		name = sentinel.Master
+		agree++
+	}
+	return name, agree, nil
 }
 
 // checkSet wants every pod, none of them leaving, and the same size everywhere: a pod that knows an old size can take a
@@ -241,6 +249,12 @@ func (v *rolloutView) notWhole(pod, master *rolloutPod) string {
 		return "a Sentinel does not see it up"
 	case pod == master:
 		return ""
+	}
+	return notFollowing(pod, master)
+}
+
+func notFollowing(pod, master *rolloutPod) string {
+	switch {
 	case !pod.Linked || pod.Busy:
 		return "its link to the master is not up"
 	case pod.Silence > rolloutQuiet:

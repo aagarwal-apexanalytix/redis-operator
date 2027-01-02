@@ -75,9 +75,8 @@ func ParseDataState(info string) (DataState, error) {
 		}
 	}
 	state.Offset, _ = strconv.ParseInt(fields["master_repl_offset"], 10, 64)
-	if seconds, err := strconv.Atoi(fields["master_last_io_seconds_ago"]); err == nil {
-		state.Silence = time.Duration(max(seconds, 0)) * time.Second
-	}
+	seconds, _ := strconv.Atoi(fields["master_last_io_seconds_ago"]) // -1 without a link
+	state.Silence = time.Duration(max(seconds, 0)) * time.Second
 	state.RunID = fields["run_id"]
 	state.Unpicked = !state.Master && slices.Contains([]string{"0", "1"}, fields["slave_priority"])
 	state.Online = onlineReplicas(fields)
