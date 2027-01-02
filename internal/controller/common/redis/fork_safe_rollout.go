@@ -50,9 +50,7 @@ type RolloutStep struct {
 // rolloutPod is one pod of the set at one look.
 type rolloutPod struct {
 	PodState
-	Old bool // it has an older template than the wanted one
-	// Refused is set when it refuses the login. It runs and can hold data that nobody can read, so it is never broken.
-	Refused bool
+	Old     bool // it has an older template than the wanted one
 	Ready   bool
 	Broken  time.Duration // since when it is not Ready or gives no answer
 	Size    int           // the size of the set that its start guard knows

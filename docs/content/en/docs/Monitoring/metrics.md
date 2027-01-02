@@ -30,6 +30,9 @@ Total desired number of redisreplication replicas. Type: Gauge.
 ### redisreplication_replicas_size_mismatch
 Total number of times the redisreplication size mismatches. Type: Gauge.
 
+### redisreplication_rollout_waiting
+Whether a safe rollout has waited for five minutes, so that a person should look. Only for sets with safeRollout. Type: Gauge.
+
 ### redisreplication_skipreconcile
 Whether or not to skip the reconcile of RedisReplication. Type: Gauge.
 

@@ -421,3 +421,15 @@ func TestConfigureSentinelsAttemptsAllOperationsAfterErrors(t *testing.T) {
 	assert.Equal(t, 30*time.Second, result.RequeueAfter)
 	assert.Zero(t, healer.resets)
 }
+
+func (f *fakeHealer) NextRolloutStep(context.Context, *rrvb2.RedisReplication, *redischecker.SentinelVoters) (redischecker.RolloutStep, error) {
+	return redischecker.RolloutStep{}, nil
+}
+
+func (f *fakeHealer) RenewPod(_ context.Context, _ *rrvb2.RedisReplication, step redischecker.RolloutStep) error {
+	return nil
+}
+
+func (f *fakeHealer) MoveMaster(context.Context, *redischecker.SentinelVoters) error {
+	return nil
+}

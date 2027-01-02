@@ -59,6 +59,9 @@ type StartGuard struct {
 	SentinelTLS bool `json:"sentinelTLS,omitempty"`
 	// SentinelPasswordSecret is the password of the Sentinels, when they have one.
 	SentinelPasswordSecret *common.ExistingPasswordSecret `json:"sentinelPasswordSecret,omitempty"`
+	// SafeRollout lets the operator renew the pods after a change of their template: copies first, the master last, and
+	// each pod only when the one before is whole for the Sentinels too. It is off when this is not set.
+	SafeRollout bool `json:"safeRollout,omitempty"`
 	// DownAfterMilliseconds and FailoverTimeout are the settings of the Sentinels. A pod waits for a normal failover
 	// before it acts itself, and that takes longer with higher values.
 	// +kubebuilder:default:="5000"
@@ -118,6 +121,9 @@ type RedisReplicationStatus struct {
 	// StartGuard is what the operator must still know after a restart. It is only written while startGuard is on.
 	// +optional
 	StartGuard *StartGuardStatus `json:"startGuard,omitempty"`
+	// RolloutHeld is set while safeRollout keeps Kubernetes from renewing the pods.
+	// +optional
+	RolloutHeld bool `json:"rolloutHeld,omitempty"`
 }
 
 // StartGuardStatus is the last look of the operator at a set with the start guard.

@@ -127,6 +127,8 @@ type SentinelReplicaState struct {
 }
 
 type InfoSentinelResult struct {
+	// Tilt (FORK) is set while the Sentinel does not trust its clock and decides nothing.
+	Tilt    bool
 	Masters []SentinelMasterInfo
 }
 
@@ -195,7 +197,7 @@ func (c *service) GetInfoSentinel(ctx context.Context) (*InfoSentinelResult, err
 }
 
 func parseInfoSentinel(result string) *InfoSentinelResult {
-	info := &InfoSentinelResult{}
+	info := &InfoSentinelResult{Tilt: strings.Contains(result, "sentinel_tilt:1")}
 	// Expected format: master0:name=myMaster,status=ok,address=10.233.93.209:6379,slaves=2,sentinels=1
 	for _, line := range strings.Split(result, "\r\n") {
 		if master, ok := parseSentinelMasterLine(line); ok {

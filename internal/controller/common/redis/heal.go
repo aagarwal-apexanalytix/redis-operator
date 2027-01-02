@@ -51,6 +51,10 @@ type Healer interface {
 	LeadParkedSet(ctx context.Context, rr *rrvb2.RedisReplication, out []string) error
 	// RestorePriority (FORK) lets Sentinel pick a pod again that has its copy.
 	RestorePriority(ctx context.Context, rr *rrvb2.RedisReplication, pod string) error
+	// NextRolloutStep (FORK) says what a safe rollout does next, RenewPod and MoveMaster do it.
+	NextRolloutStep(ctx context.Context, rr *rrvb2.RedisReplication, voters *SentinelVoters) (RolloutStep, error)
+	RenewPod(ctx context.Context, rr *rrvb2.RedisReplication, step RolloutStep) error
+	MoveMaster(ctx context.Context, voters *SentinelVoters) error
 
 	// UpdateRedisRoleLabel publishes a confirmed masterPod exclusively and labels observed replicas.
 	// With no identified master it publishes each pod's observed role and clears unreachable
@@ -71,6 +75,7 @@ type healer struct {
 	infoPeriods, infoPeriodsKept sync.Map
 	pause                        func(time.Duration) // time.Sleep when nil
 	masters                      masterRecords       // (FORK)
+	broken                       sync.Map            // (FORK) since when a pod is broken, by its UID, see brokenFor
 }
 
 func NewHealer(clientset kubernetes.Interface) Healer {
