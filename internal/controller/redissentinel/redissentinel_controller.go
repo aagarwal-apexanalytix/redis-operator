@@ -3,6 +3,7 @@ package redissentinel
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
@@ -11,7 +12,6 @@ import (
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/redis"
 	intctrlutil "github.com/OT-CONTAINER-KIT/redis-operator/internal/controllerutil"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
-	"github.com/OT-CONTAINER-KIT/redis-operator/internal/monitoring"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -39,6 +39,10 @@ type RedisSentinelReconciler struct {
 	K8sClient          kubernetes.Interface
 	ReplicationWatcher *intctrlutil.ResourceWatcher
 	Recorder           record.EventRecorder // FORK
+	// replicas (FORK) holds the replicaRecord of each set.
+	replicas sync.Map
+	// now (FORK) is the clock of a test, nil for the real one.
+	now func() time.Time
 }
 
 func (r *RedisSentinelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -50,7 +54,7 @@ func (r *RedisSentinelReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	if k8sutils.IsDeleted(instance) {
-		monitoring.RedisSentinelUnexpectedReplicas.DeleteLabelValues(req.Namespace, req.Name)
+		r.dropReplicaReport(req.NamespacedName)
 		if err := k8sutils.HandleRedisSentinelFinalizer(ctx, r.Client, instance, RedisSentinelFinalizer); err != nil {
 			return intctrlutil.RequeueE(ctx, err, "")
 		}
@@ -167,8 +171,8 @@ func (r *RedisSentinelReconciler) configureSentinels(ctx context.Context, instan
 	}
 	// FORK: instead of Healer.SentinelReset, which resets all Sentinels in a row right after a failover, when
 	// the old master is still listed, and leaves them without a replica to promote for up to 10 s.
-	connected, soon, err := r.Healer.SentinelForgetGoneReplicas(ctx, instance, rr)
-	r.reportUnexpectedReplicas(ctx, instance, connected)
+	report, soon, err := r.Healer.SentinelForgetGoneReplicas(ctx, instance, rr)
+	r.reportReplicas(ctx, instance, report)
 	interval := sentinelResyncInterval
 	if soon {
 		interval = foreignResyncInterval

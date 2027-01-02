@@ -216,6 +216,16 @@ for "this pod has its place in the set, done", and only then go on.
 After a cut of two Sentinels from the rest is over, they can start one failover that nobody needs. There are then two masters for
 about 11 seconds, and writes to the old one are lost for clients that do not ask the Sentinels.
 
+## A replica that does not belong to the set
+
+The operator also says when the Sentinels list a replica that is no pod of the set. This does not need `startGuard`. The
+operator only reports it and changes nothing. The event comes when the list changes:
+
+| Metric | Event | Meaning |
+|---|---|---|
+| `redissentinel_unexpected_replicas` | `UnexpectedReplica` (warning) | it does not belong to the set and is still connected or listed, or it leads, or a Sentinel can promote it; a person has to look |
+| `redissentinel_unmanaged_replicas` | `UnmanagedReplica` | the operator does not manage it and no Sentinel promotes it, such as an own reader with `replica-priority 0` |
+
 ## When a pod waits for a person
 
 The alarm "DNS still lists other cache pods" means that the pod is probably cut off. Use `kubectl exec`: it does not need the pod

@@ -172,6 +172,7 @@ type fakeHealer struct {
 	forgets                      int
 	forgetErr                    error
 	connected                    []string
+	unmanaged                    []redischecker.UnmanagedReplica
 	soon                         bool
 	sets, resets                 int
 	monitorErr, setErr, resetErr error
@@ -193,9 +194,9 @@ func (f *fakeHealer) SentinelReset(context.Context, *rsvb2.RedisSentinel, *rrvb2
 	return f.resetErr
 }
 
-func (f *fakeHealer) SentinelForgetGoneReplicas(context.Context, *rsvb2.RedisSentinel, *rrvb2.RedisReplication) ([]string, bool, error) {
+func (f *fakeHealer) SentinelForgetGoneReplicas(context.Context, *rsvb2.RedisSentinel, *rrvb2.RedisReplication) (redischecker.ReplicaReport, bool, error) {
 	f.forgets++
-	return f.connected, f.soon, f.forgetErr
+	return redischecker.ReplicaReport{Unexpected: f.connected, Unmanaged: f.unmanaged}, f.soon, f.forgetErr
 }
 
 func (f *fakeHealer) WatchMaster(context.Context, *rrvb2.RedisReplication, *redischecker.SentinelVoters) (time.Duration, bool, error) {

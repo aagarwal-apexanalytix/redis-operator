@@ -41,6 +41,7 @@ type goneFixture struct {
 	check    func() error
 	// connected is what the last check returned.
 	connected []string
+	unmanaged []UnmanagedReplica
 	soon      bool
 	lookups   int
 	// clock is moved by the tests.
@@ -179,7 +180,9 @@ func newGoneFixture(t *testing.T, extra redisservice.SentinelReplicaState) *gone
 	}}
 	f.k8s.PrependReactor("list", "pods", f.podsByIP)
 	f.check = func() (err error) {
-		f.connected, f.soon, err = f.h.SentinelForgetGoneReplicas(f.ctx, rs, rr)
+		var report ReplicaReport
+		report, f.soon, err = f.h.SentinelForgetGoneReplicas(f.ctx, rs, rr)
+		f.connected, f.unmanaged = report.Unexpected, report.Unmanaged
 		return err
 	}
 	return f

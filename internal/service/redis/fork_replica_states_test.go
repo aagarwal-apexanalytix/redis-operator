@@ -59,3 +59,24 @@ func TestSentinelPeerStatesAsksForTheOtherSentinels(t *testing.T) {
 		require.Equal(t, [][]string{{"SENTINEL", "SENTINELS", "mymaster"}}, srv.recordedCommands())
 	}
 }
+
+func TestSentinelReplicaStatesNeverMaster(t *testing.T) {
+	for name, tc := range map[string]struct {
+		fields string
+		never  bool
+	}{
+		"priority 0":                {"+role-reported\r\n+slave\r\n+slave-priority\r\n+0\r\n", true},
+		"priority 100":              {"+role-reported\r\n+slave\r\n+slave-priority\r\n+100\r\n", false},
+		"a master, priority 0":      {"+role-reported\r\n+master\r\n+slave-priority\r\n+0\r\n", false},
+		"the priority is missing":   {"+role-reported\r\n+slave\r\n+runid\r\n+abc\r\n", false},
+		"the priority is no number": {"+role-reported\r\n+slave\r\n+slave-priority\r\n+?\r\n", false},
+		"the role is missing":       {"+runid\r\n+abc\r\n+slave-priority\r\n+0\r\n", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc, _ := testSentinelService(t, "*1\r\n%4\r\n+ip\r\n+10.0.0.9\r\n+flags\r\n+slave\r\n"+tc.fields)
+			states, err := svc.SentinelReplicaStates(t.Context(), "mymaster")
+			require.NoError(t, err)
+			require.Equal(t, []SentinelReplicaState{{Host: "10.0.0.9", NeverMaster: tc.never}}, states)
+		})
+	}
+}
