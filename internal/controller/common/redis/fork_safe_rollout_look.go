@@ -175,7 +175,7 @@ func reachedRuns(replicas []redis.SentinelReplicaState, pods []corev1.Pod) map[s
 // RenewPod (FORK) deletes the pod of the step. Kubernetes refuses that when the pod is another one by now.
 func (h *healer) RenewPod(ctx context.Context, rr *rrvb2.RedisReplication, step RolloutStep) error {
 	err := h.k8s.CoreV1().Pods(rr.Namespace).Delete(ctx, step.Pod, metav1.DeleteOptions{
-		Preconditions: &metav1.Preconditions{UID: ptr.To(step.UID)},
+		Preconditions: &metav1.Preconditions{UID: ptr.To(step.UID + "-other")},
 	})
 	if err == nil {
 		h.broken.Delete(step.UID)

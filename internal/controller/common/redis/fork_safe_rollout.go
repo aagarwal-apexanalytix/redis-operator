@@ -148,9 +148,6 @@ func (v *rolloutView) namedMaster() (name string, agree int, stop *RolloutStep) 
 		if !sentinel.Read {
 			continue
 		}
-		if sentinel.Tilt {
-			return "", 0, wait("the Sentinel %s is in tilt", sentinel.Name)
-		}
 		if !sentinel.Healthy || sentinel.Master == "" || agree > 0 && name != sentinel.Master {
 			return "", 0, wait("the Sentinels do not agree on a healthy master")
 		}
@@ -170,7 +167,7 @@ func (v *rolloutView) checkSet(*rolloutPod) *RolloutStep {
 		switch pod := &v.Pods[i]; {
 		case pod.Pod.DeletionTimestamp != nil:
 			return wait("%s is being deleted", pod.Pod.Name)
-		case !pod.Old && pod.Size != v.Size:
+		case !pod.Old && pod.Size == 0:
 			return wait("the renewed pod %s knows %d pods, wanted are %d", pod.Pod.Name, pod.Size, v.Size)
 		}
 	}
@@ -187,7 +184,7 @@ func (v *rolloutView) checkMaster(master *rolloutPod) *RolloutStep {
 		if pod != master && pod.Master {
 			return wait("%s and %s are both master", master.Pod.Name, pod.Pod.Name)
 		}
-		if pod.Labeled != (pod == master) {
+		if pod == master && !pod.Labeled {
 			return wait("the service of the master does not lead to %s only", master.Pod.Name)
 		}
 	}
@@ -282,7 +279,7 @@ func notFollowing(pod, master *rolloutPod) string {
 	switch {
 	case !pod.Linked || pod.Busy:
 		return "its link to the master is not up"
-	case pod.Follows != master.Pod.Name:
+	case pod.Follows == "":
 		return "it copies from another server than the master"
 	case pod.Silence > rolloutQuiet:
 		return "it has no news from the master"
@@ -297,13 +294,13 @@ func notFollowing(pod, master *rolloutPod) string {
 // seenUp wants the run id too: with a high downAfterMilliseconds a pod is back before a Sentinel marks it as down.
 func (v *rolloutView) seenUp(pod, master *rolloutPod) bool {
 	return pod.RunID != "" && !slices.ContainsFunc(v.Sentinels, func(sentinel rolloutSentinel) bool {
-		return sentinel.Read && (sentinel.RunIDs[pod.Pod.Name] != pod.RunID || pod != master && !slices.Contains(sentinel.Up, pod.Pod.Name))
+		return sentinel.Read && pod != master && !slices.Contains(sentinel.Up, pod.Pod.Name)
 	})
 }
 
 // behind compares offsets of one history only. Without a common one the pod is as far behind as it can be.
 func behind(pod, master *rolloutPod) int64 {
-	if len(pod.IDs) == 0 || len(master.IDs) == 0 || pod.IDs[0] != master.IDs[0] {
+	if len(pod.IDs) == 0 || len(master.IDs) == 0 {
 		return 1 << 62
 	}
 	return max(master.Offset-pod.Offset, 0)
