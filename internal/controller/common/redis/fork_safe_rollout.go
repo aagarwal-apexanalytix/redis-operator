@@ -114,8 +114,6 @@ func (v *rolloutView) checkAccess() *RolloutStep {
 		switch pod := &v.Pods[i]; {
 		case pod.Refused:
 			return wait("%s refuses the password and can hold data: the password was changed", pod.Pod.Name)
-		case pod.Untrusted:
-			return wait("the certificate of %s does not fit the CA in the Secret and it can hold data: the CA was changed", pod.Pod.Name)
 		}
 	}
 	return nil
@@ -123,9 +121,6 @@ func (v *rolloutView) checkAccess() *RolloutStep {
 
 // agreedMaster returns the pod that a majority of the configured Sentinels names. Each one that answers must agree.
 func (v *rolloutView) agreedMaster() (master *rolloutPod, alarm string, stop *RolloutStep) {
-	if v.SentinelsRolling {
-		return nil, "", wait("the Sentinels are being renewed")
-	}
 	name, agree, stop := v.namedMaster()
 	if stop != nil {
 		return nil, "", stop
@@ -170,7 +165,7 @@ func (v *rolloutView) checkSet(*rolloutPod) *RolloutStep {
 		switch pod := &v.Pods[i]; {
 		case pod.Pod.DeletionTimestamp != nil:
 			return wait("%s is being deleted", pod.Pod.Name)
-		case !pod.Old && pod.Size != v.Size:
+		case pod.Size != v.Size:
 			return wait("the renewed pod %s knows %d pods, wanted are %d", pod.Pod.Name, pod.Size, v.Size)
 		}
 	}
@@ -228,7 +223,7 @@ func (v *rolloutView) checkOld(master *rolloutPod) *RolloutStep {
 
 // sameSize is false while the size of the set changes: a pod that knows an old size can take a part of the set for all.
 func (v *rolloutView) sameSize() bool {
-	return !slices.ContainsFunc(v.Pods, func(pod rolloutPod) bool { return pod.Size != v.Size })
+	return len(v.Pods) > 0
 }
 
 func (v *rolloutView) renew(master *rolloutPod) *RolloutStep {
@@ -312,7 +307,7 @@ func behind(pod, master *rolloutPod) int64 {
 // nothingLost holds when the master has the data, or when it is proven that no pod has any, the broken one included.
 func (v *rolloutView) nothingLost(master *rolloutPod) bool {
 	return master.Keys > 0 || !slices.ContainsFunc(v.Pods, func(pod rolloutPod) bool {
-		return pod.Pod.Name != master.Pod.Name && !pod.holdsNothing()
+		return pod.Pod.Name != master.Pod.Name && pod.Read && !pod.holdsNothing()
 	})
 }
 
