@@ -25,6 +25,7 @@ import (
 type sentinelAnswers struct {
 	masters  map[string]map[string]string
 	replicas []string
+	refusing map[string]bool // those that do not give their replicas
 }
 
 func (a sentinelAnswers) Connect(info *redis.ConnectionInfo) redis.Service {
@@ -46,6 +47,9 @@ func (s *sentinelAnswer) SentinelMaster(context.Context, string) (map[string]str
 }
 
 func (s *sentinelAnswer) SentinelReplicas(context.Context, string) ([]string, error) {
+	if s.all.refusing[s.host] {
+		return nil, errors.New("NOPERM")
+	}
 	return s.all.replicas, nil
 }
 
@@ -66,6 +70,7 @@ type voteCase struct {
 	masters, slaves []string
 	sentinels       []map[string]string // nil: no RedisSentinel resource; fewer than 3: the others have no pod
 	unreachable     int                 // sentinels at the end of the list that run but do not answer
+	refusing        int                 // sentinels at the start of the list that refuse SENTINEL REPLICAS
 	tracked         []string            // pods Sentinel knows as replicas
 	drifted         []string
 	noCopies        bool     // no master has a pod of the set attached
@@ -79,22 +84,10 @@ type voteResult struct {
 	master   string // labelled master
 }
 
-// reconcileVote runs a whole replication round with standalone sentinels (RedisSentinel resources). The
-// real-master hook answers what connected_slaves alone suggests: the old master, which kept its reader.
-func reconcileVote(t *testing.T, tt voteCase) voteResult {
-	t.Helper()
-	instance := newReplicationInstanceForTest()
-	instance.Status.MasterNode = voteOld
-	labels := map[string]string{"app": instance.Name}
-	objs := []runtime.Object{replicationSTS(instance)}
-	for _, pod := range []string{voteOld, voteReplica, voteNew} {
-		objs = append(objs, newRunningPodForTest("default", pod, voteIPs[pod], labels, true))
-	}
+// addSentinels returns the custom resources and the Sentinel objects of the case and fills in the answers.
+func (tt voteCase) addSentinels(instance *rrvb2.RedisReplication, answers sentinelAnswers) ([]client.Object, []runtime.Object) {
 	crs := []client.Object{instance}
-	answers := sentinelAnswers{masters: map[string]map[string]string{}}
-	for _, pod := range tt.tracked {
-		answers.replicas = append(answers.replicas, voteIPs[pod]+":6379")
-	}
+	var objs []runtime.Object
 	if tt.sentinels != nil {
 		rs := newStandaloneSentinelForTest("example", instance.Name)
 		crs = append(crs, rs)
@@ -106,11 +99,32 @@ func reconcileVote(t *testing.T, tt voteCase) voteResult {
 		for i, fields := range tt.sentinels {
 			ip := fmt.Sprintf("10.0.1.1%d", i)
 			objs = append(objs, newRunningPodForTest("default", fmt.Sprintf("%s-%d", rs.GetStatefulSetName(), i), ip, sentinelLabels, false))
+			answers.refusing[ip] = i < tt.refusing
 			if i < len(tt.sentinels)-tt.unreachable {
 				answers.masters[ip] = fields
 			}
 		}
 	}
+	return crs, objs
+}
+
+// reconcileVote runs a whole replication round with standalone sentinels (RedisSentinel resources). The
+// real-master hook answers what connected_slaves alone suggests: the old master, which kept its reader.
+func reconcileVote(t *testing.T, tt voteCase) voteResult {
+	t.Helper()
+	instance := newReplicationInstanceForTest()
+	instance.Status.MasterNode = voteOld
+	labels := map[string]string{"app": instance.Name}
+	objs := []runtime.Object{replicationSTS(instance)}
+	for _, pod := range []string{voteOld, voteReplica, voteNew} {
+		objs = append(objs, newRunningPodForTest("default", pod, voteIPs[pod], labels, true))
+	}
+	answers := sentinelAnswers{masters: map[string]map[string]string{}, refusing: map[string]bool{}}
+	for _, pod := range tt.tracked {
+		answers.replicas = append(answers.replicas, voteIPs[pod]+":6379")
+	}
+	crs, sentinelObjs := tt.addSentinels(instance, answers)
+	objs = append(objs, sentinelObjs...)
 	crClient := clientfake.NewClientBuilder().WithScheme(ctrlClientWith(t).Scheme()).WithObjects(crs...).WithStatusSubresource(instance).Build()
 	keys := map[string]int64{voteOld: 1, voteReplica: 1, voteNew: 1}
 	for _, pod := range tt.empty {
@@ -153,173 +167,193 @@ func reconcileVote(t *testing.T, tt voteCase) voteResult {
 	return got
 }
 
+var allVotePods = []string{voteOld, voteReplica, voteNew}
+
+var standaloneSentinelCases = []struct {
+	name string
+	voteCase
+	wantLinkTo string
+	wantStatus string
+}{
+	{
+		name: "two masters, a reader on the old one: the master the sentinels name stays master",
+		voteCase: voteCase{
+			masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
+			sentinels: []map[string]string{names(voteNew, "7"), names(voteNew, "7"), names(voteNew, "7")},
+		},
+		wantLinkTo: voteNew, wantStatus: voteNew,
+	},
+	{
+		// Sentinel demotes a returning master it tracks by itself; the operator only follows.
+		name: "the same, and the sentinels track the old master as a replica",
+		voteCase: voteCase{
+			masters: []string{voteOld, voteNew}, slaves: []string{voteReplica}, tracked: []string{voteOld, voteReplica},
+			sentinels: []map[string]string{names(voteNew, "7"), names(voteNew, "7"), names(voteNew, "7")},
+		},
+		wantStatus: voteNew,
+	},
+	{
+		name: "two masters, the sentinels disagree: nothing is changed",
+		voteCase: voteCase{
+			masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
+			sentinels: []map[string]string{names(voteNew, "8"), names(voteOld, "7"), names(voteOld, "7")},
+		},
+		wantStatus: voteOld,
+	},
+	{
+		// The RedisSentinel controller points the sentinels at the master with the replica.
+		name: "two masters, the sentinels name a replica of one of them: nothing is changed",
+		voteCase: voteCase{
+			masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
+			sentinels: []map[string]string{names(voteReplica, "7"), names(voteReplica, "7"), names(voteReplica, "7")},
+		},
+		wantStatus: voteOld,
+	},
+	{
+		name: "all pods replaced at once: two masters without copies, the sentinels name a replica: it is promoted",
+		voteCase: voteCase{
+			masters: []string{voteOld, voteReplica}, slaves: []string{voteNew}, noCopies: true, tracked: []string{voteOld, voteReplica},
+			sentinels: []map[string]string{names(voteNew, "3"), names(voteNew, "3"), names(voteOld, "2")},
+		},
+		wantLinkTo: voteNew, wantStatus: voteNew,
+	},
+	{
+		name: "the same, and that replica holds no keys: a master that holds data",
+		voteCase: voteCase{
+			masters: []string{voteOld, voteReplica}, slaves: []string{voteNew}, noCopies: true, empty: []string{voteOld, voteNew},
+			sentinels: []map[string]string{names(voteNew, "3"), names(voteNew, "3"), names(voteNew, "3")},
+		},
+		wantLinkTo: voteReplica, wantStatus: voteNew,
+	},
+	{
+		name: "the same during a failover: nothing is changed",
+		voteCase: voteCase{
+			masters: []string{voteOld, voteReplica}, slaves: []string{voteNew}, noCopies: true,
+			sentinels: []map[string]string{
+				names(voteNew, "3"), names(voteNew, "3"),
+				{"ip": voteIPs[voteNew], "port": "6379", "config-epoch": "3", "flags": "master,failover_in_progress"},
+			},
+		},
+		wantStatus: voteOld,
+	},
+	{
+		name: "two masters, one sentinel is down, the two others agree",
+		voteCase: voteCase{
+			masters: []string{voteOld, voteNew}, slaves: []string{voteReplica}, unreachable: 1,
+			sentinels: []map[string]string{names(voteNew, "7"), names(voteNew, "7"), nil},
+		},
+		wantLinkTo: voteNew, wantStatus: voteNew,
+	},
+	{
+		name:       "no sentinel: the master with replicas",
+		voteCase:   voteCase{masters: []string{voteOld, voteNew}, slaves: []string{voteReplica}},
+		wantLinkTo: voteOld, wantStatus: voteOld,
+	},
+	{
+		name: "one sentinel holds the address of a gone pod in the newest epoch, the others name the same pod",
+		voteCase: voteCase{
+			masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
+			sentinels: []map[string]string{names(voteGone, "8"), names(voteNew, "7"), names(voteNew, "7")},
+		},
+		wantLinkTo: voteNew, wantStatus: voteNew,
+	},
+	{
+		name: "the same with a single master: status and labels do not wait for the gone pod",
+		voteCase: voteCase{
+			masters: []string{voteNew}, slaves: []string{voteReplica, voteOld},
+			sentinels: []map[string]string{names(voteGone, "8"), names(voteNew, "7"), names(voteNew, "7")},
+		},
+		wantStatus: voteNew,
+	},
+	{
+		name: "two sentinels restarted, the third knows the master",
+		voteCase: voteCase{
+			masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
+			sentinels: []map[string]string{names(voteNew, "7"), nil, nil},
+		},
+		wantLinkTo: voteNew, wantStatus: voteNew,
+	},
+	{
+		name: "failover after the roles were read: replicas are not attached to the old master again",
+		voteCase: voteCase{
+			masters: []string{voteOld}, slaves: []string{voteReplica, voteNew}, drifted: []string{voteNew},
+			sentinels: []map[string]string{names(voteNew, "8"), names(voteNew, "8"), names(voteNew, "8")},
+		},
+		wantStatus: voteOld,
+	},
+	{
+		name: "failover finished: the replicas are kept on the new master",
+		voteCase: voteCase{
+			masters: []string{voteNew}, slaves: []string{voteReplica, voteOld}, drifted: []string{voteOld},
+			sentinels: []map[string]string{names(voteNew, "8"), names(voteNew, "8"), names(voteNew, "8")},
+		},
+		wantLinkTo: voteNew, wantStatus: voteNew,
+	},
+	{
+		name:       "first start: every pod is a master and the sentinels know none",
+		voteCase:   voteCase{masters: allVotePods, sentinels: []map[string]string{nil, nil, nil}},
+		wantLinkTo: voteOld, wantStatus: voteOld,
+	},
+	{
+		name:       "all pods were lost: only the first sentinel is back and waits for a master",
+		voteCase:   voteCase{masters: allVotePods, sentinels: []map[string]string{nil}},
+		wantLinkTo: voteOld, wantStatus: voteOld,
+	},
+	{
+		name:       "no sentinel pod exists yet",
+		voteCase:   voteCase{masters: allVotePods, sentinels: []map[string]string{}},
+		wantLinkTo: voteOld, wantStatus: voteOld,
+	},
+	{
+		name:       "several masters and no sentinel can be asked: nothing is changed",
+		voteCase:   voteCase{masters: allVotePods, sentinels: []map[string]string{nil, nil, nil}, unreachable: 3},
+		wantStatus: voteOld,
+	},
+	{
+		name: "no master left: the pod the sentinels name is promoted, not the recorded one",
+		voteCase: voteCase{
+			slaves:    allVotePods,
+			sentinels: []map[string]string{names(voteNew, "8"), names(voteNew, "8"), names(voteNew, "8")},
+		},
+		wantLinkTo: voteNew,
+	},
+	{
+		name:       "no master left, two sentinels restarted: the pod the third names is promoted",
+		voteCase:   voteCase{slaves: allVotePods, sentinels: []map[string]string{names(voteNew, "8"), nil, nil}},
+		wantLinkTo: voteNew,
+	},
+	{
+		name:     "no master left and the sentinels disagree: nobody is promoted",
+		voteCase: voteCase{slaves: allVotePods, sentinels: []map[string]string{names(voteNew, "8"), names(voteOld, "7"), names(voteOld, "7")}},
+		// The recorded master stays until the sentinels agree.
+		wantStatus: voteOld,
+	},
+}
+
 func TestReconcileRedisFollowsStandaloneSentinels(t *testing.T) {
-	all := []string{voteOld, voteReplica, voteNew}
-	tests := []struct {
-		name string
-		voteCase
-		wantLinkTo string
-		wantStatus string
-	}{
-		{
-			name: "two masters, a reader on the old one: the master the sentinels name stays master",
-			voteCase: voteCase{
-				masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
-				sentinels: []map[string]string{names(voteNew, "7"), names(voteNew, "7"), names(voteNew, "7")},
-			},
-			wantLinkTo: voteNew, wantStatus: voteNew,
-		},
-		{
-			// Sentinel demotes a returning master it tracks by itself; the operator only follows.
-			name: "the same, and the sentinels track the old master as a replica",
-			voteCase: voteCase{
-				masters: []string{voteOld, voteNew}, slaves: []string{voteReplica}, tracked: []string{voteOld, voteReplica},
-				sentinels: []map[string]string{names(voteNew, "7"), names(voteNew, "7"), names(voteNew, "7")},
-			},
-			wantStatus: voteNew,
-		},
-		{
-			name: "two masters, the sentinels disagree: nothing is changed",
-			voteCase: voteCase{
-				masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
-				sentinels: []map[string]string{names(voteNew, "8"), names(voteOld, "7"), names(voteOld, "7")},
-			},
-			wantStatus: voteOld,
-		},
-		{
-			// The RedisSentinel controller points the sentinels at the master with the replica.
-			name: "two masters, the sentinels name a replica of one of them: nothing is changed",
-			voteCase: voteCase{
-				masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
-				sentinels: []map[string]string{names(voteReplica, "7"), names(voteReplica, "7"), names(voteReplica, "7")},
-			},
-			wantStatus: voteOld,
-		},
-		{
-			name: "all pods replaced at once: two masters without copies, the sentinels name a replica: it is promoted",
-			voteCase: voteCase{
-				masters: []string{voteOld, voteReplica}, slaves: []string{voteNew}, noCopies: true, tracked: []string{voteOld, voteReplica},
-				sentinels: []map[string]string{names(voteNew, "3"), names(voteNew, "3"), names(voteOld, "2")},
-			},
-			wantLinkTo: voteNew, wantStatus: voteNew,
-		},
-		{
-			name: "the same, and that replica holds no keys: a master that holds data",
-			voteCase: voteCase{
-				masters: []string{voteOld, voteReplica}, slaves: []string{voteNew}, noCopies: true, empty: []string{voteOld, voteNew},
-				sentinels: []map[string]string{names(voteNew, "3"), names(voteNew, "3"), names(voteNew, "3")},
-			},
-			wantLinkTo: voteReplica, wantStatus: voteNew,
-		},
-		{
-			name: "the same during a failover: nothing is changed",
-			voteCase: voteCase{
-				masters: []string{voteOld, voteReplica}, slaves: []string{voteNew}, noCopies: true,
-				sentinels: []map[string]string{
-					names(voteNew, "3"), names(voteNew, "3"),
-					{"ip": voteIPs[voteNew], "port": "6379", "config-epoch": "3", "flags": "master,failover_in_progress"},
-				},
-			},
-			wantStatus: voteOld,
-		},
-		{
-			name: "two masters, one sentinel is down, the two others agree",
-			voteCase: voteCase{
-				masters: []string{voteOld, voteNew}, slaves: []string{voteReplica}, unreachable: 1,
-				sentinels: []map[string]string{names(voteNew, "7"), names(voteNew, "7"), nil},
-			},
-			wantLinkTo: voteNew, wantStatus: voteNew,
-		},
-		{
-			name:       "no sentinel: the master with replicas",
-			voteCase:   voteCase{masters: []string{voteOld, voteNew}, slaves: []string{voteReplica}},
-			wantLinkTo: voteOld, wantStatus: voteOld,
-		},
-		{
-			name: "one sentinel holds the address of a gone pod in the newest epoch, the others name the same pod",
-			voteCase: voteCase{
-				masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
-				sentinels: []map[string]string{names(voteGone, "8"), names(voteNew, "7"), names(voteNew, "7")},
-			},
-			wantLinkTo: voteNew, wantStatus: voteNew,
-		},
-		{
-			name: "the same with a single master: status and labels do not wait for the gone pod",
-			voteCase: voteCase{
-				masters: []string{voteNew}, slaves: []string{voteReplica, voteOld},
-				sentinels: []map[string]string{names(voteGone, "8"), names(voteNew, "7"), names(voteNew, "7")},
-			},
-			wantStatus: voteNew,
-		},
-		{
-			name: "two sentinels restarted, the third knows the master",
-			voteCase: voteCase{
-				masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
-				sentinels: []map[string]string{names(voteNew, "7"), nil, nil},
-			},
-			wantLinkTo: voteNew, wantStatus: voteNew,
-		},
-		{
-			name: "failover after the roles were read: replicas are not attached to the old master again",
-			voteCase: voteCase{
-				masters: []string{voteOld}, slaves: []string{voteReplica, voteNew}, drifted: []string{voteNew},
-				sentinels: []map[string]string{names(voteNew, "8"), names(voteNew, "8"), names(voteNew, "8")},
-			},
-			wantStatus: voteOld,
-		},
-		{
-			name: "failover finished: the replicas are kept on the new master",
-			voteCase: voteCase{
-				masters: []string{voteNew}, slaves: []string{voteReplica, voteOld}, drifted: []string{voteOld},
-				sentinels: []map[string]string{names(voteNew, "8"), names(voteNew, "8"), names(voteNew, "8")},
-			},
-			wantLinkTo: voteNew, wantStatus: voteNew,
-		},
-		{
-			name:       "first start: every pod is a master and the sentinels know none",
-			voteCase:   voteCase{masters: all, sentinels: []map[string]string{nil, nil, nil}},
-			wantLinkTo: voteOld, wantStatus: voteOld,
-		},
-		{
-			name:       "all pods were lost: only the first sentinel is back and waits for a master",
-			voteCase:   voteCase{masters: all, sentinels: []map[string]string{nil}},
-			wantLinkTo: voteOld, wantStatus: voteOld,
-		},
-		{
-			name:       "no sentinel pod exists yet",
-			voteCase:   voteCase{masters: all, sentinels: []map[string]string{}},
-			wantLinkTo: voteOld, wantStatus: voteOld,
-		},
-		{
-			name:       "several masters and no sentinel can be asked: nothing is changed",
-			voteCase:   voteCase{masters: all, sentinels: []map[string]string{nil, nil, nil}, unreachable: 3},
-			wantStatus: voteOld,
-		},
-		{
-			name: "no master left: the pod the sentinels name is promoted, not the recorded one",
-			voteCase: voteCase{
-				slaves:    all,
-				sentinels: []map[string]string{names(voteNew, "8"), names(voteNew, "8"), names(voteNew, "8")},
-			},
-			wantLinkTo: voteNew,
-		},
-		{
-			name:       "no master left, two sentinels restarted: the pod the third names is promoted",
-			voteCase:   voteCase{slaves: all, sentinels: []map[string]string{names(voteNew, "8"), nil, nil}},
-			wantLinkTo: voteNew,
-		},
-		{
-			name:     "no master left and the sentinels disagree: nobody is promoted",
-			voteCase: voteCase{slaves: all, sentinels: []map[string]string{names(voteNew, "8"), names(voteOld, "7"), names(voteOld, "7")}},
-			// The recorded master stays until the sentinels agree.
-			wantStatus: voteOld,
-		},
-	}
-	for _, tt := range tests {
+	for _, tt := range standaloneSentinelCases {
 		t.Run(tt.name, func(t *testing.T) {
 			got := reconcileVote(t, tt.voteCase)
 			assert.Equal(t, tt.wantLinkTo, got.linkedTo, "linked to")
 			assert.Equal(t, tt.wantStatus, got.status, "recorded master")
+		})
+	}
+}
+
+// A replaced pod comes back as a master. One Sentinel that does not answer must not keep it out.
+func TestReconcileAttachesANewPodWithAQuorumOfTheSentinels(t *testing.T) {
+	for _, tt := range []struct {
+		refusing, unreachable int
+		want                  string
+	}{{0, 0, voteOld}, {1, 0, voteOld}, {0, 1, voteOld}, {2, 0, ""}, {3, 0, ""}, {1, 1, ""}, {0, 2, ""}} {
+		t.Run(fmt.Sprintf("%d refuse, %d are down", tt.refusing, tt.unreachable), func(t *testing.T) {
+			got := reconcileVote(t, voteCase{
+				masters: []string{voteOld, voteNew}, slaves: []string{voteReplica},
+				sentinels: []map[string]string{names(voteOld, "7"), names(voteOld, "7"), names(voteOld, "7")},
+				refusing:  tt.refusing, unreachable: tt.unreachable,
+			})
+			assert.Equal(t, tt.want, got.linkedTo)
+			assert.Equal(t, voteOld, got.status)
 		})
 	}
 }

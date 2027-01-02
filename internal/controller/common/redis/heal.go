@@ -9,6 +9,8 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync"
+	"time"
 
 	commonapi "github.com/OT-CONTAINER-KIT/redis-operator/api/common/v1beta2"
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
@@ -33,6 +35,17 @@ type Healer interface {
 	// See: https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/#reconfiguring-sentinel-at-runtime
 	SentinelSet(ctx context.Context, rs *rsvb2.RedisSentinel, master string) error
 	SentinelReset(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) error
+	// SentinelForgetGoneReplicas (FORK) removes entries that no longer belong to the set from the
+	// Sentinels. It returns the entries that need a person, nil when it did not check, and whether to call
+	// it again soon.
+	SentinelForgetGoneReplicas(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) ([]string, bool, error)
+
+	// WatchMaster (FORK) asks for a failover when the master is lost and nobody starts one.
+	WatchMaster(ctx context.Context, rr *rrvb2.RedisReplication, voters *SentinelVoters) (again time.Duration, skip bool, err error)
+	// RefuseEmptyMaster (FORK) finds an empty pod that must not be the master and takes its master label away.
+	RefuseEmptyMaster(ctx context.Context, rr *rrvb2.RedisReplication, named string) (*EmptyMasterError, error)
+	// HoldFailovers (FORK) must return true before a pod is promoted without Sentinel.
+	HoldFailovers(rr *rrvb2.RedisReplication) bool
 
 	// UpdateRedisRoleLabel publishes a confirmed masterPod exclusively and labels observed replicas.
 	// With no identified master it publishes each pod's observed role and clears unreachable
@@ -43,6 +56,16 @@ type Healer interface {
 type healer struct {
 	redis redis.Client
 	k8s   kubernetes.Interface
+	// forgotten (FORK) holds when a Sentinel was reset for an entry.
+	forgotten sync.Map
+	// foreign (FORK) holds the foreignRecord of each address of another set.
+	foreign sync.Map
+	now     func() time.Time // time.Now when nil
+	// infoPeriods (FORK) holds what a Sentinel had before a round, infoPeriodsKept the sets in which every
+	// Sentinel has its own value.
+	infoPeriods, infoPeriodsKept sync.Map
+	pause                        func(time.Duration) // time.Sleep when nil
+	masters                      masterRecords       // (FORK)
 }
 
 func NewHealer(clientset kubernetes.Interface) Healer {
@@ -50,6 +73,11 @@ func NewHealer(clientset kubernetes.Interface) Healer {
 		k8s:   clientset,
 		redis: redis.NewClient(),
 	}
+}
+
+// NewHealerWithRedisClient (FORK) is for tests that need the time and the answers of the servers.
+func NewHealerWithRedisClient(clientset kubernetes.Interface, client redis.Client, now func() time.Time) Healer {
+	return &healer{k8s: clientset, redis: client, now: now}
 }
 
 func (h *healer) UpdateRedisRoleLabel(ctx context.Context, ns string, podLabels map[string]string, secret *commonapi.ExistingPasswordSecret, tlsConfig *commonapi.TLSConfig, masterPod string) error {
@@ -305,6 +333,10 @@ func isTLSVerificationError(err error) bool {
 }
 
 func forEachSentinel(ctx context.Context, k8s kubernetes.Interface, client redis.Client, rs *rsvb2.RedisSentinel, action func(redis.Service) error) error {
+	return forEachSentinelPod(ctx, k8s, client, rs, func(_ *v1.Pod, sentinel redis.Service) error { return action(sentinel) })
+}
+
+func forEachSentinelPod(ctx context.Context, k8s kubernetes.Interface, client redis.Client, rs *rsvb2.RedisSentinel, action func(*v1.Pod, redis.Service) error) error {
 	pods, err := PodsOfStatefulSet(ctx, k8s, rs.Namespace, rs.GetStatefulSetName())
 	if err != nil {
 		return err
@@ -320,7 +352,7 @@ func forEachSentinel(ctx context.Context, k8s kubernetes.Interface, client redis
 		}
 		conn, err := SentinelConnectionInfo(ctx, k8s, pod, password, rs.Spec.TLS, rs.Namespace)
 		if err == nil {
-			err = action(client.Connect(conn))
+			err = action(&pod, client.Connect(conn))
 		}
 		if err != nil {
 			if ctx.Err() != nil {
@@ -343,6 +375,8 @@ func (h *healer) SentinelSet(ctx context.Context, rs *rsvb2.RedisSentinel, maste
 	})
 }
 
+// SentinelReset is not called in this FORK, see SentinelForgetGoneReplicas. It stays to keep the difference to
+// upstream small.
 func (h *healer) SentinelReset(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) error {
 	slaves := int(rr.Spec.GetReplicationCounts("replication")) - 1
 	sentinels := int(rs.Spec.GetSentinelCounts("sentinel"))

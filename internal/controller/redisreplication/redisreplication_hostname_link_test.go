@@ -43,6 +43,7 @@ func newHostnamePolicyReconciler(t *testing.T, inst *rrvb2.RedisReplication, ext
 	require.NoError(t, rsvb2.AddToScheme(scheme))
 	objs := append([]client.Object{inst}, extra...)
 	return &Reconciler{
+		Healer:    &fakeHealer{},
 		Client:    clientfake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build(),
 		K8sClient: k8sClientFake.NewSimpleClientset(),
 		Checker:   keyCountsOf(map[string]int64{"example-replication-0": 10}),

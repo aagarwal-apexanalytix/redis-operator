@@ -121,6 +121,7 @@ type SentinelObservation struct {
 	votes        []sentinelVote
 	// TrackedReplicas records membership for each owned Redis pod in a completed replica lookup.
 	TrackedReplicas map[string]bool
+	quorum          int // FORK: the votes that an election needs
 }
 
 // InitializingHost returns the unanimous monitored address when uninitialized voters
@@ -180,16 +181,20 @@ func ObserveSentinels(ctx context.Context, client redis.Client, voters *Sentinel
 	if err != nil || !readReplicas || obs.ElectedHost == "" || obs.Pending() {
 		return obs, err
 	}
+	needed := len(monitors)
 	if voters.standalone {
 		// FORK: a quorum decides, also while one Sentinel is down or still names an older master. Nothing
 		// may ever correct that one while the elected pod is no master.
 		monitors = obs.electingMonitors()
+		// The lists only tell who demotes an extra master, Sentinel or the operator, so after an error a quorum
+		// of them will do.
+		needed = obs.quorum
 	} else if obs.Incomplete {
 		return obs, nil
 	} else if obs.ElectionDisputed() {
 		return obs, ErrSentinelUnconverged
 	}
-	obs.TrackedReplicas, err = trackedReplicaPods(ctx, monitors, voters.Group, candidates)
+	obs.TrackedReplicas, err = trackedReplicaPods(ctx, monitors, needed, voters.Group, candidates)
 	return obs, err
 }
 
@@ -234,11 +239,16 @@ func (voters *SentinelVoters) observeElection(ctx context.Context, client redis.
 	}
 	obs.Incomplete = obs.Incomplete || obs.missingVoters
 	quorum := max(1, voters.ExpectedSize, probeable)/2 + 1
+	obs.quorum = quorum
 	obs.finishElection(votes, quorum)
+	voters.settleRetired(&obs, candidates, quorum)
+	return obs, obs.monitors(), ctx.Err()
+}
+
+func (voters *SentinelVoters) settleRetired(obs *SentinelObservation, candidates []corev1.Pod, quorum int) {
 	if voters.IgnoreRetiredVotes && allCandidatesAddressed(candidates, voters.ExpectedCandidates) {
 		obs.settleWithoutRetiredVotes(quorum)
 	}
-	return obs, obs.monitors(), ctx.Err()
 }
 
 // settleWithoutRetiredVotes (FORK) decides an election that cannot settle because Sentinels hold the
@@ -252,14 +262,7 @@ func (voters *SentinelVoters) observeElection(ctx context.Context, client redis.
 // It changes nothing while a failover runs, while a Sentinel cannot be read, and when a quorum exists
 // and all Sentinels agree, also on a retired address: upstream recovers from that (#2016).
 func (obs *SentinelObservation) settleWithoutRetiredVotes(quorum int) {
-	var living, retired []sentinelVote
-	for _, vote := range obs.votes {
-		if vote.retired {
-			retired = append(retired, vote)
-		} else {
-			living = append(living, vote)
-		}
-	}
+	living, retired := splitRetired(obs.votes)
 	obs.RetiredVotes = len(retired)
 	settled := obs.ElectedHost != "" && !obs.ElectionDisputed()
 	if len(retired) == 0 || obs.FailoverInProgress || obs.unobservedVoters || settled {
@@ -280,6 +283,18 @@ func (obs *SentinelObservation) settleWithoutRetiredVotes(quorum int) {
 	case obs.Monitored+obs.Uninitialized >= quorum:
 		obs.ElectedHost = obs.agreedHost
 	}
+}
+
+// splitRetired separates the votes for a pod that exists from those for the address of a pod that is gone.
+func splitRetired(votes []sentinelVote) (living, retired []sentinelVote) {
+	for _, vote := range votes {
+		if vote.retired {
+			retired = append(retired, vote)
+		} else {
+			living = append(living, vote)
+		}
+	}
+	return living, retired
 }
 
 func newestEpoch(votes []sentinelVote) uint64 {
@@ -332,12 +347,22 @@ func (obs *SentinelObservation) electingMonitors() []redis.Service {
 	return monitors
 }
 
-func trackedReplicaPods(ctx context.Context, monitors []redis.Service, group string, candidates []corev1.Pod) (map[string]bool, error) {
+// trackedReplicaPods fails when a monitor does not give its list and fewer than needed others are left.
+func trackedReplicaPods(ctx context.Context, monitors []redis.Service, needed int, group string, candidates []corev1.Pod) (map[string]bool, error) {
 	endpoints := make(map[string]bool)
+	failed := 0
 	for _, monitor := range monitors {
 		replicas, err := monitor.SentinelReplicas(ctx, group)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err != nil {
-			return nil, fmt.Errorf("read replicas of Sentinel group %s: %w", group, err)
+			failed++
+			log.FromContext(ctx).Info("WARNING: a Sentinel does not give its replicas, a quorum of them is enough", "group", group, "needed", needed, "error", err.Error())
+			if len(monitors)-failed < needed {
+				return nil, fmt.Errorf("%w: read replicas of Sentinel group %s: %w", ErrSentinelUnconverged, group, err)
+			}
+			continue
 		}
 		for _, endpoint := range replicas {
 			endpoints[endpoint] = true
@@ -607,7 +632,7 @@ func (c *checker) verifyElectedMaster(ctx context.Context, rr *rrvb2.RedisReplic
 			log.FromContext(ctx).Info("Sentinel quorum names a pod that does not report role:master, not trusting it", "pod", pod.Name)
 			return corev1.Pod{}, nil
 		}
-		return pod, nil
+		return c.unlessRefused(ctx, rr, pods, pod)
 	}
 	if err := c.verifyRetiredAddress(ctx, rr, pods, password); err != nil {
 		return corev1.Pod{}, fmt.Errorf("no replication pod matches %s: %w", host, err)

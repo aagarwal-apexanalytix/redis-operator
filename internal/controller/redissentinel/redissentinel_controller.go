@@ -3,8 +3,6 @@ package redissentinel
 import (
 	"context"
 	"errors"
-	"fmt"
-	"sync"
 	"time"
 
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
@@ -13,10 +11,12 @@ import (
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/redis"
 	intctrlutil "github.com/OT-CONTAINER-KIT/redis-operator/internal/controllerutil"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
+	"github.com/OT-CONTAINER-KIT/redis-operator/internal/monitoring"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -26,6 +26,9 @@ import (
 const (
 	RedisSentinelFinalizer = "redisSentinelFinalizer"
 	sentinelResyncInterval = 30 * time.Second
+	// foreignResyncInterval (FORK) is used while a cache of another set waits for its reset, a reset failed, or the
+	// next Sentinel still lists a pod twice.
+	foreignResyncInterval = 5 * time.Second
 )
 
 // RedisSentinelReconciler reconciles a RedisSentinel object
@@ -35,7 +38,7 @@ type RedisSentinelReconciler struct {
 	Healer             redis.Healer
 	K8sClient          kubernetes.Interface
 	ReplicationWatcher *intctrlutil.ResourceWatcher
-	lastReset          sync.Map
+	Recorder           record.EventRecorder // FORK
 }
 
 func (r *RedisSentinelReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -47,7 +50,7 @@ func (r *RedisSentinelReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	if k8sutils.IsDeleted(instance) {
-		r.lastReset.Delete(req.NamespacedName)
+		monitoring.RedisSentinelUnexpectedReplicas.DeleteLabelValues(req.Namespace, req.Name)
 		if err := k8sutils.HandleRedisSentinelFinalizer(ctx, r.Client, instance, RedisSentinelFinalizer); err != nil {
 			return intctrlutil.RequeueE(ctx, err, "")
 		}
@@ -150,28 +153,30 @@ func (r *RedisSentinelReconciler) reconcileSentinel(ctx context.Context, instanc
 
 func (r *RedisSentinelReconciler) configureSentinels(ctx context.Context, instance *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication, master corev1.Pod) (ctrl.Result, error) {
 	monitorAddr := redis.SentinelMasterConnection(instance.Namespace, &master, instance.Spec.RedisSentinelConfig.ResolveHostnames).Host
-	key := client.ObjectKeyFromObject(instance)
-	version := fmt.Sprintf("%d/%s/%s", instance.Generation, rr.ResourceVersion, monitorAddr)
 	monitorErr := r.Healer.SentinelMonitor(ctx, instance, master)
 	setErr := r.Healer.SentinelSet(ctx, instance, monitorAddr)
-	var resetErr error
-	if cached, _ := r.lastReset.Load(key); cached != version {
-		resetErr = r.Healer.SentinelReset(ctx, instance, rr)
-	}
-	if err := errors.Join(monitorErr, setErr, resetErr); err != nil {
-		r.lastReset.Delete(key)
+	if err := errors.Join(monitorErr, setErr); err != nil {
 		return intctrlutil.RequeueE(ctx, err, "")
 	}
 	if r.Checker != nil {
 		configured, expected, err := r.Checker.SentinelsMonitoring(ctx, instance, master)
 		if err != nil || configured < expected {
-			r.lastReset.Delete(key)
 			return intctrlutil.RequeueAfter(ctx, sentinelResyncInterval, "Waiting for Sentinels to monitor the master",
 				"master", monitorAddr, "configured", configured, "expected", expected, "error", err)
 		}
 	}
-	r.lastReset.Store(key, version)
-	return intctrlutil.RequeueAfter(ctx, sentinelResyncInterval, "")
+	// FORK: instead of Healer.SentinelReset, which resets all Sentinels in a row right after a failover, when
+	// the old master is still listed, and leaves them without a replica to promote for up to 10 s.
+	connected, soon, err := r.Healer.SentinelForgetGoneReplicas(ctx, instance, rr)
+	r.reportUnexpectedReplicas(ctx, instance, connected)
+	interval := sentinelResyncInterval
+	if soon {
+		interval = foreignResyncInterval
+	}
+	if err != nil {
+		return intctrlutil.RequeueAfter(ctx, interval, "Could not check the replicas that Sentinel tracks", "error", err)
+	}
+	return intctrlutil.RequeueAfter(ctx, interval, "")
 }
 
 func (r *RedisSentinelReconciler) monitoredMaster(ctx context.Context, rs *rsvb2.RedisSentinel, rr *rrvb2.RedisReplication) (corev1.Pod, error) {

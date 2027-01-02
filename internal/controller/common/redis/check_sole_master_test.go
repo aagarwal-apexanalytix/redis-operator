@@ -25,6 +25,7 @@ func TestGetMasterFromReplicationSoleMasterSuccessCases(t *testing.T) {
 
 	objects[3].(*corev1.Pod).Status.Conditions[0].Status = corev1.ConditionFalse
 	client.replicasByHost = map[string]int{"10.0.0.11": 1}
+	client.keyCountByHost = map[string]int64{"10.0.0.11": 1}
 	c.k8s = k8sfake.NewSimpleClientset(objects...)
 
 	master, err = c.GetMasterFromReplication(context.Background(), rr)

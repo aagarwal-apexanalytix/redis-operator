@@ -16,7 +16,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
-	"k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -51,7 +50,6 @@ func newRecoveryFixture(t *testing.T) *recoveryFixture {
 	inst := newSentinelReplicationInstanceForTest()
 	inst.UID = "replication-uid"
 	inst.Finalizers = []string{RedisReplicationFinalizer}
-	require.NoError(t, rrvb2.AddToScheme(scheme.Scheme))
 	master := inst.Name + "-1"
 	replicas := []string{inst.Name + "-0", inst.Name + "-2"}
 	f := &recoveryFixture{inst: inst, sentinel: map[string]map[string]string{}, info: map[string]map[string]string{}}
@@ -69,7 +67,7 @@ func newRecoveryFixture(t *testing.T) *recoveryFixture {
 	}
 	f.info[masterIP] = map[string]string{"role": "master", "connected_slaves": "0"}
 	f.Reconciler = &Reconciler{
-		Client:                     clientfake.NewClientBuilder().WithScheme(scheme.Scheme).WithStatusSubresource(inst).WithObjects(inst.DeepCopy()).Build(),
+		Client:                     clientfake.NewClientBuilder().WithScheme(newSchemeForTest(t)).WithStatusSubresource(inst).WithObjects(inst.DeepCopy()).Build(),
 		K8sClient:                  fake.NewSimpleClientset(pods...),
 		StatefulSet:                &fakeStatefulSetService{},
 		Healer:                     &fakeHealer{},

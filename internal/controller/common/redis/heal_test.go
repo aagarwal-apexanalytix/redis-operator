@@ -1004,6 +1004,36 @@ func (f *fakeRedisService) SentinelSet(_ context.Context, _, key, value string) 
 	return nil
 }
 
+// DataState answers from the same values as the single reads.
+func (f *fakeRedisService) DataState(ctx context.Context) (redisservice.DataState, error) {
+	keys, err := f.GetKeyCount(ctx)
+	info, infoErr := f.ReplicationInfo(ctx)
+	if err := errors.Join(f.client.errByHost[f.host], err, infoErr); err != nil {
+		return redisservice.DataState{}, err
+	}
+	role := "slave"
+	if f.client.isMasterByHost[f.host] {
+		role = "master"
+	}
+	return redisservice.ParseDataState(fmt.Sprintf("role:%s\r\n%s# Keyspace\r\ndb0:keys=%d,expires=0\r\n", role, info, keys))
+}
+
+func (*fakeRedisService) SentinelFailover(context.Context, string) error {
+	panic("unexpected failover")
+}
+
+func (f *fakeRedisService) StopReplication(context.Context) error { return nil }
+
+func (*fakeRedisService) SentinelMasterHost(context.Context, string) (string, error) {
+	return "", errors.New("unexpected question for the master")
+}
+
+func (*fakeRedisService) SentinelInfoPeriod(context.Context) (time.Duration, error) {
+	return 10 * time.Second, nil
+}
+
+func (*fakeRedisService) SetSentinelInfoPeriod(context.Context, time.Duration) error { return nil }
+
 func (f *fakeRedisService) SentinelReset(context.Context, string) error {
 	if err := f.client.errByHost[f.host]; err != nil {
 		return err
@@ -1020,6 +1050,14 @@ func (f *fakeRedisService) GetInfoSentinel(context.Context) (*redisservice.InfoS
 		return info, nil
 	}
 	return &redisservice.InfoSentinelResult{}, nil
+}
+
+func (f *fakeRedisService) SentinelPeerStates(context.Context, string) ([]redisservice.SentinelReplicaState, error) {
+	panic("unexpected Sentinel lookup")
+}
+
+func (f *fakeRedisService) SentinelReplicaStates(context.Context, string) ([]redisservice.SentinelReplicaState, error) {
+	panic("unexpected Sentinel replica lookup")
 }
 
 func (f *fakeRedisService) SentinelReplicas(context.Context, string) ([]string, error) {

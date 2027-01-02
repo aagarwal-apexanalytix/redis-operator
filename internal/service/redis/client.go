@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	rediscli "github.com/redis/go-redis/v9"
 )
@@ -89,7 +90,35 @@ type Service interface {
 	SentinelMaster(ctx context.Context, masterGroupName string) (map[string]string, error)
 	// SentinelReplicas returns the normalized host:port of each replica tracked in the group.
 	SentinelReplicas(ctx context.Context, masterGroupName string) ([]string, error)
+	// SentinelReplicaStates (FORK) returns each replica tracked in the group with its state.
+	SentinelReplicaStates(ctx context.Context, masterGroupName string) ([]SentinelReplicaState, error)
+	// SentinelPeerStates (FORK) returns each other Sentinel known in the group with its state.
+	SentinelPeerStates(ctx context.Context, masterGroupName string) ([]SentinelReplicaState, error)
+	// SentinelInfoPeriod (FORK) returns how often the Sentinel sends INFO to a master and its replicas.
+	SentinelInfoPeriod(ctx context.Context) (time.Duration, error)
+	// SetSentinelInfoPeriod (FORK) changes that until the Sentinel restarts; it is not saved.
+	SetSentinelInfoPeriod(ctx context.Context, period time.Duration) error
+	// DataState (FORK) returns what the server says about its data.
+	DataState(ctx context.Context) (DataState, error)
+	// SentinelFailover (FORK) starts a failover without a vote and without the wait after an aborted one.
+	SentinelFailover(ctx context.Context, masterGroupName string) error
+	// SentinelMasterHost (FORK) returns the address that a Sentinel gives to clients. After a promotion that is the
+	// new master, also while its failover is open.
+	SentinelMasterHost(ctx context.Context, masterGroupName string) (string, error)
+	// StopReplication (FORK) sends REPLICAOF NO ONE: the server is a master with the data that it has.
+	StopReplication(ctx context.Context) error
 	GetClusterInfo(ctx context.Context) (*ClusterStatus, error)
+}
+
+// SentinelReplicaState (FORK) is one entry of SENTINEL REPLICAS or SENTINEL SENTINELS. DownFor is
+// zero unless Down. MasterHost is the master the replica is connected to, "" when it is not.
+type SentinelReplicaState struct {
+	Host       string
+	Down       bool
+	DownFor    time.Duration
+	MasterHost string
+	// Silent is the time since the last hello of another Sentinel, negative when unknown; 0 for a replica.
+	Silent time.Duration
 }
 
 type InfoSentinelResult struct {
@@ -451,6 +480,70 @@ func (c *service) SentinelReplicas(ctx context.Context, group string) ([]string,
 		endpoints = append(endpoints, net.JoinHostPort(host, strconv.FormatUint(port, 10)))
 	}
 	return endpoints, nil
+}
+
+func (c *service) SentinelReplicaStates(ctx context.Context, group string) ([]SentinelReplicaState, error) {
+	return c.sentinelStates(ctx, "REPLICAS", group)
+}
+
+func (c *service) SentinelPeerStates(ctx context.Context, group string) ([]SentinelReplicaState, error) {
+	return c.sentinelStates(ctx, "SENTINELS", group)
+}
+
+func (c *service) sentinelStates(ctx context.Context, list, group string) ([]SentinelReplicaState, error) {
+	client := c.createClient()
+	if client == nil {
+		return nil, fmt.Errorf("cannot read Sentinel state without a connection")
+	}
+	defer client.Close()
+
+	cmd := rediscli.NewMapStringStringSliceCmd(ctx, "SENTINEL", list, group)
+	if err := client.Process(ctx, cmd); err != nil {
+		return nil, err
+	}
+	var states []SentinelReplicaState
+	for _, fields := range cmd.Val() {
+		state, err := parseSentinelState(fields)
+		if err != nil {
+			return nil, err
+		}
+		if list == "SENTINELS" {
+			state.Silent = sinceHello(fields)
+		}
+		states = append(states, state)
+	}
+	return states, nil
+}
+
+func parseSentinelState(replica map[string]string) (SentinelReplicaState, error) {
+	state := SentinelReplicaState{Host: NormalizeHost(replica["ip"])}
+	if state.Host == "" {
+		return state, fmt.Errorf("invalid Sentinel replica address %q", replica["ip"])
+	}
+	// A server that now answers as a master keeps the link fields of the replica that was there before.
+	if replica["role-reported"] == "slave" && replica["master-link-status"] == "ok" {
+		state.MasterHost = NormalizeHost(replica["master-host"])
+	}
+	for _, flag := range strings.Split(replica["flags"], ",") {
+		state.Down = state.Down || flag == "s_down"
+	}
+	if state.Down {
+		ms, err := strconv.ParseInt(replica["s-down-time"], 10, 64)
+		if err != nil {
+			return state, fmt.Errorf("invalid s-down-time %q of Sentinel replica %s", replica["s-down-time"], state.Host)
+		}
+		state.DownFor = time.Duration(ms) * time.Millisecond
+	}
+	return state, nil
+}
+
+// sinceHello returns the time since the last hello of a Sentinel, or -1 when it is not known.
+func sinceHello(fields map[string]string) time.Duration {
+	ms, err := strconv.ParseInt(fields["last-hello-message"], 10, 64)
+	if err != nil || ms < 0 {
+		return -1
+	}
+	return time.Duration(ms) * time.Millisecond
 }
 
 // SentinelFailoverInProgress reports whether the fields of SENTINEL MASTER

@@ -1,10 +1,12 @@
 package redisreplication
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	rrvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redisreplication/v1beta2"
@@ -18,11 +20,14 @@ import (
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/monitoring"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -49,6 +54,9 @@ type Reconciler struct {
 	DriftedReplicas                func(context.Context, kubernetes.Interface, *rrvb2.RedisReplication, string, []string, bool) ([]string, error)
 	ConfigureSentinel              func(context.Context, *rrvb2.RedisReplication, string) error
 	sentinelClient                 redis.Client
+	Recorder                       record.EventRecorder // FORK
+	emptyMasters                   sync.Map             // FORK: the emptyMasterRecord of each set
+	now                            func() time.Time     // FORK: time.Now when nil
 }
 
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -60,6 +68,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	if k8sutils.IsDeleted(instance) {
+		// FORK: no alarm for a set that is gone.
+		r.emptyMasters.Delete(req.NamespacedName)
+		monitoring.RedisReplicationEmptyMasterRefused.DeleteLabelValues(req.Namespace, req.Name)
 		if err := k8sutils.HandleRedisReplicationFinalizer(ctx, r.Client, instance, RedisReplicationFinalizer); err != nil {
 			return intctrlutil.RequeueE(ctx, err, "")
 		}
@@ -68,6 +79,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	if common.ShouldSkipReconcile(ctx, instance) {
 		return intctrlutil.Reconciled()
+	}
+
+	again, skip := r.watchMaster(ctx, instance)
+	if skip {
+		return intctrlutil.RequeueAfter(ctx, again, "looking at the master only")
 	}
 
 	reconcilers := []reconciler{
@@ -82,11 +98,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			return intctrlutil.RequeueE(ctx, err, "")
 		}
 		if result.Requeue {
-			return result, nil
+			return sooner(result, again), nil
 		}
 	}
 
-	return intctrlutil.RequeueAfter(ctx, time.Second*30, "")
+	return intctrlutil.RequeueAfter(ctx, cmp.Or(again, time.Second*30), "")
 }
 
 type replicationRound struct {
@@ -105,6 +121,9 @@ func (r *Reconciler) reconcileReplication(ctx context.Context, instance *rrvb2.R
 	round := replicationRound{observation: obs, recheck: func(readReplicas bool) (*redishealer.SentinelObservation, error) {
 		return r.observeSentinels(ctx, instance, readReplicas)
 	}}
+	if result, err := r.replaceEmptyMaster(ctx, instance, &round); err != nil || result.Requeue {
+		return result, err
+	}
 	result, err := r.reconcileRedisLinks(ctx, instance, &round)
 	if err != nil || result.Requeue {
 		return result, err
@@ -364,7 +383,7 @@ func namedHost(obs *redishealer.SentinelObservation) string {
 	return obs.InitializingHost()
 }
 
-func (r *Reconciler) resolveMultiMaster(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, obs *redishealer.SentinelObservation) (string, bool, error) {
+func (r *Reconciler) resolveMultiMaster(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, obs *redishealer.SentinelObservation) (string, bool, error) { //nolint:cyclop // older function, not part of this change
 	quorumElected := !instance.EnableSentinel() && obs != nil && obs.ElectedHost != "" // FORK: one Sentinel may be down
 	if obs != nil && obs.Incomplete && !quorumElected && !initialStandaloneBootstrap(instance, topology, obs) {
 		return "", false, redishealer.ErrSentinelUnconverged
@@ -682,7 +701,7 @@ func (r *Reconciler) unreadyStatefulSet(ctx context.Context, instance *rrvb2.Red
 	return ""
 }
 
-func (r *Reconciler) reconcileReplicationTopology(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, round *replicationRound) (ctrl.Result, error) {
+func (r *Reconciler) reconcileReplicationTopology(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, round *replicationRound) (ctrl.Result, error) { //nolint:cyclop // older function, not part of this change
 	repair, partial := r.needsLinkRepair(ctx, instance, topology)
 	if repair {
 		if err := round.recheckElection(len(topology.Masters) > 1); err != nil {
@@ -775,7 +794,7 @@ func retryMasterObservation(ctx context.Context, err error) (ctrl.Result, error)
 	return intctrlutil.RequeueE(ctx, err, "could not verify replication master")
 }
 
-func (r *Reconciler) reconcileMultipleMasters(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string, round *replicationRound) (string, error) {
+func (r *Reconciler) reconcileMultipleMasters(ctx context.Context, instance *rrvb2.RedisReplication, topology k8sutils.RedisReplicationTopology, master string, round *replicationRound) (string, error) { //nolint:cyclop // older function, not part of this change
 	// FORK: not gated on len(topology.Slaves) == 0 alone. A pod that reports role:slave is not
 	// evidence of a live link: after a master reschedule a replica can sit on
 	// replicaof <recycled-IP> with master_link_status:down, a slave in name only. Upstream's gate
@@ -1050,6 +1069,7 @@ func configSourceKeys(instance *rrvb2.RedisReplication) []string {
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager, opts controller.Options) error {
 	b := ctrl.NewControllerManagedBy(mgr).
 		For(&rrvb2.RedisReplication{}).
+		Owns(&appsv1.StatefulSet{}, builder.WithPredicates(readyPodsChanged)).
 		WithOptions(opts)
 	if err := common.WatchConfigSources(mgr, b, &rrvb2.RedisReplication{}, &rrvb2.RedisReplicationList{}, configSourceKeys); err != nil {
 		return err

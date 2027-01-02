@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	rsvb2 "github.com/OT-CONTAINER-KIT/redis-operator/api/redissentinel/v1beta2"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common"
 	redischecker "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/redis"
+	opscheme "github.com/OT-CONTAINER-KIT/redis-operator/internal/controller/common/scheme"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/k8sutils"
 	"github.com/OT-CONTAINER-KIT/redis-operator/internal/service/redis"
 	"github.com/stretchr/testify/assert"
@@ -22,11 +24,29 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
+
+// TestMain registers the types in the global scheme once, before any test runs, as the
+// operator does at its start. The manager of the suite reads that scheme while the
+// other tests run, so no test may register a type in it.
+func TestMain(m *testing.M) {
+	opscheme.SetupV1beta2Scheme()
+	os.Exit(m.Run())
+}
+
+// newSchemeForTest is a scheme of its own, for the fake clients.
+func newSchemeForTest(t *testing.T) *runtime.Scheme {
+	t.Helper()
+	s := runtime.NewScheme()
+	require.NoError(t, clientgoscheme.AddToScheme(s))
+	require.NoError(t, rrvb2.AddToScheme(s))
+	return s
+}
 
 func (r *Reconciler) reconcileRedis(ctx context.Context, instance *rrvb2.RedisReplication, obs *redischecker.SentinelObservation) (ctrl.Result, error) {
 	round := replicationRound{observation: obs}
@@ -1206,6 +1226,8 @@ func (f *fakeSentinelInfoClient) Connect(info *redis.ConnectionInfo) redis.Servi
 }
 
 type fakeSentinelInfoService struct {
+	redis.Service
+
 	replicas       []string
 	replicaErr     error
 	monitoredGroup string
@@ -1252,6 +1274,14 @@ func (f *fakeSentinelInfoService) SentinelSet(context.Context, string, string, s
 }
 
 func (f *fakeSentinelInfoService) SentinelReset(context.Context, string) error { return nil }
+
+func (f *fakeSentinelInfoService) SentinelPeerStates(context.Context, string) ([]redis.SentinelReplicaState, error) {
+	panic("unexpected Sentinel lookup")
+}
+
+func (f *fakeSentinelInfoService) SentinelReplicaStates(context.Context, string) ([]redis.SentinelReplicaState, error) {
+	panic("unexpected Sentinel replica lookup")
+}
 
 func (f *fakeSentinelInfoService) GetInfoSentinel(context.Context) (*redis.InfoSentinelResult, error) {
 	if f.monitoredGroup == "" {
@@ -1364,6 +1394,7 @@ func (f *fakeStatefulSetService) GetStatefulSetReplicas(context.Context, string,
 }
 
 type fakeHealer struct {
+	empty        *redischecker.EmptyMasterError
 	updateCalled bool
 	master       string
 }
@@ -1379,6 +1410,20 @@ func (f *fakeHealer) SentinelSet(context.Context, *rsvb2.RedisSentinel, string) 
 func (f *fakeHealer) SentinelReset(context.Context, *rsvb2.RedisSentinel, *rrvb2.RedisReplication) error {
 	return nil
 }
+
+func (f *fakeHealer) SentinelForgetGoneReplicas(context.Context, *rsvb2.RedisSentinel, *rrvb2.RedisReplication) ([]string, bool, error) {
+	return nil, false, nil
+}
+
+func (f *fakeHealer) WatchMaster(context.Context, *rrvb2.RedisReplication, *redischecker.SentinelVoters) (time.Duration, bool, error) {
+	return 0, false, nil
+}
+
+func (f *fakeHealer) RefuseEmptyMaster(context.Context, *rrvb2.RedisReplication, string) (*redischecker.EmptyMasterError, error) {
+	return f.empty, nil
+}
+
+func (f *fakeHealer) HoldFailovers(*rrvb2.RedisReplication) bool { return true }
 
 func (f *fakeHealer) UpdateRedisRoleLabel(_ context.Context, _ string, _ map[string]string, _ *commonapi.ExistingPasswordSecret, _ *commonapi.TLSConfig, masterPod string) error {
 	f.updateCalled = true

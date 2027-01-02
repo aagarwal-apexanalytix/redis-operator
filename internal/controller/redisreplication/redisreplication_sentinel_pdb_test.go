@@ -16,7 +16,6 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/utils/ptr"
 	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -88,8 +87,6 @@ func TestSentinelPodDisruptionBudgetSelectsSentinelPods(t *testing.T) {
 }
 
 func TestReconcileSentinelPodDisruptionBudget(t *testing.T) {
-	require.NoError(t, rrvb2.AddToScheme(scheme.Scheme))
-
 	enabled := func(rr *rrvb2.RedisReplication) {
 		rr.Spec.Sentinel.PodDisruptionBudget = &commonapi.RedisPodDisruptionBudget{Enabled: true, MaxUnavailable: ptr.To(int32(1))}
 	}
@@ -114,7 +111,7 @@ func TestReconcileSentinelPodDisruptionBudget(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			rr := newSentinelReplicationInstanceForTest()
 			rr.UID = "rr-uid"
-			cli := clientfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(rr.DeepCopy()).Build()
+			cli := clientfake.NewClientBuilder().WithScheme(newSchemeForTest(t)).WithObjects(rr.DeepCopy()).Build()
 			r := &Reconciler{Client: cli}
 
 			// Start every case from a budget the operator already created.
@@ -139,14 +136,12 @@ func TestReconcileSentinelPodDisruptionBudget(t *testing.T) {
 }
 
 func TestReconcileSentinelResourcesDeletesPDBWhenSentinelDisabled(t *testing.T) {
-	require.NoError(t, rrvb2.AddToScheme(scheme.Scheme))
-
 	for _, name := range []string{"size zero", "nil sentinel"} {
 		t.Run(name, func(t *testing.T) {
 			rr := newSentinelReplicationInstanceForTest()
 			rr.UID = "rr-uid"
 			rr.Spec.Sentinel.PodDisruptionBudget = &commonapi.RedisPodDisruptionBudget{Enabled: true}
-			cli := clientfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(rr.DeepCopy()).Build()
+			cli := clientfake.NewClientBuilder().WithScheme(newSchemeForTest(t)).WithObjects(rr.DeepCopy()).Build()
 			r := &Reconciler{Client: cli}
 
 			require.NoError(t, r.reconcileSentinelPodDisruptionBudget(context.Background(), rr))
