@@ -56,6 +56,8 @@ type Reconciler struct {
 	sentinelClient                 redis.Client
 	Recorder                       record.EventRecorder // FORK
 	emptyMasters                   sync.Map             // FORK: the emptyMasterRecord of each set
+	parkedSets                     sync.Map             // FORK: the parkedRecord of each set with the start guard
+	unguardedSets                  sync.Map             // FORK: the refusedRecord of each set that cannot have the start guard
 	now                            func() time.Time     // FORK: time.Now when nil
 }
 
@@ -70,6 +72,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if k8sutils.IsDeleted(instance) {
 		// FORK: no alarm for a set that is gone.
 		r.emptyMasters.Delete(req.NamespacedName)
+		r.forgetParkedSet(req.NamespacedName)
+		r.unguardedSets.Delete(req.NamespacedName)
 		monitoring.RedisReplicationEmptyMasterRefused.DeleteLabelValues(req.Namespace, req.Name)
 		if err := k8sutils.HandleRedisReplicationFinalizer(ctx, r.Client, instance, RedisReplicationFinalizer); err != nil {
 			return intctrlutil.RequeueE(ctx, err, "")
@@ -121,7 +125,7 @@ func (r *Reconciler) reconcileReplication(ctx context.Context, instance *rrvb2.R
 	round := replicationRound{observation: obs, recheck: func(readReplicas bool) (*redishealer.SentinelObservation, error) {
 		return r.observeSentinels(ctx, instance, readReplicas)
 	}}
-	if result, err := r.replaceEmptyMaster(ctx, instance, &round); err != nil || result.Requeue {
+	if result, err := r.settleMaster(ctx, instance, &round); err != nil || result.Requeue {
 		return result, err
 	}
 	result, err := r.reconcileRedisLinks(ctx, instance, &round)
@@ -184,6 +188,7 @@ func (r *Reconciler) UpdateRedisReplicationMaster(ctx context.Context, instance 
 	return r.updateStatus(ctx, instance, rrvb2.RedisReplicationStatus{
 		MasterNode:     masterNode,
 		ConnectionInfo: connectionInfo,
+		StartGuard:     instance.Status.StartGuard,
 	})
 }
 

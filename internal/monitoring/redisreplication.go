@@ -30,6 +30,18 @@ var metricDescription = map[string]MetricDescription{
 		Type:   "Gauge",
 		labels: []string{"namespace", "instance"},
 	},
+	"RedisReplicationNoMaster": {
+		Name:   "redisreplication_no_master",
+		Help:   "Whether a set with startGuard has had no master for a minute, so that it takes no writes.",
+		Type:   "Gauge",
+		labels: []string{"namespace", "instance"},
+	},
+	"RedisReplicationEmptyMasterTaken": {
+		Name:   "redisreplication_empty_master_taken_total",
+		Help:   "How often an empty pod became the master although the last master had data: that is lost, or the set was emptied on purpose. Only for sets with startGuard.",
+		Type:   "Counter",
+		labels: []string{"namespace", "instance"},
+	},
 	"RedisReplicationHasMaster": {
 		Name:   "redisreplication_has_master",
 		Help:   "Indicates whether the master of a Redis instance was found.",

@@ -208,6 +208,18 @@ func (f *fakeHealer) RefuseEmptyMaster(context.Context, *rrvb2.RedisReplication,
 
 func (f *fakeHealer) HoldFailovers(*rrvb2.RedisReplication) bool { return true }
 
+func (f *fakeHealer) LookAtParkedSet(context.Context, *rrvb2.RedisReplication) (*redischecker.ParkedSet, error) {
+	return nil, nil
+}
+
+func (f *fakeHealer) LeadParkedSet(context.Context, *rrvb2.RedisReplication, []string) error {
+	return nil
+}
+
+func (f *fakeHealer) RestorePriority(context.Context, *rrvb2.RedisReplication, string) error {
+	return nil
+}
+
 func (f *fakeHealer) UpdateRedisRoleLabel(context.Context, string, map[string]string, *commonapi.ExistingPasswordSecret, *commonapi.TLSConfig, string) error {
 	return nil
 }

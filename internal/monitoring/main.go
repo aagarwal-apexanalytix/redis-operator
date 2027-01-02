@@ -19,6 +19,8 @@ func RegisterRedisReplicationMetrics() {
 		RedisReplicationReplicasSizeMismatch,
 		RedisReplicationHasMaster,
 		RedisReplicationEmptyMasterRefused,
+		RedisReplicationNoMaster,
+		RedisReplicationEmptyMasterTaken,
 		RedisReplicationMasterRoleChangesTotal,
 		RedisReplicationConnectedSlavesTotal,
 	)

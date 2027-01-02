@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -19,6 +20,11 @@ type DataState struct {
 	// IDs are the replication ids. Offsets of servers without a common one cannot be compared.
 	IDs    []string
 	Offset int64
+	// RunID is that of the process.
+	RunID string
+	// Unpicked is a replica with a priority that the start guard sets for a while: with 0 Sentinel never picks it, with
+	// 1 always first.
+	Unpicked bool
 	// Online are the replicas that have a full copy and follow, Attached are all.
 	Online, Attached []string
 }
@@ -66,6 +72,8 @@ func ParseDataState(info string) (DataState, error) {
 		}
 	}
 	state.Offset, _ = strconv.ParseInt(fields["master_repl_offset"], 10, 64)
+	state.RunID = fields["run_id"]
+	state.Unpicked = !state.Master && slices.Contains([]string{"0", "1"}, fields["slave_priority"])
 	state.Online = onlineReplicas(fields)
 	return state, nil
 }

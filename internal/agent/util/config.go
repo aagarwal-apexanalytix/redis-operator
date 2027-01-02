@@ -157,6 +157,11 @@ func writeConfigFileAtomic(path, content string) error {
 	return nil
 }
 
+// WriteFileAtomic (FORK) writes a file of the config directory the way Commit does.
+func WriteFileAtomic(path, content string) error {
+	return writeConfigFileAtomic(path, content)
+}
+
 // CommitRewritable is upstream's name for a commit that Sentinel, which may run as another user, can
 // rewrite. Commit does that for every config file.
 func (c *Config) CommitRewritable() error {

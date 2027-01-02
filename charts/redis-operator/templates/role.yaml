@@ -54,6 +54,13 @@ rules:
   - "get"
   - "list"
   - "watch"
+# A pod that does not run holds no data, but only when its node can vouch for that (startGuard).
+- apiGroups:
+  - ""
+  resources:
+  - nodes
+  verbs:
+  - get
 {{- end }}
 - apiGroups:
   - redis.redis.opstreelabs.in

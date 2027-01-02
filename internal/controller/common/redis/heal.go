@@ -46,6 +46,12 @@ type Healer interface {
 	RefuseEmptyMaster(ctx context.Context, rr *rrvb2.RedisReplication, named string) (*EmptyMasterError, error)
 	// HoldFailovers (FORK) must return true before a pod is promoted without Sentinel.
 	HoldFailovers(rr *rrvb2.RedisReplication) bool
+	// LookAtParkedSet (FORK) returns nil for a set without the start guard.
+	LookAtParkedSet(ctx context.Context, rr *rrvb2.RedisReplication) (*ParkedSet, error)
+	// LeadParkedSet (FORK) promotes one pod of a set that is proven empty. out are its pods that do not run.
+	LeadParkedSet(ctx context.Context, rr *rrvb2.RedisReplication, out []string) error
+	// RestorePriority (FORK) lets Sentinel pick a pod again that has its copy.
+	RestorePriority(ctx context.Context, rr *rrvb2.RedisReplication, pod string) error
 
 	// UpdateRedisRoleLabel publishes a confirmed masterPod exclusively and labels observed replicas.
 	// With no identified master it publishes each pod's observed role and clears unreachable
