@@ -58,6 +58,8 @@ type Reconciler struct {
 	emptyMasters                   sync.Map             // FORK: the emptyMasterRecord of each set
 	parkedSets                     sync.Map             // FORK: the parkedRecord of each set with the start guard
 	unguardedSets                  sync.Map             // FORK: the refusedRecord of each set that cannot have the start guard
+	rollouts                       sync.Map             // FORK: the rolloutRecord of each set that is being renewed
+	unrolledSets, heldSets         sync.Map             // FORK: the refusedRecord of each set without the safe rollout it wants, and of each held one
 	now                            func() time.Time     // FORK: time.Now when nil
 }
 
@@ -74,6 +76,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		r.emptyMasters.Delete(req.NamespacedName)
 		r.forgetParkedSet(req.NamespacedName)
 		r.unguardedSets.Delete(req.NamespacedName)
+		r.unrolledSets.Delete(req.NamespacedName)
+		r.heldSets.Delete(req.NamespacedName)
+		r.forgetRollout(req.NamespacedName)
 		monitoring.RedisReplicationEmptyMasterRefused.DeleteLabelValues(req.Namespace, req.Name)
 		if err := k8sutils.HandleRedisReplicationFinalizer(ctx, r.Client, instance, RedisReplicationFinalizer); err != nil {
 			return intctrlutil.RequeueE(ctx, err, "")
@@ -87,16 +92,24 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	again, skip := r.watchMaster(ctx, instance)
 	if skip {
+		r.rolloutStalled(ctx, instance, nil)
 		return intctrlutil.RequeueAfter(ctx, again, "looking at the master only")
 	}
 
-	reconcilers := []reconciler{
-		{typ: "finalizer", rec: r.reconcileFinalizer},
-		{typ: "resources", rec: r.reconcileResources},
-		{typ: "replication", rec: r.reconcileReplication},
-	}
+	return r.runSteps(ctx, instance, again, r.steps())
+}
 
-	for _, reconciler := range reconcilers {
+func (r *Reconciler) steps() []reconciler {
+	return []reconciler{
+		{typ: "finalizer", rec: r.countingRollout(r.reconcileFinalizer)},
+		{typ: "resources", rec: r.countingRollout(r.reconcileResources)},
+		{typ: "replication", rec: r.countingRollout(r.reconcileReplication)},
+		{typ: "rollout", rec: r.rollOut}, // FORK: last, when the links and the label of the master are right
+	}
+}
+
+func (r *Reconciler) runSteps(ctx context.Context, instance *rrvb2.RedisReplication, again time.Duration, steps []reconciler) (ctrl.Result, error) {
+	for _, reconciler := range steps {
 		result, err := reconciler.rec(ctx, instance)
 		if err != nil {
 			return intctrlutil.RequeueE(ctx, err, "")
@@ -140,7 +153,7 @@ func (r *Reconciler) reconcileReplication(ctx context.Context, instance *rrvb2.R
 	if round.demotionPending {
 		return intctrlutil.RequeueAfter(ctx, 5*time.Second, "waiting for Sentinel to demote returning masters")
 	}
-	return result, nil
+	return intctrlutil.Reconciled()
 }
 
 // UpdateRedisReplicationMaster records masterNode as the master of the
@@ -189,6 +202,7 @@ func (r *Reconciler) UpdateRedisReplicationMaster(ctx context.Context, instance 
 		MasterNode:     masterNode,
 		ConnectionInfo: connectionInfo,
 		StartGuard:     instance.Status.StartGuard,
+		RolloutHeld:    instance.Status.RolloutHeld,
 	})
 }
 
@@ -505,8 +519,14 @@ func (r *Reconciler) reconcileFinalizer(ctx context.Context, instance *rrvb2.Red
 }
 
 func (r *Reconciler) reconcileResources(ctx context.Context, instance *rrvb2.RedisReplication) (ctrl.Result, error) {
+	if err := r.holdRollout(ctx, instance); err != nil {
+		return intctrlutil.RequeueE(ctx, err, "")
+	}
 	if err := k8sutils.CreateReplicationRedis(ctx, instance, r.K8sClient, r.Client); err != nil {
 		return intctrlutil.RequeueAfter(ctx, time.Second*60, "")
+	}
+	if err := r.releaseRollout(ctx, instance); err != nil {
+		return intctrlutil.RequeueE(ctx, err, "")
 	}
 	if err := k8sutils.CreateReplicationService(ctx, instance, r.K8sClient); err != nil {
 		return intctrlutil.RequeueAfter(ctx, time.Second*60, "")

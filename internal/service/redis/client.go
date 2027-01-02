@@ -116,7 +116,9 @@ type Service interface {
 // SentinelReplicaState (FORK) is one entry of SENTINEL REPLICAS or SENTINEL SENTINELS. DownFor is
 // zero unless Down. MasterHost is the master the replica is connected to, "" when it is not.
 type SentinelReplicaState struct {
-	Host       string
+	Host string
+	// RunID (FORK) is that of the process that the Sentinel has reached last, "" before the first answer.
+	RunID      string
 	Down       bool
 	DownFor    time.Duration
 	MasterHost string
@@ -127,6 +129,8 @@ type SentinelReplicaState struct {
 }
 
 type InfoSentinelResult struct {
+	// Tilt (FORK) is set while the Sentinel does not trust its clock and decides nothing.
+	Tilt    bool
 	Masters []SentinelMasterInfo
 }
 
@@ -195,7 +199,7 @@ func (c *service) GetInfoSentinel(ctx context.Context) (*InfoSentinelResult, err
 }
 
 func parseInfoSentinel(result string) *InfoSentinelResult {
-	info := &InfoSentinelResult{}
+	info := &InfoSentinelResult{Tilt: strings.Contains(result, "sentinel_tilt:1")}
 	// Expected format: master0:name=myMaster,status=ok,address=10.233.93.209:6379,slaves=2,sentinels=1
 	for _, line := range strings.Split(result, "\r\n") {
 		if master, ok := parseSentinelMasterLine(line); ok {
@@ -524,7 +528,7 @@ func (c *service) sentinelStates(ctx context.Context, list, group string) ([]Sen
 }
 
 func parseSentinelState(replica map[string]string) (SentinelReplicaState, error) {
-	state := SentinelReplicaState{Host: NormalizeHost(replica["ip"])}
+	state := SentinelReplicaState{Host: NormalizeHost(replica["ip"]), RunID: replica["runid"]}
 	if state.Host == "" {
 		return state, fmt.Errorf("invalid Sentinel replica address %q", replica["ip"])
 	}

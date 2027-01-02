@@ -110,7 +110,7 @@ func generateRedisReplicationParams(cr *rrvb2.RedisReplication) statefulSetParam
 		Tolerations:                          cr.Spec.Tolerations,
 		TopologySpreadConstraints:            cr.Spec.TopologySpreadConstrains,
 		TerminationGracePeriodSeconds:        cr.Spec.TerminationGracePeriodSeconds,
-		UpdateStrategy:                       cr.Spec.KubernetesConfig.UpdateStrategy,
+		UpdateStrategy:                       rolloutStrategy(cr),
 		PersistentVolumeClaimRetentionPolicy: cr.Spec.KubernetesConfig.PersistentVolumeClaimRetentionPolicy,
 		IgnoreAnnotations:                    cr.Spec.KubernetesConfig.IgnoreAnnotations,
 		MinReadySeconds:                      minreadyseconds,

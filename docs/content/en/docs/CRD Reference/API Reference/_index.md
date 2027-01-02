@@ -690,6 +690,7 @@ _Appears in:_
 | `masterGroupName` _string_ | MasterGroupName is the name that the Sentinels use for this set. | myMaster |  |
 | `sentinelTLS` _boolean_ | SentinelTLS is set when the Sentinels want TLS. The certificate of the set is used. |  |  |
 | `sentinelPasswordSecret` _[ExistingPasswordSecret](#existingpasswordsecret)_ | SentinelPasswordSecret is the password of the Sentinels, when they have one. |  |  |
+| `safeRollout` _boolean_ | SafeRollout lets the operator renew the pods after a change of their template: copies first, the master last, and<br />each pod only when the one before is whole for the Sentinels too. It is off when this is not set. |  |  |
 | `downAfterMilliseconds` _string_ | DownAfterMilliseconds and FailoverTimeout are the settings of the Sentinels. A pod waits for a normal failover<br />before it acts itself, and that takes longer with higher values. | 5000 |  |
 | `failoverTimeout` _string_ |  | 10000 |  |
 

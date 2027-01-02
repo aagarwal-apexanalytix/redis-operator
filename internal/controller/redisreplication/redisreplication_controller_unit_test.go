@@ -1400,6 +1400,11 @@ type fakeHealer struct {
 	parked       *redischecker.ParkedSet
 	led          [][]string
 	restored     []string
+	step         redischecker.RolloutStep
+	renewed      []string
+	moves        int
+	moveErr      error
+	renewErr     error
 }
 
 func (f *fakeHealer) SentinelMonitor(context.Context, *rsvb2.RedisSentinel, corev1.Pod) error {
@@ -1446,4 +1451,18 @@ func (f *fakeHealer) UpdateRedisRoleLabel(_ context.Context, _ string, _ map[str
 	f.updateCalled = true
 	f.master = masterPod
 	return nil
+}
+
+func (f *fakeHealer) NextRolloutStep(context.Context, *rrvb2.RedisReplication, *redischecker.SentinelVoters) (redischecker.RolloutStep, error) {
+	return f.step, nil
+}
+
+func (f *fakeHealer) RenewPod(_ context.Context, _ *rrvb2.RedisReplication, step redischecker.RolloutStep) error {
+	f.renewed = append(f.renewed, step.Pod)
+	return f.renewErr
+}
+
+func (f *fakeHealer) MoveMaster(context.Context, *redischecker.SentinelVoters) error {
+	f.moves++
+	return f.moveErr
 }

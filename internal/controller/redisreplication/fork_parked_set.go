@@ -54,7 +54,7 @@ func (r *Reconciler) settleMaster(ctx context.Context, instance *rrvb2.RedisRepl
 // master when all are proven empty, and puts a priority back that a helper left behind.
 func (r *Reconciler) leadParkedSet(ctx context.Context, instance *rrvb2.RedisReplication, round *replicationRound) (ctrl.Result, error) {
 	key := client.ObjectKeyFromObject(instance)
-	r.alarmUnguarded(ctx, instance, key)
+	r.alarmUnguarded(ctx, instance)
 	set, err := r.Healer.LookAtParkedSet(ctx, instance)
 	if err != nil {
 		return intctrlutil.RequeueE(ctx, err, "could not look at the set")
@@ -124,20 +124,8 @@ func (r *Reconciler) keepRecord(ctx context.Context, instance *rrvb2.RedisReplic
 }
 
 // alarmUnguarded names a set that wants the start guard and cannot have it: it can lose its data as without the option.
-func (r *Reconciler) alarmUnguarded(ctx context.Context, instance *rrvb2.RedisReplication, key types.NamespacedName) {
-	reason := k8sutils.StartGuardRefusal(instance)
-	if reason == "" {
-		r.unguardedSets.Delete(key)
-		return
-	}
-	now := r.clock()
-	if value, found := r.unguardedSets.Load(key); found {
-		if last := value.(refusedRecord); last.reason == reason && now.Sub(last.reported) < refusedRepeat {
-			return
-		}
-	}
-	r.unguardedSets.Store(key, refusedRecord{reason: reason, reported: now})
-	r.warn(ctx, instance, "StartGuardIgnored", fmt.Sprintf("startGuard of %s has no effect: %s", key, reason))
+func (r *Reconciler) alarmUnguarded(ctx context.Context, instance *rrvb2.RedisReplication) {
+	r.alarmRefused(ctx, instance, &r.unguardedSets, "StartGuardIgnored", "startGuard", k8sutils.StartGuardRefusal(instance))
 }
 
 func (r *Reconciler) alarmNoMaster(ctx context.Context, instance *rrvb2.RedisReplication, set *redishealer.ParkedSet, record *parkedRecord, now time.Time) {

@@ -36,6 +36,12 @@ var metricDescription = map[string]MetricDescription{
 		Type:   "Gauge",
 		labels: []string{"namespace", "instance"},
 	},
+	"RedisReplicationRolloutWaiting": {
+		Name:   "redisreplication_rollout_waiting",
+		Help:   "Whether a safe rollout has waited for five minutes, so that a person should look. Only for sets with safeRollout.",
+		Type:   "Gauge",
+		labels: []string{"namespace", "instance"},
+	},
 	"RedisReplicationEmptyMasterTaken": {
 		Name:   "redisreplication_empty_master_taken_total",
 		Help:   "How often an empty pod became the master although the last master had data: that is lost, or the set was emptied on purpose. Only for sets with startGuard.",

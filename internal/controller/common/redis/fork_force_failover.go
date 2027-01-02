@@ -37,6 +37,10 @@ type PodState struct {
 	redis.DataState
 	// Read is false when the pod does not answer or its keys do not count.
 	Read bool
+	// Refused is set when it refuses the login: it runs, and can hold data that the operator cannot read.
+	Refused bool
+	// Untrusted is set when its certificate and the CA of the Secret do not fit: it runs, and can hold data too.
+	Untrusted bool
 	// OfEmptySet is set when it continues a set that held no keys: nothing is lost with a pod that cannot be read.
 	OfEmptySet bool
 }
@@ -71,6 +75,7 @@ func (r *masterRecords) readSet(ctx context.Context, k8s kubernetes.Interface, c
 		}
 		if answer.err != nil {
 			log.FromContext(ctx).Info("Could not read the data state of a pod", "pod", states[i].Pod.Name, "error", answer.err.Error())
+			states[i].Refused, states[i].Untrusted = refusesLogin(answer.err), failsTrust(answer.err)
 			continue
 		}
 		states[i].DataState = answer.value
