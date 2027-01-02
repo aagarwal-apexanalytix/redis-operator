@@ -114,11 +114,11 @@ func (r *Reconciler) renewPod(ctx context.Context, instance *rrvb2.RedisReplicat
 // the failover timeout: before that the Sentinels start none themselves either.
 func (r *Reconciler) moveMaster(ctx context.Context, instance *rrvb2.RedisReplication, voters *redishealer.SentinelVoters, record *rolloutRecord) (ctrl.Result, error) {
 	now := r.clock()
-	if record.moves >= rolloutMoves {
-		r.alarmRollout(ctx, instance, record, fmt.Sprintf("%d failovers did not move the master", record.moves))
-	}
 	if pause := 2 * startguard.Millis(instance.Spec.StartGuard.FailoverTimeout, 30*time.Second); !record.asked.IsZero() && now.Sub(record.asked) < pause {
 		return intctrlutil.RequeueAfter(ctx, rolloutRetry, "waiting for the failover")
+	}
+	if record.moves >= rolloutMoves {
+		r.raiseRollout(ctx, instance, record, fmt.Sprintf("%d failovers did not move the master", record.moves))
 	}
 	if !record.level {
 		record.level = true
@@ -138,11 +138,16 @@ func (r *Reconciler) moveMaster(ctx context.Context, instance *rrvb2.RedisReplic
 }
 
 func (r *Reconciler) alarmRollout(ctx context.Context, instance *rrvb2.RedisReplication, record *rolloutRecord, reason string) {
-	now := r.clock()
-	if now.Sub(record.since) < rolloutAlarm {
+	if r.clock().Sub(record.since) < rolloutAlarm {
 		monitoring.RedisReplicationRolloutWaiting.WithLabelValues(instance.Namespace, instance.Name).Set(0)
 		return
 	}
+	r.raiseRollout(ctx, instance, record, reason)
+}
+
+// raiseRollout gives the alarm now, and again every rolloutAlarm.
+func (r *Reconciler) raiseRollout(ctx context.Context, instance *rrvb2.RedisReplication, record *rolloutRecord, reason string) {
+	now := r.clock()
 	monitoring.RedisReplicationRolloutWaiting.WithLabelValues(instance.Namespace, instance.Name).Set(1)
 	if record.alarmed.IsZero() || now.Sub(record.alarmed) >= rolloutAlarm {
 		record.alarmed = now

@@ -1404,6 +1404,7 @@ type fakeHealer struct {
 	renewed      []string
 	moves        int
 	moveErr      error
+	renewErr     error
 }
 
 func (f *fakeHealer) SentinelMonitor(context.Context, *rsvb2.RedisSentinel, corev1.Pod) error {
@@ -1458,7 +1459,7 @@ func (f *fakeHealer) NextRolloutStep(context.Context, *rrvb2.RedisReplication, *
 
 func (f *fakeHealer) RenewPod(_ context.Context, _ *rrvb2.RedisReplication, step redischecker.RolloutStep) error {
 	f.renewed = append(f.renewed, step.Pod)
-	return nil
+	return f.renewErr
 }
 
 func (f *fakeHealer) MoveMaster(context.Context, *redischecker.SentinelVoters) error {
