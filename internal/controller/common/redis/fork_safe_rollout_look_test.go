@@ -167,6 +167,13 @@ func TestNextRolloutStepReadsTheSet(t *testing.T) {
 			},
 			*wait("cache-1 refuses the password and can hold data: the password was changed"),
 		},
+		"the CA was changed, for the Sentinels too": {
+			func(f *rolloutFixture) {
+				f.dataErr["10.0.0.11"] = errors.New("tls: failed to verify certificate: x509: certificate signed by unknown authority")
+				f.silent["10.0.1.10"], f.silent["10.0.1.11"], f.silent["10.0.1.12"] = true, true, true
+			},
+			*wait("the certificate of cache-1 does not fit the CA in the Secret and it can hold data: the CA was changed"),
+		},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {

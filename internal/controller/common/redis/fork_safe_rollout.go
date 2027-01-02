@@ -86,6 +86,9 @@ func (v *rolloutView) next() RolloutStep {
 	if !slices.ContainsFunc(v.Pods, func(pod rolloutPod) bool { return pod.Old }) {
 		return RolloutStep{Action: RolloutDone}
 	}
+	if stop := v.checkAccess(); stop != nil {
+		return *stop
+	}
 	master, alarm, stop := v.agreedMaster()
 	for _, check := range []func(*rolloutPod) *RolloutStep{v.checkSet, v.checkMaster, v.checkRenewed, v.checkOld} {
 		if stop != nil {
@@ -98,6 +101,20 @@ func (v *rolloutView) next() RolloutStep {
 	}
 	stop.Alarm = alarm
 	return *stop
+}
+
+// checkAccess names a password or a CA that was changed in its Secret. The pods of both sides then do not reach each other,
+// so a pod that is renewed gets no copy. It comes first: the Sentinels often have the same CA and do not answer either.
+func (v *rolloutView) checkAccess() *RolloutStep {
+	for i := range v.Pods {
+		switch pod := &v.Pods[i]; {
+		case pod.Refused:
+			return wait("%s refuses the password and can hold data: the password was changed", pod.Pod.Name)
+		case pod.Untrusted:
+			return wait("the certificate of %s does not fit the CA in the Secret and it can hold data: the CA was changed", pod.Pod.Name)
+		}
+	}
+	return nil
 }
 
 // agreedMaster returns the pod that a majority of the configured Sentinels names. Each one that answers must agree.
@@ -151,8 +168,6 @@ func (v *rolloutView) checkSet(*rolloutPod) *RolloutStep {
 			return wait("%s is being deleted", pod.Pod.Name)
 		case pod.Size != v.Size:
 			return wait("clusterSize changes together with the template: %s knows %d pods, wanted are %d", pod.Pod.Name, pod.Size, v.Size)
-		case pod.Refused:
-			return wait("%s refuses the password and can hold data: the password was changed", pod.Pod.Name)
 		}
 	}
 	return nil

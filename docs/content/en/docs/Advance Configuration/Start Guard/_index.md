@@ -188,6 +188,39 @@ The safe way is by hand, **copies first, the master last, and wait for each pod*
 If one of these points does not come true, stop and delete no further pod. The failover of step 4 is a short break for the
 clients, and writes that no copy had received yet can be lost. For a node drain the same holds: one pod of the set at a time.
 
+## Let the operator renew the pods
+
+`spec.startGuard.safeRollout: true` lets the operator do these steps itself after each change of the pod template. It is off by
+default. Kubernetes then renews no pod on its own (`OnDelete`), and the operator deletes one pod at a time: copies first, the
+master last. Before each delete all of this must be true:
+
+- the set has all its pods, each one is Ready, and the service of the master leads to the master only;
+- a majority of the configured Sentinels names the same master, none that answers is in tilt or contradicts, and each one that
+  answers sees every copy up;
+- every copy has its link, recent news from the master, and is at most 1 MB behind it.
+
+A copy that is broken for a minute is renewed first, when the master has the data or nobody has any. After the first renewed pod that
+does not get well the operator stops.
+
+When only the master is old, the operator asks one Sentinel for a failover, after two looks in which every copy was at most 64 KB
+behind. **Writes that no copy had received at that moment can still be lost.** The old master is renewed as a copy.
+
+When something is not true the operator waits. Nothing is lost by that, and after five minutes the alarm `RolloutWaiting` has the
+reason. It does not have to be a fault of the set:
+
+- `clusterSize` and the template were changed together: change them one after the other.
+- The password or the CA in a Secret was changed: old and new pods do not reach each other. The safe rollout cannot do that
+  change. Put the old value back, or plan it with a loss of the data.
+- The Sentinels are being renewed: that comes first.
+
+It needs a working `startGuard` and a `RedisSentinel` of its own. A set with `spec.sentinel` or with its own `updateStrategy` does
+not get it, `SafeRolloutIgnored` says so. After the option is turned off the pods stay held until each one has the same template.
+
+**Before you go back to an operator without this option**, set `spec.kubernetesConfig.updateStrategy.type: OnDelete` in each such
+set and check it in the `StatefulSet`. The older operator writes the strategy of the set again, and without that it starts a normal
+rolling update in every set at once. The same holds when you remove the option while an older operator runs. Renew the pods by hand
+as above until the newer operator is back.
+
 ## Alarms
 
 | Metric | Event | Meaning |
@@ -195,6 +228,9 @@ clients, and writes that no copy had received yet can be lost. For a node drain 
 | | `StartGuardIgnored` | the option is on but has no effect, the set can lose its data as without it |
 | `redisreplication_no_master` | `NoMaster` | no master for a minute, the set takes no writes |
 | `redisreplication_empty_master_taken_total` | `EmptyMasterTaken` | an empty pod became the master, but the last master had data: that is lost, or the set was emptied on purpose; once for each such master |
+| | `SafeRolloutIgnored` | `safeRollout` is on but has no effect, the event says why |
+| `redisreplication_rollout_waiting` | `RolloutWaiting` | the safe rollout did not go on for five minutes, or two failovers did not move the master |
+| | `RolloutHeld` | `safeRollout` was turned off while a pod still has an older template, no pod is renewed |
 
 The operator keeps what it saw in `status.startGuard`, so that `EmptyMasterTaken` also comes when the operator restarted, or
 did not run, while the master changed. It compares the replication ids: a master that does not continue the history of the last

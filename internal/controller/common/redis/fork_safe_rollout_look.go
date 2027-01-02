@@ -64,7 +64,7 @@ func (h *healer) rolloutPod(state PodState, revision string) rolloutPod {
 
 // brokenFor counts only looks without a break. A restart of the operator begins anew, so it waits longer.
 func (h *healer) brokenFor(pod *rolloutPod) time.Duration {
-	if pod.Ready && (pod.Read || pod.Busy || pod.Refused) {
+	if pod.Ready && (pod.Read || pod.Busy || pod.Refused || pod.Untrusted) {
 		h.broken.Delete(pod.Pod.UID)
 		return 0
 	}
@@ -179,6 +179,12 @@ func (h *healer) MoveMaster(ctx context.Context, voters *SentinelVoters) error {
 		return fmt.Errorf("the Sentinel %s: %w", refs[0].Pod, err)
 	}
 	return nil
+}
+
+// failsTrust is true when one side does not know the CA of the other.
+func failsTrust(err error) bool {
+	return err != nil && (strings.Contains(err.Error(), "x509: certificate signed by unknown authority") ||
+		strings.Contains(err.Error(), "tls: unknown certificate authority"))
 }
 
 // refusesLogin is true for a server that runs and does not accept the password.
