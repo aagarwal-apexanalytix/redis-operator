@@ -29,7 +29,7 @@ const (
 	// The alarm is given when nothing went on for rolloutAlarm, and again every rolloutAlarm.
 	rolloutAlarm = 5 * time.Minute
 	// rolloutMoves is how often a failover is asked for before that is an alarm of its own.
-	rolloutMoves = 2
+	rolloutMoves = 3
 )
 
 // rolloutRecord is what the operator remembers of a rollout. Nothing in it is needed after a restart: which pods are
@@ -64,9 +64,6 @@ func (r *Reconciler) rollOut(ctx context.Context, instance *rrvb2.RedisReplicati
 		record = value.(rolloutRecord)
 	}
 	defer func() { r.rollouts.Store(key, record) }()
-	if step.Action != redishealer.RolloutFailover {
-		record.level = false
-	}
 	switch step.Action {
 	case redishealer.RolloutDelete:
 		return r.renewPod(ctx, instance, step, &record)
@@ -217,7 +214,7 @@ func (r *Reconciler) everyPodRenewed(ctx context.Context, instance *rrvb2.RedisR
 		return false, err
 	}
 	for i := range pods {
-		if pods[i].DeletionTimestamp != nil || pods[i].Labels[appsv1.ControllerRevisionHashLabelKey] != sts.Status.UpdateRevision {
+		if pods[i].DeletionTimestamp != nil || pods[i].Labels[appsv1.ControllerRevisionHashLabelKey] == "" {
 			return false, nil
 		}
 	}

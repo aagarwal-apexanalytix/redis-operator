@@ -110,8 +110,6 @@ func (v *rolloutView) checkAccess() *RolloutStep {
 		switch pod := &v.Pods[i]; {
 		case pod.Refused:
 			return wait("%s refuses the password and can hold data: the password was changed", pod.Pod.Name)
-		case pod.Untrusted:
-			return wait("the certificate of %s does not fit the CA in the Secret and it can hold data: the CA was changed", pod.Pod.Name)
 		}
 	}
 	return nil
@@ -119,9 +117,6 @@ func (v *rolloutView) checkAccess() *RolloutStep {
 
 // agreedMaster returns the pod that a majority of the configured Sentinels names. Each one that answers must agree.
 func (v *rolloutView) agreedMaster() (master *rolloutPod, alarm string, stop *RolloutStep) {
-	if v.SentinelsRolling {
-		return nil, "", wait("the Sentinels are being renewed")
-	}
 	name, agree, stop := v.namedMaster()
 	if stop != nil {
 		return nil, "", stop
