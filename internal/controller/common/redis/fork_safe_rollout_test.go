@@ -85,7 +85,7 @@ func TestSafeRolloutWaits(t *testing.T) {
 		"the old master still has a label":   {func(v *rolloutView) { v.Pods[1].Labeled = true }, "service of the master"},
 		"a renewed pod is not Ready":         {func(v *rolloutView) { v.Pods[2].Old, v.Pods[2].Ready = false, false }, "renewed pod cache-2"},
 		"a renewed pod has no keys":          {func(v *rolloutView) { v.Pods[2].Old, v.Pods[2].Keys = false, 0 }, "no keys"},
-		"a Sentinel sees a renewed pod down": {func(v *rolloutView) { v.Pods[2].Old, v.Sentinels[1].Up = false, []string{"cache-1"} }, "does not see it up"},
+		"a Sentinel sees a renewed pod down": {func(v *rolloutView) { v.Pods[2].Old, v.Sentinels[1].Up = false, []string{"cache-1"} }, "present process up"},
 		"a copy has no link":                 {func(v *rolloutView) { v.Pods[1].Linked = false }, "link"},
 		"a copy takes a full copy":           {func(v *rolloutView) { v.Pods[1].Busy = true }, "link"},
 		"a copy has no news":                 {func(v *rolloutView) { v.Pods[1].Silence = 21 * time.Second }, "no news"},
