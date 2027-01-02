@@ -41,7 +41,7 @@ timeout of 5 seconds and 5 failures.
   version of the operator that runs.
 - Turning it on, and every change of `clusterSize` while it is on, changes the pod template.
 - Do not change `clusterSize` while pods are held back from an update (`OnDelete`, a partition): held pods keep the old
-  number and can take a part of the set for all of it.
+  number and can take a part of the set for all of it. With `safeRollout` the operator renews them.
 - Set `failoverTimeout` and `downAfterMilliseconds` to the values that the Sentinels really use. The default of 10000 for
   the failover timeout gives a limit of 80 seconds; 30000 gives 120 seconds.
 - An own `replica-priority` is overwritten: 0 until the first copy, then 100, and 1 for a short time during a promotion.
@@ -196,10 +196,10 @@ master last. Before each delete all of this must be true:
 
 - the set has all its pods, each one is Ready, and the service of the master leads to the master only;
 - a majority of the configured Sentinels names the same master, none that answers is in tilt or contradicts, and each one that
-  answers sees every copy up;
+  answers sees every copy up and has reached its present process;
 - every copy has its link, recent news from the master, and is at most 1 MB behind it.
 
-A copy that is broken for a minute is renewed first, when the master has the data or nobody has any. After the first renewed pod that
+A copy that is broken for a minute is renewed first, when the master has the data or when it is proven that no pod has any. After the first renewed pod that
 does not get well the operator stops.
 
 When only the master is old, the operator asks one Sentinel for a failover, after two looks in which every copy was at most 64 KB
@@ -208,10 +208,13 @@ behind. **Writes that no copy had received at that moment can still be lost.** T
 When something is not true the operator waits. Nothing is lost by that, and after five minutes the alarm `RolloutWaiting` has the
 reason. It does not have to be a fault of the set:
 
-- `clusterSize` and the template were changed together: change them one after the other.
+- `clusterSize` was changed: the set first gets all its pods, then the old ones are renewed, because the size is in the template.
+  While a pod is broken no other one is renewed.
 - The password or the CA in a Secret was changed: old and new pods do not reach each other. The safe rollout cannot do that
   change. Put the old value back, or plan it with a loss of the data.
 - The Sentinels are being renewed: that comes first.
+- Two failovers did not move the master. The operator asks for no further one. Find the reason, then ask one Sentinel yourself
+  for `SENTINEL FAILOVER`; the rollout goes on when the master has moved.
 
 It needs a working `startGuard` and a `RedisSentinel` of its own. A set with `spec.sentinel` or with its own `updateStrategy` does
 not get it, `SafeRolloutIgnored` says so. After the option is turned off the pods stay held until each one has the same template.

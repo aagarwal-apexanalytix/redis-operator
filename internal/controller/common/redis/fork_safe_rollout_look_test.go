@@ -1,6 +1,7 @@
 package redis
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -34,6 +35,7 @@ type rolloutFixture struct {
 	mu             sync.Mutex
 	failovers      []string
 	failoverErr    error
+	reached        string // the process of pod 1 that the Sentinels know
 }
 
 type rolloutService struct {
@@ -58,11 +60,11 @@ func (s *rolloutService) GetInfoSentinel(context.Context) (*redisservice.InfoSen
 }
 
 func (s *rolloutService) SentinelMaster(context.Context, string) (map[string]string, error) {
-	return map[string]string{"ip": "10.0.0.10", "port": "6379", "flags": "master"}, nil
+	return map[string]string{"ip": "10.0.0.10", "port": "6379", "flags": "master", "runid": "run-0"}, nil
 }
 
 func (s *rolloutService) SentinelReplicaStates(context.Context, string) ([]redisservice.SentinelReplicaState, error) {
-	return []redisservice.SentinelReplicaState{{Host: "10.0.0.11"}, {Host: "10.0.0.12"}}, nil
+	return []redisservice.SentinelReplicaState{{Host: "10.0.0.11", RunID: cmp.Or(s.f.reached, "run-1")}, {Host: "10.0.0.12", RunID: "run-2"}}, nil
 }
 
 func (s *rolloutService) SentinelFailover(context.Context, string) error {
@@ -157,9 +159,17 @@ func TestNextRolloutStepReadsTheSet(t *testing.T) {
 			func(f *rolloutFixture) { f.pods[1].Labels[common.RedisRoleLabelKey] = common.RedisRoleLabelMaster },
 			*wait("the service of the master does not lead to cache-0 only"),
 		},
-		"the size changes with the template": {
-			func(f *rolloutFixture) { f.pods[1].Spec.Containers[0].Env[0].Value = "2" },
-			*wait("clusterSize changes together with the template: cache-1 knows 2 pods, wanted are 3"),
+		"up, but the process is a new one": {
+			func(f *rolloutFixture) { f.reached = "run-before" },
+			*wait("cache-1 is not whole: a Sentinel does not see its present process up"),
+		},
+		"a copy of a copy": {
+			func(f *rolloutFixture) {
+				state := f.data["10.0.0.11"]
+				state.Upstream = "10.0.0.12"
+				f.data["10.0.0.11"] = state
+			},
+			*wait("cache-1 is not whole: it copies from another server than the master"),
 		},
 		"the password was changed": {
 			func(f *rolloutFixture) {

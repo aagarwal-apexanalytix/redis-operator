@@ -116,7 +116,9 @@ type Service interface {
 // SentinelReplicaState (FORK) is one entry of SENTINEL REPLICAS or SENTINEL SENTINELS. DownFor is
 // zero unless Down. MasterHost is the master the replica is connected to, "" when it is not.
 type SentinelReplicaState struct {
-	Host       string
+	Host string
+	// RunID (FORK) is that of the process that the Sentinel has reached last, "" before the first answer.
+	RunID      string
 	Down       bool
 	DownFor    time.Duration
 	MasterHost string
@@ -526,7 +528,7 @@ func (c *service) sentinelStates(ctx context.Context, list, group string) ([]Sen
 }
 
 func parseSentinelState(replica map[string]string) (SentinelReplicaState, error) {
-	state := SentinelReplicaState{Host: NormalizeHost(replica["ip"])}
+	state := SentinelReplicaState{Host: NormalizeHost(replica["ip"]), RunID: replica["runid"]}
 	if state.Host == "" {
 		return state, fmt.Errorf("invalid Sentinel replica address %q", replica["ip"])
 	}

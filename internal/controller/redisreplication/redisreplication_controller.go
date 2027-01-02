@@ -92,16 +92,24 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 
 	again, skip := r.watchMaster(ctx, instance)
 	if skip {
+		r.rolloutStalled(ctx, instance, nil)
 		return intctrlutil.RequeueAfter(ctx, again, "looking at the master only")
 	}
 
-	reconcilers := []reconciler{
-		{typ: "finalizer", rec: r.reconcileFinalizer},
-		{typ: "resources", rec: r.reconcileResources},
-		{typ: "replication", rec: r.reconcileReplication},
-	}
+	return r.runSteps(ctx, instance, again, r.steps())
+}
 
-	for _, reconciler := range reconcilers {
+func (r *Reconciler) steps() []reconciler {
+	return []reconciler{
+		{typ: "finalizer", rec: r.countingRollout(r.reconcileFinalizer)},
+		{typ: "resources", rec: r.countingRollout(r.reconcileResources)},
+		{typ: "replication", rec: r.countingRollout(r.reconcileReplication)},
+		{typ: "rollout", rec: r.rollOut}, // FORK: last, when the links and the label of the master are right
+	}
+}
+
+func (r *Reconciler) runSteps(ctx context.Context, instance *rrvb2.RedisReplication, again time.Duration, steps []reconciler) (ctrl.Result, error) {
+	for _, reconciler := range steps {
 		result, err := reconciler.rec(ctx, instance)
 		if err != nil {
 			return intctrlutil.RequeueE(ctx, err, "")
@@ -145,7 +153,7 @@ func (r *Reconciler) reconcileReplication(ctx context.Context, instance *rrvb2.R
 	if round.demotionPending {
 		return intctrlutil.RequeueAfter(ctx, 5*time.Second, "waiting for Sentinel to demote returning masters")
 	}
-	return r.rollOut(ctx, instance)
+	return intctrlutil.Reconciled()
 }
 
 // UpdateRedisReplicationMaster records masterNode as the master of the

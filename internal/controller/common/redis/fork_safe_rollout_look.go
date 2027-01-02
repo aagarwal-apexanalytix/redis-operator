@@ -41,7 +41,7 @@ func (h *healer) NextRolloutStep(ctx context.Context, rr *rrvb2.RedisReplication
 		return RolloutStep{}, err
 	}
 	for _, state := range states {
-		view.Pods = append(view.Pods, h.rolloutPod(state, sts.Status.UpdateRevision))
+		view.Pods = append(view.Pods, h.rolloutPod(ctx, state, sts.Status.UpdateRevision, pods))
 	}
 	if view.SentinelsRolling, err = h.sentinelsRolling(ctx, voters); err != nil {
 		return RolloutStep{}, err
@@ -50,13 +50,17 @@ func (h *healer) NextRolloutStep(ctx context.Context, rr *rrvb2.RedisReplication
 	return view.next(), nil
 }
 
-func (h *healer) rolloutPod(state PodState, revision string) rolloutPod {
+func (h *healer) rolloutPod(ctx context.Context, state PodState, revision string, pods []corev1.Pod) rolloutPod {
 	pod := rolloutPod{
 		PodState: state,
 		Old:      state.Pod.Labels[appsv1.ControllerRevisionHashLabelKey] != revision,
 		Ready:    podReady(&state.Pod),
 		Size:     guardedSize(&state.Pod),
 		Labeled:  state.Pod.Labels[common.RedisRoleLabelKey] == common.RedisRoleLabelMaster,
+		Out:      !state.Read && !state.Busy && h.cannotHoldData(ctx, &state.Pod),
+	}
+	if upstream := podWithHost(pods, addressHost(state.Upstream)); upstream != nil {
+		pod.Follows = upstream.Name
 	}
 	pod.Broken = h.brokenFor(&pod)
 	return pod
@@ -144,9 +148,10 @@ func readRolloutSentinel(ctx context.Context, service redis.Service, group strin
 	if err != nil {
 		return rolloutSentinel{}, err
 	}
-	sentinel := rolloutSentinel{Read: true, Tilt: info != nil && info.Tilt, Healthy: fields["flags"] == "master"}
+	sentinel := rolloutSentinel{Read: true, Tilt: info != nil && info.Tilt, Healthy: fields["flags"] == "master", RunIDs: reachedRuns(replicas, pods)}
 	if master := podWithHost(pods, addressHost(fields["ip"])); master != nil {
 		sentinel.Master = master.Name
+		sentinel.RunIDs[master.Name] = fields["runid"]
 	}
 	for i := range pods {
 		if tracksPod(replicas, &pods[i]) {
@@ -156,11 +161,26 @@ func readRolloutSentinel(ctx context.Context, service redis.Service, group strin
 	return sentinel, nil
 }
 
+// reachedRuns returns by pod the process that a Sentinel has reached last.
+func reachedRuns(replicas []redis.SentinelReplicaState, pods []corev1.Pod) map[string]string {
+	runs := map[string]string{}
+	for _, replica := range replicas {
+		if pod := podWithHost(pods, replica.Host); pod != nil && !replica.Down {
+			runs[pod.Name] = replica.RunID
+		}
+	}
+	return runs
+}
+
 // RenewPod (FORK) deletes the pod of the step. Kubernetes refuses that when the pod is another one by now.
 func (h *healer) RenewPod(ctx context.Context, rr *rrvb2.RedisReplication, step RolloutStep) error {
-	return h.k8s.CoreV1().Pods(rr.Namespace).Delete(ctx, step.Pod, metav1.DeleteOptions{
+	err := h.k8s.CoreV1().Pods(rr.Namespace).Delete(ctx, step.Pod, metav1.DeleteOptions{
 		Preconditions: &metav1.Preconditions{UID: ptr.To(step.UID)},
 	})
+	if err == nil {
+		h.broken.Delete(step.UID)
+	}
+	return err
 }
 
 // MoveMaster (FORK) asks one Sentinel for a failover, never a second one: when it refuses or does not answer, the caller

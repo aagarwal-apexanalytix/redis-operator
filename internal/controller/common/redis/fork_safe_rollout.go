@@ -55,6 +55,8 @@ type rolloutPod struct {
 	Broken  time.Duration // since when it is not Ready or gives no answer
 	Size    int           // the size of the set that its start guard knows
 	Labeled bool          // it has the master label, by which the service of the master finds it
+	Follows string        // the name of the pod that it copies from
+	Out     bool          // it is proven that Redis does not run in it
 }
 
 // rolloutSentinel is what one Sentinel says about the set.
@@ -65,6 +67,8 @@ type rolloutSentinel struct {
 	Healthy bool     // it gives the master no other flag than that, so no failover runs
 	Master  string   // the name of the pod
 	Up      []string // the other pods that it sees up
+	// RunIDs holds by pod which process it has reached last. The view of a process that is gone can still say "up".
+	RunIDs map[string]string
 }
 
 // rolloutView is one look at the set.
@@ -156,8 +160,8 @@ func (v *rolloutView) namedMaster() (name string, agree int, stop *RolloutStep) 
 	return name, agree, nil
 }
 
-// checkSet wants every pod, none of them leaving, and the same size everywhere: a pod that knows an old size can take a
-// part of the set for all of it.
+// checkSet wants every pod and none of them leaving. An old pod can know another size: it learns the new one only by being
+// renewed, and until then checkOld wants every pod whole.
 func (v *rolloutView) checkSet(*rolloutPod) *RolloutStep {
 	if len(v.Pods) != v.Size {
 		return wait("the set has %d of %d pods", len(v.Pods), v.Size)
@@ -166,8 +170,8 @@ func (v *rolloutView) checkSet(*rolloutPod) *RolloutStep {
 		switch pod := &v.Pods[i]; {
 		case pod.Pod.DeletionTimestamp != nil:
 			return wait("%s is being deleted", pod.Pod.Name)
-		case pod.Size != v.Size:
-			return wait("clusterSize changes together with the template: %s knows %d pods, wanted are %d", pod.Pod.Name, pod.Size, v.Size)
+		case !pod.Old && pod.Size != v.Size:
+			return wait("the renewed pod %s knows %d pods, wanted are %d", pod.Pod.Name, pod.Size, v.Size)
 		}
 	}
 	return nil
@@ -186,6 +190,9 @@ func (v *rolloutView) checkMaster(master *rolloutPod) *RolloutStep {
 		if pod.Labeled != (pod == master) {
 			return wait("the service of the master does not lead to %s only", master.Pod.Name)
 		}
+	}
+	if !v.seenUp(master, master) {
+		return wait("a Sentinel did not reach the present process of the master %s yet", master.Pod.Name)
 	}
 	return nil
 }
@@ -211,12 +218,17 @@ func (v *rolloutView) checkOld(master *rolloutPod) *RolloutStep {
 		if reason == "" {
 			continue
 		}
-		if pod.Broken >= rolloutBroken && v.nothingLost(pod, master) {
+		if pod.Broken >= rolloutBroken && v.sameSize() && v.nothingLost(master) {
 			return renewed(pod, "it is broken")
 		}
 		waits = wait("%s is not whole: %s", pod.Pod.Name, reason)
 	}
 	return waits
+}
+
+// sameSize is false while the size of the set changes: a pod that knows an old size can take a part of the set for all.
+func (v *rolloutView) sameSize() bool {
+	return !slices.ContainsFunc(v.Pods, func(pod rolloutPod) bool { return pod.Size != v.Size })
 }
 
 func (v *rolloutView) renew(master *rolloutPod) *RolloutStep {
@@ -259,7 +271,7 @@ func (v *rolloutView) notWhole(pod, master *rolloutPod) string {
 	case !pod.Read:
 		return "its data cannot be read"
 	case !v.seenUp(pod, master):
-		return "a Sentinel does not see it up"
+		return "a Sentinel does not see its present process up"
 	case pod == master:
 		return ""
 	}
@@ -270,6 +282,8 @@ func notFollowing(pod, master *rolloutPod) string {
 	switch {
 	case !pod.Linked || pod.Busy:
 		return "its link to the master is not up"
+	case pod.Follows != master.Pod.Name:
+		return "it copies from another server than the master"
 	case pod.Silence > rolloutQuiet:
 		return "it has no news from the master"
 	case behind(pod, master) > rolloutNear:
@@ -280,9 +294,10 @@ func notFollowing(pod, master *rolloutPod) string {
 	return ""
 }
 
+// seenUp wants the run id too: with a high downAfterMilliseconds a pod is back before a Sentinel marks it as down.
 func (v *rolloutView) seenUp(pod, master *rolloutPod) bool {
-	return pod == master || !slices.ContainsFunc(v.Sentinels, func(sentinel rolloutSentinel) bool {
-		return sentinel.Read && !slices.Contains(sentinel.Up, pod.Pod.Name)
+	return pod.RunID != "" && !slices.ContainsFunc(v.Sentinels, func(sentinel rolloutSentinel) bool {
+		return sentinel.Read && (sentinel.RunIDs[pod.Pod.Name] != pod.RunID || pod != master && !slices.Contains(sentinel.Up, pod.Pod.Name))
 	})
 }
 
@@ -294,9 +309,13 @@ func behind(pod, master *rolloutPod) int64 {
 	return max(master.Offset-pod.Offset, 0)
 }
 
-// nothingLost holds when the master has the data, or when nobody has any: then each other copy that answers is empty.
-func (v *rolloutView) nothingLost(broken, master *rolloutPod) bool {
+// nothingLost holds when the master has the data, or when it is proven that no pod has any, the broken one included.
+func (v *rolloutView) nothingLost(master *rolloutPod) bool {
 	return master.Keys > 0 || !slices.ContainsFunc(v.Pods, func(pod rolloutPod) bool {
-		return pod.Pod.Name != broken.Pod.Name && pod.Read && pod.Keys > 0
+		return pod.Pod.Name != master.Pod.Name && !pod.holdsNothing()
 	})
+}
+
+func (p *rolloutPod) holdsNothing() bool {
+	return p.emptyReplica() || !p.Read && p.Keys == 0 && (p.OfEmptySet || p.Out)
 }

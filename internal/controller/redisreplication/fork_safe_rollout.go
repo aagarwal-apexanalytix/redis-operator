@@ -42,6 +42,51 @@ type rolloutRecord struct {
 	moves   int
 }
 
+// countingRollout (FORK) counts the time of a rollout also in a pass that ends before rollOut: it does so while too few
+// Sentinels answer, while a failover hangs, and when a password or a CA does not fit.
+func (r *Reconciler) countingRollout(rec func(context.Context, *rrvb2.RedisReplication) (ctrl.Result, error)) func(context.Context, *rrvb2.RedisReplication) (ctrl.Result, error) {
+	return func(ctx context.Context, instance *rrvb2.RedisReplication) (ctrl.Result, error) {
+		result, err := rec(ctx, instance)
+		if err != nil || result.Requeue {
+			r.rolloutStalled(ctx, instance, err)
+		}
+		return result, err
+	}
+}
+
+// rolloutStalled gives the alarm of a rollout that a pass does not reach. It renews nothing.
+func (r *Reconciler) rolloutStalled(ctx context.Context, instance *rrvb2.RedisReplication, cause error) {
+	if !k8sutils.HasSafeRollout(instance) {
+		return
+	}
+	key := client.ObjectKeyFromObject(instance)
+	record, found := r.rolloutRecordOf(key)
+	if !found {
+		if state, err := r.podsRenewed(ctx, instance); err != nil || state != podsOld {
+			return
+		}
+	}
+	defer func() { r.rollouts.Store(key, record) }()
+	record.level = false
+	if r.clock().Sub(record.since) < rolloutAlarm || r.clock().Sub(record.alarmed) < rolloutAlarm {
+		return
+	}
+	reason := "the set is not settled, the operator waits for its pods or its Sentinels"
+	if step, _, err := r.nextRolloutStep(ctx, instance); err == nil && step.Action == redishealer.RolloutWait {
+		reason = step.Reason
+	} else if cause != nil {
+		reason = cause.Error()
+	}
+	r.raiseRollout(ctx, instance, &record, reason)
+}
+
+func (r *Reconciler) rolloutRecordOf(key types.NamespacedName) (rolloutRecord, bool) {
+	if value, found := r.rollouts.Load(key); found {
+		return value.(rolloutRecord), true
+	}
+	return rolloutRecord{since: r.clock()}, false
+}
+
 // rollOut (FORK) renews the pods of a set with safeRollout, one step for each pass. It comes last in a pass: by then the
 // links and the label of the master are right.
 func (r *Reconciler) rollOut(ctx context.Context, instance *rrvb2.RedisReplication) (ctrl.Result, error) {
@@ -59,10 +104,7 @@ func (r *Reconciler) rollOut(ctx context.Context, instance *rrvb2.RedisReplicati
 		r.forgetRollout(key)
 		return intctrlutil.Reconciled()
 	}
-	record := rolloutRecord{since: r.clock()}
-	if value, found := r.rollouts.Load(key); found {
-		record = value.(rolloutRecord)
-	}
+	record, _ := r.rolloutRecordOf(key)
 	defer func() { r.rollouts.Store(key, record) }()
 	if step.Action != redishealer.RolloutFailover {
 		record.level = false
@@ -102,6 +144,7 @@ func (r *Reconciler) renewPod(ctx context.Context, instance *rrvb2.RedisReplicat
 		return intctrlutil.RequeueAfter(ctx, rolloutRetry, "the pod could not be deleted")
 	}
 	*record = rolloutRecord{since: r.clock()}
+	monitoring.RedisReplicationRolloutWaiting.WithLabelValues(instance.Namespace, instance.Name).Set(0)
 	message := fmt.Sprintf("the pod %s is renewed: %s", step.Pod, step.Reason)
 	log.FromContext(ctx).Info("Safe rollout: " + message)
 	if r.Recorder != nil {
@@ -111,14 +154,15 @@ func (r *Reconciler) renewPod(ctx context.Context, instance *rrvb2.RedisReplicat
 }
 
 // moveMaster asks for the one failover of a rollout. After one that was refused or came to nothing it waits for twice
-// the failover timeout: before that the Sentinels start none themselves either.
+// the failover timeout: before that the Sentinels start none themselves either. After the second one a person has to look.
 func (r *Reconciler) moveMaster(ctx context.Context, instance *rrvb2.RedisReplication, voters *redishealer.SentinelVoters, record *rolloutRecord) (ctrl.Result, error) {
 	now := r.clock()
 	if pause := 2 * startguard.Millis(instance.Spec.StartGuard.FailoverTimeout, 30*time.Second); !record.asked.IsZero() && now.Sub(record.asked) < pause {
 		return intctrlutil.RequeueAfter(ctx, rolloutRetry, "waiting for the failover")
 	}
 	if record.moves >= rolloutMoves {
-		r.raiseRollout(ctx, instance, record, fmt.Sprintf("%d failovers did not move the master", record.moves))
+		r.raiseRollout(ctx, instance, record, fmt.Sprintf("%d failovers did not move the master, no further one is asked for", record.moves))
+		return intctrlutil.RequeueAfter(ctx, rolloutRetry, "the master did not move")
 	}
 	if !record.level {
 		record.level = true
@@ -193,11 +237,11 @@ func (r *Reconciler) releaseRollout(ctx context.Context, instance *rrvb2.RedisRe
 		return nil
 	}
 	if !k8sutils.HasOwnStrategy(instance) {
-		renewed, err := r.everyPodRenewed(ctx, instance)
-		if err != nil {
+		state, err := r.podsRenewed(ctx, instance)
+		if err != nil || state == podsUnknown {
 			return err
 		}
-		if !renewed {
+		if state == podsOld {
 			r.alarmRefused(ctx, instance, &r.heldSets, "RolloutHeld", "turning off safeRollout",
 				"a pod still has an older template; delete it by hand, copies first and the master last, or turn safeRollout on again")
 			return nil
@@ -207,21 +251,36 @@ func (r *Reconciler) releaseRollout(ctx context.Context, instance *rrvb2.RedisRe
 	return r.keepHeld(ctx, instance, false)
 }
 
-func (r *Reconciler) everyPodRenewed(ctx context.Context, instance *rrvb2.RedisReplication) (bool, error) {
+type renewedState int
+
+const (
+	// podsUnknown: the StatefulSet was written just now, or a pod is missing or leaving.
+	podsUnknown renewedState = iota
+	podsOld
+	podsNew
+)
+
+func (r *Reconciler) podsRenewed(ctx context.Context, instance *rrvb2.RedisReplication) (renewedState, error) {
 	sts, err := r.K8sClient.AppsV1().StatefulSets(instance.Namespace).Get(ctx, instance.GetStatefulSetName(), metav1.GetOptions{})
 	if err != nil {
-		return false, err
+		return podsUnknown, err
 	}
 	pods, err := redishealer.PodsOfStatefulSet(ctx, r.K8sClient, instance.Namespace, instance.GetStatefulSetName())
-	if err != nil || sts.Status.ObservedGeneration != sts.Generation || len(pods) != int(*instance.Spec.Size) {
-		return false, err
+	if err != nil || sts.Status.ObservedGeneration != sts.Generation {
+		return podsUnknown, err
+	}
+	state := podsNew
+	if len(pods) != int(*instance.Spec.Size) {
+		state = podsUnknown
 	}
 	for i := range pods {
-		if pods[i].DeletionTimestamp != nil || pods[i].Labels[appsv1.ControllerRevisionHashLabelKey] != sts.Status.UpdateRevision {
-			return false, nil
+		if pods[i].DeletionTimestamp != nil {
+			state = podsUnknown
+		} else if pods[i].Labels[appsv1.ControllerRevisionHashLabelKey] != sts.Status.UpdateRevision {
+			return podsOld, nil
 		}
 	}
-	return true, nil
+	return state, nil
 }
 
 func (r *Reconciler) keepHeld(ctx context.Context, instance *rrvb2.RedisReplication, held bool) error {
